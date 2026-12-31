@@ -6,7 +6,7 @@ around and the reasons for choosing them; a method is available only if it appea
 | Area | Available |
 |---|---|
 | Mesh input | Gmsh `.msh` 4.1, ASCII and binary, see [below](#mesh-files) |
-| Heat conduction | Steady, linear: see [below](#steady-heat-conduction) |
+| Heat conduction | Linear, [steady](#steady-heat-conduction) or [transient](#transient-heat-conduction) |
 | Thermo-elasticity | None yet |
 | Result output | VTU files with node and element fields; nodal values as CSV, see [below](#result-files) |
 
@@ -46,6 +46,20 @@ Parts that share only an edge or a node should be separated by a gap: heat cross
 A hot and a cold surface cannot share an edge. A part without a prescribed temperature or convection of its own is reported by the name of its region before anything is solved. It is
 used from Rust or with a [problem file](usage.md) and the program `thermo-fem`. Values that depend on position are available only from Rust.
 
+## Transient heat conduction
+
+From Rust, not yet with a problem file. Everything said about steady conduction applies, and in addition:
+
+- Heat capacity per region. The initial temperature may depend on position.
+- Loads, ambient and prescribed temperatures may depend on time, as tables or functions. Film coefficients are constant.
+- Integration with [TR-BDF2](time-integration.md#tr-bdf2-for-the-heat-equation) or backward Euler, with step sizes you choose for each part of
+  the time axis. The error in time is not estimated: repeat the calculation with steps of half the size to judge it.
+- Each result reports the heat that entered the body through each surface and from each region since the start, and the heat stored.
+- A part may be fully insulated.
+
+Loads may jump where two parts of the time axis meet. [Small overshoots](time-integration.md#steps-can-also-be-too-small) next to a surface
+whose temperature jumps are possible with very short steps.
+
 ## Result files
 
 **VTU** files hold the mesh and any number of scalar and vector fields in double precision, for ParaView and other programs based on VTK.
@@ -66,6 +80,10 @@ quadratic elements, volume and area converge with the fourth power of the elemen
 Steady conduction reproduces linear and quadratic temperature fields on distorted meshes to rounding error. With smooth solutions, the error
 decreases with the second (Tet4) and third (Tet10) power of the element size. The [NAFEMS case T4](benchmarks.md#thermal-nafems-cases) and a
 [comparison with CalculiX](benchmarks.md#two-bonded-materials-with-a-heat-source) are described with the benchmarks.
+
+Transient conduction reproduces temperatures that are quadratic in time to rounding error with TR-BDF2, and linear ones with backward Euler. The error
+decreases with the second and first power of the step size. After a jump of a surface temperature, both methods approach the new state without lasting
+oscillation. The [NAFEMS case T3](benchmarks.md#thermal-nafems-cases) is met within 0.5 %.
 
 VTU files are read back with [meshio](https://github.com/nschloe/meshio), which must return the same coordinates, elements and fields bit for bit.
 

@@ -20,7 +20,7 @@ begin with a few backward Euler steps, which goes back to Rannacher {{#cite rann
 needs no history, and contains an error estimate {{#cite hosea1996analysis}}. It belongs to the diagonally implicit Runge–Kutta methods, whose
 strongly stable members for stiff systems were studied by Alexander {{#cite alexander1977diagonally}}.
 
-The design uses TR-BDF2 as the default and keeps backward Euler as a simple, robust reference.
+TR-BDF2 is the default, and backward Euler serves as a simple, robust reference.
 
 ## TR-BDF2 for the heat equation
 
@@ -34,6 +34,18 @@ Both stages share one matrix, so a single factorization serves the whole step an
 through the same matrix once more, because the raw estimate greatly exaggerates the error of stiff components {{#cite hosea1996analysis}}:
 
 $$ (\mathbf C + d\,\Delta t\,\mathbf K)\, \mathbf E = \Delta t \left( \tfrac{4w-1}{3}\, \mathbf r_n - \tfrac13\, \mathbf r_\gamma + \tfrac{2d}{3}\, \mathbf r_{n+1} \right) . $$
+
+Time-dependent prescribed temperatures enter through both $\mathbf K$ and $\mathbf C$: free nodes receive heat from the warming of their prescribed neighbours.
+Both stages use the prescribed values at their own times, which keeps the second order.
+
+## Heat over time
+
+The last stage writes a step as $\mathbf C (\mathbf T_{n+1} - \mathbf T_n) = \Delta t\, (w\, \mathbf r_n + w\, \mathbf r_\gamma + d\, \mathbf r_{n+1})$. The same weights applied to the
+heat flows through surfaces and from sources therefore give heat amounts that match the heat stored up to rounding. At a node with a prescribed temperature,
+the equation does not hold by itself; the difference between its two sides is the heat supplied there.
+
+If a prescribed temperature jumps, its nodes take the new value at once and the others keep theirs. The heat for this is
+$\sum_a \Delta T_a \int \rho c_p N_a\, dV$ over the nodes $a$ that jump. It belongs to the finite size of the elements and vanishes as the mesh is refined.
 
 ## Step size
 

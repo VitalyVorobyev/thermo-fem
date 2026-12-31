@@ -40,9 +40,9 @@ manifest and CLI `solve`.
 Consistent capacity matrix, TR-BDF2 (default) and backward Euler, one factorization per step size, error control on a
 factor-of-two step ladder, time-dependent boundary values, output times. Reasons: `book/src/time-integration.md`.
 
-- [ ] Temporal order 2 (TR-BDF2) and 1 (backward Euler) on a manufactured solution
-- [ ] NAFEMS T3 within 0.5 % of the exact 36.603 °C
-- [ ] Step change in boundary temperature: no growing or persistent oscillation
+- [x] Temporal order 2 (TR-BDF2) and 1 (backward Euler) on a manufactured solution. *1.995 and 0.995*
+- [x] NAFEMS T3 within 0.5 % of the exact 36.603 °C. *0.27 % (Tet4), 0.28 % (Tet10)*
+- [x] Step change in boundary temperature: no growing or persistent oscillation. *Decay within the exact bounds of both methods, which Crank–Nicolson exceeds*
 - [ ] Warm-up curve of a multi-material part: CalculiX parity 1e-3 at every output time, both converged in time
 
 ## 4. Interface conductance and radiation

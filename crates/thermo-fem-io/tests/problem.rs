@@ -44,7 +44,7 @@ fn error(from: &str, to: &str) -> String {
 fn uniform(value: &Value<'_>) -> f64 {
     match value {
         Value::Uniform(value) => *value,
-        Value::Function(_) => panic!("a function"),
+        other => panic!("not uniform: {other:?}"),
     }
 }
 

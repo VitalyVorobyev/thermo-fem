@@ -67,7 +67,8 @@ For these three cases we also give the exact value, which allows a stricter test
 $\sigma$ = 5.67·10⁻⁸ W/(m² K⁴). Its sides are insulated.
 
 **T3, transient.** A bar of 0.1 m with k = 35 W/(m K), c = 440.5 J/(kg K), ρ = 7200 kg/m³ starts at 0 °C. The end at x = 0 stays at
-0 °C, the other follows 100 sin(πt/40) °C. Its sides are insulated.
+0 °C, the other follows 100 sin(πt/40) °C. Its sides are insulated. With TR-BDF2, `thermo-fem` gives 36.70 °C with 40 cells of Tet4 along the
+bar and 64 steps, and 36.50 °C with 10 cells of Tet10 and 32 steps.
 
 **T4, convection.** A rectangle of 0.6 × 1.0 m, k = 52 W/(m K). The bottom is at 100 °C and the left side is insulated. The right and top sides lose heat to
 0 °C with h = 750 W/(m² K). Point E lies on the right side, 0.2 m above the bottom. The boundary condition jumps at the lower right corner, so the

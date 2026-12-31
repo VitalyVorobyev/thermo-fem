@@ -1,14 +1,19 @@
-//! Steady heat conduction (book chapters "Governing equations" and "Heat conduction").
+//! Steady and transient heat conduction (book chapters "Governing equations", "Heat conduction" and "Time
+//! integration").
 //!
 //! Heat flow is positive into the body, temperatures are absolute, and boundaries without a condition are insulated.
 
+mod transient;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+pub use transient::{Interval, TimeMethod, TransientConduction, TransientTemperature};
 
 use crate::assembly::SymmetricMatrix;
 use crate::constraint::Elimination;
 use crate::element::quadrature::{QuadratureRule, TET_1, TET_4, TET_14, TRI_7};
 use crate::element::{ReferenceElement, TET4_FACES, Tet4, Tet10, Tri3, Tri6, map_surface, map_volume};
-use crate::linsolve::{Factorization, LinearSolver, SolveError, Structure, Unknown};
+use crate::linsolve::{Analysis, Factorization, LinearSolver, SolveError, Structure, Unknown};
 use crate::material::Conductivity;
 use crate::mesh::{Elements, Face, Mesh, Region, Surface};
 
@@ -24,13 +29,20 @@ pub struct ConductionModel {
     pub prescribed: BTreeSet<String>,
 }
 
-/// Value that may depend on the position in m.
+/// Value that may depend on the position in m and, for transient problems, on the time in s.
 #[derive(Clone, Copy)]
 pub enum Value<'a> {
     /// The same everywhere.
     Uniform(f64),
     /// Function of the global coordinates.
     Function(&'a (dyn Fn([f64; 3]) -> f64 + Sync)),
+    /// The same everywhere, given by pairs of time and value in ascending order of time and linear in between.
+    /// Before the first and after the last pair, their values continue. Two pairs with the same time make a jump:
+    /// the first one ends the past, the second one starts the future.
+    Table(&'a [(f64, f64)]),
+    /// Function of the global coordinates and the time. If it jumps at the end of an interval, it must return the old
+    /// value at exactly this time, as in `if t <= end { old } else { new }`.
+    History(&'a (dyn Fn([f64; 3], f64) -> f64 + Sync)),
 }
 
 /// Loads and prescribed values of one case. Keys are names in the mesh.
@@ -48,6 +60,12 @@ pub struct ThermalLoads<'a> {
 
 /// Assembled and factorized conduction problem, ready for any number of load cases.
 pub struct SteadyConduction<'a> {
+    system: System<'a>,
+    factorization: Box<dyn Factorization>,
+}
+
+/// What steady and transient problems share: `K T = f` with its loads and heat flows.
+struct System<'a> {
     mesh: &'a Mesh,
     /// Surfaces with convection and their film coefficients.
     films: BTreeMap<String, (&'a Surface, f64)>,
@@ -56,7 +74,17 @@ pub struct SteadyConduction<'a> {
     /// Matrix of all nodes, before elimination.
     matrix: SymmetricMatrix,
     elimination: Elimination,
-    factorization: Box<dyn Factorization>,
+}
+
+/// When a value is needed.
+#[derive(Debug, Clone, Copy)]
+enum Instant {
+    /// The problem has no time.
+    Steady,
+    /// At this time in s, or before a jump at this time.
+    At(f64),
+    /// After a jump at this time in s.
+    After(f64),
 }
 
 /// Temperature field of one load case.
@@ -70,9 +98,10 @@ pub struct SteadyTemperature {
     pub backward_error: f64,
 }
 
-/// Net heat in W that enters the body, negative where it leaves. Keys are names in the mesh.
+/// Net heat that enters the body, negative where it leaves. Keys are names in the mesh. In W for steady problems, and
+/// in J since time 0 for transient ones.
 ///
-/// The flows of a discrete solution always balance up to rounding. A larger imbalance reveals a failed solution, but
+/// The flows of a discrete steady solution always balance up to rounding. A larger imbalance reveals a failed solution, but
 /// a small one says nothing about the mesh or the input.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HeatBalance {
@@ -154,6 +183,39 @@ pub enum ThermalError {
     /// of its elements.
     #[error("the part with region `{0}` has neither a prescribed temperature nor convection")]
     Floating(String),
+    /// A steady problem has a value that depends on time.
+    #[error("{quantity} of `{name}` depends on time, but the problem is steady")]
+    TimeDependent {
+        /// Quantity in the load case.
+        quantity: &'static str,
+        /// Name concerned.
+        name: String,
+    },
+    /// The heat capacity of a region is missing, or not positive and finite.
+    #[error("the heat capacity of region `{0}` must be given, positive and finite")]
+    Capacity(String),
+    /// The intervals do not divide the time axis. Counted from 0.
+    #[error("interval {0} must end later than it starts and have at least one step")]
+    Interval(usize),
+    /// A table is empty, not finite, or not in ascending order of time, or has more than two pairs with the same
+    /// time.
+    #[error("the table for {quantity} of `{name}` must have finite values in ascending order of time")]
+    Table {
+        /// Quantity in the load case.
+        quantity: &'static str,
+        /// Name concerned.
+        name: String,
+    },
+    /// A table jumps inside an interval. Jumps at time 0 and outside the intervals are allowed.
+    #[error("{quantity} of `{name}` jumps at {time} s, which is not the end of an interval")]
+    Jump {
+        /// Quantity in the load case.
+        quantity: &'static str,
+        /// Name concerned.
+        name: String,
+        /// Time of the jump in s.
+        time: f64,
+    },
     /// The linear system could not be solved.
     #[error(transparent)]
     Solve(#[from] SolveError),
@@ -164,21 +226,47 @@ impl std::fmt::Debug for Value<'_> {
         match self {
             Self::Uniform(value) => write!(f, "Uniform({value})"),
             Self::Function(_) => f.write_str("Function"),
+            Self::Table(pairs) => write!(f, "Table({pairs:?})"),
+            Self::History(_) => f.write_str("History"),
         }
     }
 }
 
 impl HeatBalance {
-    /// Sum of all heat flows in W: zero up to rounding, which grows with the stiffness of the conductors. For
-    /// metals cooled by weak convection it can exceed 1e-9 of the heat flow.
+    /// Sum of all entries. For steady problems it is zero up to rounding, which grows with the stiffness of the
+    /// conductors: for metals cooled by weak convection it can exceed 1e-9 of the heat flow. For transient problems
+    /// it is the heat stored.
     pub fn imbalance(&self) -> f64 {
         self.flows().sum()
     }
 
-    /// Sum in W of the net flows that enter the body. Heat that enters and leaves under the same name cancels, so
+    /// Sum of the net flows that enter the body. Heat that enters and leaves under the same name cancels, so
     /// the sum can be close to zero although heat flows.
     pub fn total_inflow(&self) -> f64 {
         self.flows().filter(|&flow| flow > 0.0).sum()
+    }
+
+    /// Adds the flows at nodes with a prescribed temperature under the names in `owners`.
+    fn add_prescribed(&mut self, owners: &[Option<&str>], flows: &[f64]) {
+        for (owner, flow) in owners.iter().zip(flows) {
+            if let Some(total) = owner.and_then(|name| self.prescribed.get_mut(name)) {
+                *total += flow;
+            }
+        }
+    }
+
+    /// Adds `factor` times the entries of `other`.
+    fn add_scaled(&mut self, factor: f64, other: &Self) {
+        for (total, flows) in [
+            (&mut self.prescribed, &other.prescribed),
+            (&mut self.convection, &other.convection),
+            (&mut self.fluxes, &other.fluxes),
+            (&mut self.sources, &other.sources),
+        ] {
+            for (name, flow) in flows {
+                *total.entry(name.clone()).or_default() += factor * flow;
+            }
+        }
     }
 
     fn flows(&self) -> impl Iterator<Item = f64> + '_ {
@@ -196,6 +284,30 @@ impl<'a> SteadyConduction<'a> {
         model: &ConductionModel,
         solver: &dyn LinearSolver,
     ) -> Result<Self, ThermalError> {
+        let system = System::new(mesh, model)?;
+        check_connected(mesh, &system.films, &model.prescribed)?;
+        let reduced = system.elimination.reduce_matrix(&system.matrix);
+        let factorization = system.analyse(&reduced, solver)?.factorize(reduced)?;
+        Ok(Self { system, factorization })
+    }
+
+    /// Solves one load case.
+    pub fn solve(&self, loads: &ThermalLoads<'_>) -> Result<SteadyTemperature, ThermalError> {
+        let System { matrix, elimination, .. } = &self.system;
+        self.system.check_names(loads)?;
+        let (load, mut heat) = self.system.load(loads, Instant::Steady)?;
+        let (values, owners) = self.system.prescribed_values(loads, Instant::Steady)?;
+        let solution = self.factorization.solve(&elimination.reduce_load(matrix, &load, &values))?;
+        let temperature = elimination.expand(&solution.values, &values);
+        heat.add_prescribed(&owners, &elimination.reactions(matrix, &load, &temperature));
+        self.system.add_convection(loads, Instant::Steady, &temperature, &mut heat)?;
+        Ok(SteadyTemperature { values: temperature, heat, backward_error: solution.backward_error })
+    }
+}
+
+impl<'a> System<'a> {
+    /// Checks the model and assembles the matrix.
+    fn new(mesh: &'a Mesh, model: &ConductionModel) -> Result<Self, ThermalError> {
         for name in model.conductivities.keys() {
             find_region(mesh, name)?;
         }
@@ -220,7 +332,6 @@ impl<'a> SteadyConduction<'a> {
         for name in &model.prescribed {
             prescribed.insert(name.clone(), named_nodes(mesh, name)?);
         }
-        check_connected(mesh, &films, &model.prescribed)?;
 
         let matrix = match mesh.elements() {
             Elements::Tet4(elements) => {
@@ -232,26 +343,34 @@ impl<'a> SteadyConduction<'a> {
         };
         let all: Vec<_> = prescribed.values().flatten().copied().collect();
         let elimination = Elimination::new(matrix.size(), &all);
-        let reduced = elimination.reduce_matrix(&matrix);
-        let unknowns: Vec<_> =
-            elimination.free().iter().map(|&entity| Unknown { entity, component: 0 }).collect();
-        let analysis = solver.analyse(&reduced, &Structure::new(&unknowns, mesh.nodes()))?;
-        let factorization = analysis.factorize(reduced)?;
-        Ok(Self { mesh, films, prescribed, matrix, elimination, factorization })
+        Ok(Self { mesh, films, prescribed, matrix, elimination })
     }
 
-    /// Solves one load case.
-    pub fn solve(&self, loads: &ThermalLoads<'_>) -> Result<SteadyTemperature, ThermalError> {
+    /// Prepares the solver for `reduced`, the free part of a matrix with the pattern of [`matrix`](Self::matrix).
+    fn analyse(
+        &self,
+        reduced: &SymmetricMatrix,
+        solver: &dyn LinearSolver,
+    ) -> Result<Box<dyn Analysis>, ThermalError> {
+        let free = self.elimination.free();
+        let unknowns: Vec<_> = free.iter().map(|&entity| Unknown { entity, component: 0 }).collect();
+        Ok(solver.analyse(reduced, &Structure::new(&unknowns, self.mesh.nodes()))?)
+    }
+
+    fn check_names(&self, loads: &ThermalLoads<'_>) -> Result<(), ThermalError> {
         check_names("temperature", self.prescribed.keys(), &loads.temperatures)?;
-        check_names("ambient temperature", self.films.keys(), &loads.ambient)?;
+        check_names("ambient temperature", self.films.keys(), &loads.ambient)
+    }
+
+    /// Load vector, and the heat flows that do not depend on the temperature. The others are zero.
+    fn load(&self, loads: &ThermalLoads<'_>, time: Instant) -> Result<(Vec<f64>, HeatBalance), ThermalError> {
         let mut heat = HeatBalance::default();
         let mut load = vec![0.0; self.mesh.nodes().len()];
-
         for (name, value) in &loads.sources {
             let region = find_region(self.mesh, name)?;
             let mut total = 0.0;
             integrate_region(self.mesh, region, |point| {
-                let source = value.at("heat source", name, point.position)? * point.measure;
+                let source = value.at("heat source", name, point.position, time)? * point.measure;
                 total += source;
                 point.add_to(&mut load, source);
                 Ok(())
@@ -262,7 +381,7 @@ impl<'a> SteadyConduction<'a> {
             let surface = find_surface(self.mesh, name)?;
             let mut total = 0.0;
             integrate_surface(self.mesh, surface, |point| {
-                let flow = value.at("heat flux", name, point.position)? * point.measure;
+                let flow = value.at("heat flux", name, point.position, time)? * point.measure;
                 total += flow;
                 point.add_to(&mut load, flow);
                 Ok(())
@@ -272,48 +391,49 @@ impl<'a> SteadyConduction<'a> {
         for (name, value) in &loads.ambient {
             let (surface, film) = self.films[name];
             integrate_surface(self.mesh, surface, |point| {
-                let ambient = value.temperature_at("ambient temperature", name, point.position)?;
+                let ambient = value.temperature_at("ambient temperature", name, point.position, time)?;
                 point.add_to(&mut load, film * ambient * point.measure);
                 Ok(())
             })?;
+            heat.convection.insert(name.clone(), 0.0);
         }
-
-        let (values, owners) = self.prescribed_values(loads)?;
-        let reduced = self.elimination.reduce_load(&self.matrix, &load, &values);
-        let solution = self.factorization.solve(&reduced)?;
-        let temperature = self.elimination.expand(&solution.values, &values);
-
         heat.prescribed = self.prescribed.keys().map(|name| (name.clone(), 0.0)).collect();
-        let reactions = self.elimination.reactions(&self.matrix, &load, &temperature);
-        for (owner, reaction) in owners.iter().zip(reactions) {
-            if let Some(flow) = owner.and_then(|name| heat.prescribed.get_mut(name)) {
-                *flow += reaction;
-            }
-        }
+        Ok((load, heat))
+    }
+
+    /// Adds the heat flows through surfaces with convection.
+    fn add_convection(
+        &self,
+        loads: &ThermalLoads<'_>,
+        time: Instant,
+        temperature: &[f64],
+        heat: &mut HeatBalance,
+    ) -> Result<(), ThermalError> {
         for (name, value) in &loads.ambient {
             let (surface, film) = self.films[name];
             let mut total = 0.0;
             integrate_surface(self.mesh, surface, |point| {
-                let ambient = value.at("ambient temperature", name, point.position)?;
-                total += film * (ambient - point.interpolate(&temperature)) * point.measure;
+                let ambient = value.at("ambient temperature", name, point.position, time)?;
+                total += film * (ambient - point.interpolate(temperature)) * point.measure;
                 Ok(())
             })?;
-            heat.convection.insert(name.clone(), total);
+            *heat.convection.entry(name.clone()).or_default() += total;
         }
-        Ok(SteadyTemperature { values: temperature, heat, backward_error: solution.backward_error })
+        Ok(())
     }
 
     /// Prescribed temperature of every node, zero for free ones, and the name that prescribes it.
     fn prescribed_values(
         &self,
         loads: &ThermalLoads<'_>,
+        time: Instant,
     ) -> Result<(Vec<f64>, Vec<Option<&str>>), ThermalError> {
         let mut values = vec![0.0; self.mesh.nodes().len()];
         let mut owners: Vec<Option<&str>> = vec![None; values.len()];
         for (name, nodes) in &self.prescribed {
             for &node in nodes {
                 let position = self.mesh.nodes()[node];
-                let value = loads.temperatures[name].temperature_at("temperature", name, position)?;
+                let value = loads.temperatures[name].temperature_at("temperature", name, position, time)?;
                 match owners[node] {
                     None => (values[node], owners[node]) = (value, Some(name.as_str())),
                     // Functions may differ in the last digits where they should agree.
@@ -331,13 +451,25 @@ impl<'a> SteadyConduction<'a> {
 }
 
 impl Value<'_> {
-    fn at(&self, quantity: &'static str, name: &str, at: [f64; 3]) -> Result<f64, ThermalError> {
-        self.checked(quantity, name, at, f64::is_finite)
+    fn at(
+        &self,
+        quantity: &'static str,
+        name: &str,
+        at: [f64; 3],
+        time: Instant,
+    ) -> Result<f64, ThermalError> {
+        self.checked(quantity, name, at, time, f64::is_finite)
     }
 
     /// Absolute temperatures are positive; zero or less suggests a value in °C.
-    fn temperature_at(&self, quantity: &'static str, name: &str, at: [f64; 3]) -> Result<f64, ThermalError> {
-        self.checked(quantity, name, at, |value| value > 0.0 && value.is_finite())
+    fn temperature_at(
+        &self,
+        quantity: &'static str,
+        name: &str,
+        at: [f64; 3],
+        time: Instant,
+    ) -> Result<f64, ThermalError> {
+        self.checked(quantity, name, at, time, |value| value > 0.0 && value.is_finite())
     }
 
     fn checked(
@@ -345,17 +477,39 @@ impl Value<'_> {
         quantity: &'static str,
         name: &str,
         at: [f64; 3],
+        time: Instant,
         is_valid: impl Fn(f64) -> bool,
     ) -> Result<f64, ThermalError> {
-        let value = match self {
-            Self::Uniform(value) => *value,
-            Self::Function(function) => function(at),
+        let value = match (self, time) {
+            (Self::Uniform(value), _) => *value,
+            (Self::Function(function), _) => function(at),
+            (Self::Table(_) | Self::History(_), Instant::Steady) => {
+                return Err(ThermalError::TimeDependent { quantity, name: name.into() });
+            }
+            (Self::Table(pairs), Instant::At(_) | Instant::After(_)) => interpolate_table(pairs, time),
+            (Self::History(function), Instant::At(time)) => function(at, time),
+            (Self::History(function), Instant::After(time)) => function(at, time.next_up()),
         };
         if is_valid(value) {
             Ok(value)
         } else {
             Err(ThermalError::InvalidValue { quantity, name: name.into(), value, at })
         }
+    }
+}
+
+/// Value of a table, NaN if it is empty.
+fn interpolate_table(pairs: &[(f64, f64)], time: Instant) -> f64 {
+    // `next` is the first pair that is not yet over, so the pairs around it have different times.
+    let (time, next) = match time {
+        Instant::Steady => return f64::NAN,
+        Instant::At(time) => (time, pairs.partition_point(|pair| pair.0 < time)),
+        Instant::After(time) => (time, pairs.partition_point(|pair| pair.0 <= time)),
+    };
+    match (next.checked_sub(1).map(|last| pairs[last]), pairs.get(next)) {
+        (Some((t0, v0)), Some(&(t1, v1))) => v0 + (v1 - v0) * ((time - t0) / (t1 - t0)),
+        (Some((_, value)), None) | (None, Some(&(_, value))) => value,
+        (None, None) => f64::NAN,
     }
 }
 
@@ -512,6 +666,33 @@ where
         let Ok(()) = matrix.add(&faces, convection);
     }
     matrix
+}
+
+/// Adds `∫ c N N dV`, where `capacities` holds `c = ρ c_p` of every region.
+fn add_capacity<V: ReferenceElement<3, N>, const N: usize>(
+    matrix: &mut SymmetricMatrix,
+    mesh: &Mesh,
+    elements: &[[usize; N]],
+    rule: &QuadratureRule<3>,
+    capacities: &[f64],
+) {
+    let capacity = |element: usize| {
+        let x = elements[element].map(|node| mesh.nodes()[node]);
+        let mut local = [[0.0; N]; N];
+        for point in rule.points {
+            let shape = V::values(point.xi);
+            // The mesh excludes elements without a valid mapping.
+            let determinant = map_volume::<V, N>(&x, point.xi).map_or(f64::NAN, |map| map.determinant);
+            let weight = capacities[mesh.element_regions()[element]] * determinant * point.weight;
+            for b in 0..N {
+                for a in 0..=b {
+                    local[a][b] += weight * shape[a] * shape[b];
+                }
+            }
+        }
+        Ok::<_, std::convert::Infallible>(local)
+    };
+    let Ok(()) = matrix.add(elements, capacity);
 }
 
 /// Point of a numerical integration.
