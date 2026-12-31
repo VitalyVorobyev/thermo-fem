@@ -4,9 +4,12 @@
 //! without the last two columns can be read too.
 
 use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+
+use thermo_fem::mesh::Mesh;
 
 const COLUMNS: &str = "time,node,x,y,z,T,ux,uy,uz";
 const NAME_COLUMNS: &str = ",case,region";
@@ -26,7 +29,7 @@ pub struct NodalRecord {
     pub displacement: Option<[f64; 3]>,
     /// Name of the load case, if there are several.
     pub case: Option<String>,
-    /// Region the value belongs to, if the node has different values on the two sides of an interface.
+    /// Region the value belongs to, if the node lies at an interface and can have several values.
     pub region: Option<String>,
 }
 
@@ -55,6 +58,14 @@ pub enum NodalError {
     NotFinite {
         /// Node tag.
         node: u64,
+    },
+    /// Two copies of a node at an interface belong to the same region, so that their results could not be told apart.
+    #[error("node {node} has several temperatures in the region `{region}`; divide the region")]
+    Ambiguous {
+        /// Node tag.
+        node: u64,
+        /// Name of the region.
+        region: String,
     },
     /// The name of a load case or region is empty or contains a line break.
     #[error("the name {0:?} cannot be written to a nodal result file")]
@@ -92,6 +103,37 @@ impl NodalWriter {
     fn failed(&self, source: std::io::Error) -> NodalError {
         NodalError::Io { path: self.path.clone(), source }
     }
+}
+
+/// Rows of a nodal result file for one output: the index of a node and, where the mesh is [split](Mesh::split), the region that its
+/// values belong to. A node at an interface has one row for each region that uses it.
+pub fn nodal_rows(mesh: &Mesh) -> Result<Vec<(usize, Option<&str>)>, NodalError> {
+    let tags = mesh.node_tags();
+    let mut copies = HashMap::new();
+    tags.iter().for_each(|tag| *copies.entry(tag).or_insert(0) += 1);
+    let mut regions = vec![BTreeSet::new(); tags.len()];
+    for (element, &region) in mesh.element_regions().iter().enumerate() {
+        for &node in mesh.elements().nodes(element) {
+            if copies[&tags[node]] > 1 {
+                regions[node].insert(region);
+            }
+        }
+    }
+    let mut rows = Vec::with_capacity(tags.len());
+    let mut known = HashSet::new();
+    for (node, regions) in regions.iter().enumerate() {
+        if regions.is_empty() {
+            rows.push((node, None));
+        }
+        for &region in regions {
+            let name = mesh.regions()[region].name();
+            if !known.insert((tags[node], region)) {
+                return Err(NodalError::Ambiguous { node: tags[node], region: name.into() });
+            }
+            rows.push((node, Some(name)));
+        }
+    }
+    Ok(rows)
 }
 
 /// Reads nodal results.

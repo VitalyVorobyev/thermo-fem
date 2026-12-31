@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{Elements, Face, Mesh, MeshError};
+use super::{Elements, Face, Mesh, MeshError, Surface};
 use crate::element::TET4_FACES;
 
 pub(super) fn split(mesh: &Mesh, names: &[&str]) -> Result<Mesh, MeshError> {
@@ -56,7 +56,7 @@ pub(super) fn split(mesh: &Mesh, names: &[&str]) -> Result<Mesh, MeshError> {
     }
     for &name in names {
         if let Some(surface) = mesh.surface(name)
-            && !surface.facets.iter().any(|&facet| mesh.is_open(facet))
+            && !every_patch_opens(&mesh, surface)
         {
             return Err(MeshError::CannotOpen(name.into()));
         }
@@ -66,6 +66,28 @@ pub(super) fn split(mesh: &Mesh, names: &[&str]) -> Result<Mesh, MeshError> {
         set.nodes.extend(new);
     }
     Ok(mesh)
+}
+
+/// Whether every patch of a surface has a facet whose sides have different nodes. Facets with a common edge belong to one patch.
+fn every_patch_opens(mesh: &Mesh, surface: &Surface) -> bool {
+    let mut facets_at: HashMap<[u64; 2], usize> = HashMap::new();
+    let mut pairs = Vec::new();
+    for (position, facet) in surface.facets.iter().enumerate() {
+        // Copies of a node have the same tag.
+        let corners =
+            TET4_FACES[facet.face.local].map(|corner| mesh.elements.nodes(facet.face.element)[corner]);
+        let [a, b, c] = corners.map(|node| mesh.node_tags[node]);
+        for [a, b] in [[a, b], [b, c], [c, a]] {
+            if let Some(other) = facets_at.insert([a.min(b), a.max(b)], position) {
+                pairs.push([other, position]);
+            }
+        }
+    }
+    let patches = components(surface.facets.len(), pairs.into_iter());
+    let facets = patches.iter().zip(&surface.facets);
+    let open: HashSet<_> =
+        facets.filter(|(_, facet)| mesh.is_open(**facet)).map(|(patch, _)| patch).collect();
+    patches.iter().all(|patch| open.contains(patch))
 }
 
 /// Divides the elements at a node into the parts that get a node of their own. The first one keeps the old node.

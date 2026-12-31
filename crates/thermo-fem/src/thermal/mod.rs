@@ -252,6 +252,14 @@ pub enum ThermalError {
     /// A conductance is given for a surface at which the mesh is not split.
     #[error("the mesh is not split at `{0}`, which therefore cannot have a conductance")]
     NotSplit(String),
+    /// Two interfaces have faces in common, so that it is not clear which conductance applies there.
+    #[error("the interfaces `{first}` and `{second}` have faces in common")]
+    OverlappingInterfaces {
+        /// First name.
+        first: String,
+        /// Second name.
+        second: String,
+    },
     /// A conductance is negative or not finite.
     #[error("the conductance of `{name}` must be zero or positive and finite, not {value}")]
     Conductance {
@@ -483,6 +491,20 @@ impl<'a> System<'a> {
                 return Err(ThermalError::Conductance { name: name.clone(), value });
             }
             interfaces.insert(name.clone(), (surface, value));
+        }
+        let mut names = HashMap::new();
+        for (name, (surface, _)) in &interfaces {
+            for facet in surface.facets() {
+                let face = |face: Face| (face.element, face.local);
+                // Two surfaces can list the sides of a face inside one region in different order.
+                let key = facet.opposite.map_or(face(facet.face), |other| face(other).min(face(facet.face)));
+                if let Some(first) = names.insert(key, name)
+                    && first != name
+                {
+                    let (first, second) = (first.clone(), name.clone());
+                    return Err(ThermalError::OverlappingInterfaces { first, second });
+                }
+            }
         }
         let mut split = mesh.surfaces().iter().filter(|surface| mesh.is_split(surface));
         if let Some(surface) = split.find(|surface| !interfaces.contains_key(surface.name())) {

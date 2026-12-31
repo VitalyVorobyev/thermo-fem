@@ -476,6 +476,13 @@ fn conductances_belong_to_split_surfaces() {
     assert!(SteadyConduction::new(&whole, &without, &SparseCholesky).is_ok());
     assert_eq!(model_error(&parts, &without), ThermalError::MissingConductance("joint".into()));
     assert_eq!(model_error(&whole, &valid), ThermalError::NotSplit("joint".into()));
+    // Two conductances for the same faces.
+    let mut data = two_elements();
+    let (_, faces) = data.surfaces.iter().find(|(name, _)| name == "joint").expect("a surface").clone();
+    data.surfaces.push(("cover".into(), faces));
+    let both = Mesh::new(data).and_then(|mesh| mesh.split(&["cover", "joint"])).expect("valid mesh");
+    let expected = ThermalError::OverlappingInterfaces { first: "cover".into(), second: "joint".into() };
+    assert_eq!(model_error(&both, &with("cover", 1.0)), expected);
     // A surface on the boundary.
     assert_eq!(model_error(&parts, &with("lower_a", 5.0)), ThermalError::NotSplit("lower_a".into()));
     // Like for all other quantities, names of other groups are as unknown as misspelled ones.

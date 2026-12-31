@@ -1,10 +1,11 @@
 //! Splitting a mesh at internal surfaces: which elements still share a node, compared with a search for connected
 //! elements around every node, and the number of nodes, counted by hand.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use thermo_fem::element::TET4_FACES;
 use thermo_fem::mesh::{Mesh, MeshData, MeshError, Triangles};
+use thermo_fem_io::{NodalError, nodal_rows};
 use validation::meshes::{Degree, add_faces, grid};
 
 const DEGREES: [(Degree, usize); 2] = [(Degree::Linear, 1), (Degree::Quadratic, 2)];
@@ -224,4 +225,63 @@ fn a_surface_that_cannot_open_is_an_error() {
     };
     assert_eq!(split(Degree::Linear).expect_err("no node inside"), MeshError::CannotOpen("window".into()));
     assert_eq!(split(Degree::Quadratic).expect("one node inside"), 1);
+}
+
+/// The same window next to a joint that opens: under one name, the open part must not hide the closed one.
+#[test]
+fn every_patch_of_a_surface_must_open() {
+    let patches: Select =
+        |[x, y, z]| z == 0.5 && (x >= 0.625 || (0.125..=0.25).contains(&x) && (0.125..=0.25).contains(&y));
+    let split = |degree| {
+        let mesh = Mesh::new(cube(degree, [8, 8, 2], &[("pads", patches)])).expect("valid mesh");
+        mesh.split(&["pads"]).map(|_| ())
+    };
+    assert_eq!(split(Degree::Linear), Err(MeshError::CannotOpen("pads".into())));
+    assert_eq!(split(Degree::Quadratic), Ok(()));
+}
+
+/// Cube of 2 x 2 x 2 cells whose elements belong to the region that `region` gives for the sides of x = 1/2 and z = 1/2
+/// they are on, split at both planes or only at the second one.
+fn regions(names: &[&str], surfaces: &[(&str, Select)], region: fn([bool; 2]) -> usize) -> Mesh {
+    let mut data = cube(Degree::Linear, [2, 2, 2], surfaces);
+    let mut elements = vec![Vec::new(); names.len()];
+    for e in 0..data.elements.len() {
+        let corners = &data.elements.nodes(e)[..4];
+        let is_above = |d: usize| corners.iter().map(|&n| data.nodes[n][d]).sum::<f64>() > 2.0;
+        elements[region([0, 2].map(is_above))].push(e);
+    }
+    data.regions = names.iter().map(|name| (*name).to_owned()).zip(elements).collect();
+    let split: Vec<_> = surfaces.iter().map(|(name, _)| *name).collect();
+    Mesh::new(data).and_then(|mesh| mesh.split(&split)).expect("valid mesh")
+}
+
+/// Two bonded parts `a` and `b` on a joint to `c`: the copy of a node at the line where all three meet is a result of both.
+#[test]
+fn nodal_rows_name_every_region_of_a_copy() {
+    let floor: Select = |[_, _, z]| z == 0.5;
+    let mesh = regions(&["a", "b", "c"], &[("floor", floor)], |[x, z]| if z { x.into() } else { 2 });
+    let rows = nodal_rows(&mesh).expect("different regions");
+    let at = |position: [f64; 3]| -> BTreeSet<_> {
+        rows.iter().filter(|(node, _)| mesh.nodes()[*node] == position).map(|(_, region)| *region).collect()
+    };
+    assert_eq!(at([0.5, 0.0, 0.5]), [Some("a"), Some("b"), Some("c")].into());
+    assert_eq!(at([0.0, 0.0, 0.5]), [Some("a"), Some("c")].into());
+    assert_eq!(at([1.0, 0.0, 0.5]), [Some("b"), Some("c")].into());
+    assert_eq!(at([0.5, 0.0, 1.0]), [None].into());
+    // 9 nodes away from the joint on each side, 3 nodes of the joint in three regions, and 6 in two.
+    assert_eq!(rows.len(), 18 + 9 + 12);
+    let keys: HashSet<_> = rows.iter().map(|(node, region)| (mesh.node_tags()[*node], region)).collect();
+    assert_eq!(keys.len(), rows.len());
+}
+
+/// Four blocks a, b, b, a around a line, all with joints between them: both copies of `a` at the line have the same name.
+#[test]
+fn nodal_rows_that_look_the_same_are_an_error() {
+    let floor: Select = |[_, _, z]| z == 0.5;
+    let wall: Select = |[x, _, _]| x == 0.5;
+    let surfaces = [("floor", floor), ("wall", wall)];
+    let mesh = regions(&["a", "b"], &surfaces, |[x, z]| usize::from(x != z));
+    assert!(matches!(nodal_rows(&mesh), Err(NodalError::Ambiguous { .. })));
+    let mesh = regions(&["a", "b", "c", "d"], &surfaces, |[x, z]| 2 * usize::from(x) + usize::from(z));
+    assert!(nodal_rows(&mesh).is_ok());
 }

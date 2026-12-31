@@ -49,7 +49,7 @@ used from Rust or with a [problem file](usage.md) and the program `thermo-fem`. 
 ### Joints
 
 A named surface between two parts can have a [finite conductance](heat-conduction.md#interfaces-with-finite-conductance), steady or transient, constant over the surface. Then the temperature jumps there, and results
-have two values at each of its nodes. Several joints can meet or cross. The heat through each joint is reported. Zero conductance separates the parts.
+have two values at each of its nodes. Several joints can meet or cross, but not share faces. The heat through each joint is reported. Zero conductance separates the parts.
 
 - In a problem file, a joint must lie between two regions. From Rust, a cut inside one region is possible too, but the heat reported for it has no meaning.
 - Conductance does not depend on temperature, pressure or time. The faces of both parts must match, as everywhere in the mesh.
