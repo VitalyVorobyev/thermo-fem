@@ -97,7 +97,7 @@ Heat is in W for a steady problem. For a transient one it is the heat in J since
 
 If anything goes wrong, the program prints the reason and ends with exit code 1.
 
-- Existing files of the same name are replaced. All VTU and PVD files that an earlier run wrote for a load case of the problem are removed at the start, so use another directory to keep them.
+- Existing files of the same name are replaced; they are removed at the start. If an earlier run had more output times, its files with higher numbers remain. `<case>.pvd` lists those of the last run.
 - Temperatures are written as soon as they are known, `report.json` and `<case>.pvd` at the end of each load case.
 - A load case that fails keeps the output times it has reached, `report.json` gives the reason under `error`, and the other cases are still solved.
 - If results cannot be written, the calculation ends.

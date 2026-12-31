@@ -148,8 +148,8 @@ fn a_case_that_fails_late_costs_no_other_results() {
     std::fs::create_dir_all(&output).expect("own directory");
     let problem = output.join("problem.toml");
     write_drifting_problem(&problem);
-    // Of an earlier run with more outputs, of another case, and results that this run does not write.
-    let old = ["drift-0003.vtu", "drift-12345.vtu", "steady.vtu", "drift-old.vtu", "other-0001.vtu"];
+    // The first one would be the third output of the case that fails. The others can be steady results of other problems.
+    let old = ["drift-0003.vtu", "drift-0004.vtu", "drift-2024.vtu", "steady.vtu", "other-0001.vtu"];
     for file in old {
         std::fs::write(output.join(file), "old").expect("own file");
     }
@@ -175,7 +175,7 @@ fn a_case_that_fails_late_costs_no_other_results() {
     assert_eq!(collection("drift.pvd").matches("<DataSet").count(), 2);
     assert_eq!(collection("steady.pvd").matches("<DataSet").count(), 3);
     assert!(output.join("drift-0002.vtu").exists());
-    assert_eq!(old.map(|file| output.join(file).exists()), [false, false, false, true, true]);
+    assert_eq!(old.map(|file| output.join(file).exists()), [false, true, true, true, true]);
 }
 
 /// The second output of the case `steady` cannot be written, because a directory has its name.
@@ -211,12 +211,15 @@ fn an_old_report_does_not_outlive_the_start() {
     let output = directory("old");
     std::fs::create_dir_all(output.join("nodal.csv")).expect("own directory");
     std::fs::write(output.join("report.json"), "old").expect("own file");
+    // A second name of the same file shows whether it is replaced, or overwritten, which could leave half a report.
+    std::fs::hard_link(output.join("report.json"), output.join("link")).expect("own file");
     let problem = format!("{VALIDATION}/cases/two_material_block/problem.toml");
     let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
     assert_eq!(result.status.code(), Some(1));
     let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
     let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
     assert!(report["cases"].as_object().is_some_and(serde_json::Map::is_empty), "{report}");
+    assert_eq!(std::fs::read_to_string(output.join("link")).expect("own file"), "old");
 }
 
 /// Reading only the first lines of the messages, as `head` does, must not cost any results.
@@ -235,6 +238,25 @@ fn results_do_not_depend_on_a_reader_of_the_messages() {
     for file in ["operation.vtu", "nodal.csv", "report.json"] {
         assert!(output.join(file).exists(), "{file}");
     }
+}
+
+/// The same for the messages on failed cases, which come before the results of the next case.
+#[test]
+fn results_do_not_depend_on_a_reader_of_the_errors() {
+    let output = directory("error-pipe");
+    std::fs::create_dir_all(&output).expect("own directory");
+    write_drifting_problem(&output.join("problem.toml"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thermo-fem"))
+        .arg("solve")
+        .arg(output.join("problem.toml"))
+        .arg("--output")
+        .arg(&output)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the program starts");
+    drop(child.stderr.take());
+    assert_eq!(child.wait().expect("the program ends").code(), Some(1));
+    assert!(output.join("steady.pvd").exists());
 }
 
 #[cfg(unix)]

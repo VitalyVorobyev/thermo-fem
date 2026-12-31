@@ -173,10 +173,17 @@ impl Report {
         self.cases.insert(case.into(), CaseReport::Transient { steps, error, outputs });
     }
 
-    /// Writes the report as JSON.
+    /// Writes the report as JSON. An existing file is replaced only after the new one is complete, which is `<path>.tmp` until then.
     pub fn write(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let mut text = serde_json::to_string_pretty(self)?;
         text.push('\n');
-        std::fs::write(path, text)
+        let mut temporary = path.as_ref().as_os_str().to_owned();
+        temporary.push(".tmp");
+        let written = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path));
+        if written.is_err() {
+            // Nothing can be done if this fails too, and the first error tells more.
+            let _ = std::fs::remove_file(&temporary);
+        }
+        written
     }
 }

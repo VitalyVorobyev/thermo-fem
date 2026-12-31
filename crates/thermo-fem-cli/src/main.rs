@@ -26,8 +26,8 @@ Solves steady or transient heat conduction for every load case of a problem file
 
 Results: report.json and, for each load case, <case>.vtu if the problem is steady. If it is transient,
 <case>-0001.vtu and so on for each output time, and <case>.pvd to open them together in ParaView.
-Files of the same name are replaced, and those of a load case from an earlier run removed. If a load
-case fails, the results it reached and the other cases are still written.";
+Files of the same name are replaced. If a load case fails, the results it reached and the other cases
+are still written.";
 
 fn main() -> ExitCode {
     // Paths need not be valid UTF-8, options are.
@@ -41,7 +41,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            print_error(&error);
             ExitCode::FAILURE
         }
     }
@@ -53,6 +53,11 @@ fn print(line: &str) -> Result<(), Box<dyn Error>> {
         Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(error.into()),
         _ => Ok(()),
     }
+}
+
+/// Prints an error. If nobody can read it, the exit code still tells of it, and the calculation must go on.
+fn print_error(message: &impl Display) {
+    let _ = writeln!(std::io::stderr(), "{message}");
 }
 
 fn is_option(argument: &OsStr) -> bool {
@@ -126,7 +131,7 @@ fn calculate(mesh: &Mesh, problem: &Problem, output: &Path, csv: bool) -> Result
         Some(Failure::Output(error)) => Err(no_access(error)),
         Some(Failure::Solver(error)) => {
             failed += 1;
-            eprintln!("load case `{name}`: {error}");
+            print_error(&format!("load case `{name}`: {error}"));
             Ok(())
         }
     };
@@ -191,11 +196,12 @@ fn calculate(mesh: &Mesh, problem: &Problem, output: &Path, csv: bool) -> Result
     }
 }
 
-/// Whether a file with the name of a load case and this ending is one of its results.
-fn is_result_suffix(suffix: &str) -> bool {
-    let is_number = |text: &str| text.len() >= 4 && text.bytes().all(|byte| byte.is_ascii_digit());
-    let output = suffix.strip_prefix('-').and_then(|rest| rest.strip_suffix(".vtu"));
-    matches!(suffix, ".vtu" | ".pvd") || output.is_some_and(is_number)
+/// Name of the VTU file of a load case, with the number of the output if it is transient.
+fn vtu_name(case: &str, output: Option<usize>) -> String {
+    match output {
+        None => format!("{case}.vtu"),
+        Some(number) => format!("{case}-{number:04}.vtu"),
+    }
 }
 
 /// Files with the results.
@@ -216,22 +222,29 @@ impl<'a> Results<'a> {
         csv: bool,
     ) -> Result<Self, Box<dyn Error>> {
         std::fs::create_dir_all(directory)?;
-        for entry in std::fs::read_dir(directory)? {
-            let entry = entry?;
-            let is_result = entry.file_name().to_str().is_some_and(|file| {
-                problem
-                    .cases
-                    .iter()
-                    .any(|(case, _)| file.strip_prefix(case.as_str()).is_some_and(is_result_suffix))
-            });
-            if is_result && !entry.file_type()?.is_dir() {
-                std::fs::remove_file(entry.path())
-                    .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+        // First, so that no report describes files that are gone.
+        let report = Report::new(mesh, "sparse Cholesky");
+        report.write(directory.join("report.json"))?;
+        for (case, _) in &problem.cases {
+            let files = match &problem.transient {
+                None => vec![vtu_name(case, None)],
+                Some(transient) => {
+                    let outputs =
+                        (1..=transient.output_times.len()).map(|number| vtu_name(case, Some(number)));
+                    outputs.chain([format!("{case}.pvd")]).collect()
+                }
+            };
+            for path in files.iter().map(|file| directory.join(file)) {
+                match std::fs::remove_file(&path) {
+                    // Writing the result will report a directory of this name.
+                    Err(error) if error.kind() != ErrorKind::NotFound && !path.is_dir() => {
+                        return Err(format!("{}: {error}", path.display()).into());
+                    }
+                    _ => {}
+                }
             }
         }
-        Report::new(mesh, "sparse Cholesky").write(directory.join("report.json"))?;
         let nodal = csv.then(|| NodalWriter::create(directory.join("nodal.csv"))).transpose()?;
-        let report = Report::new(mesh, "sparse Cholesky");
         Ok(Self { directory, mesh, nodal, report, messages: Vec::new() })
     }
 
@@ -244,8 +257,8 @@ impl<'a> Results<'a> {
         values: &[f64],
     ) -> Result<String, Box<dyn Error>> {
         let (file, time, at) = match output {
-            None => (format!("{case}.vtu"), 0.0, String::new()),
-            Some((number, time)) => (format!("{case}-{number:04}.vtu"), time, format!(" at {time} s")),
+            None => (vtu_name(case, None), 0.0, String::new()),
+            Some((number, time)) => (vtu_name(case, Some(number)), time, format!(" at {time} s")),
         };
         let temperature = Field { name: "T", values: FieldValues::Scalar(values) };
         write_vtu(self.directory.join(&file), self.mesh, &[temperature], &[])?;
