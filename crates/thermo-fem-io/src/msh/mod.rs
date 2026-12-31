@@ -68,8 +68,9 @@ pub enum MshError {
         /// Physical tag.
         tag: i32,
     },
-    /// A volume carries elements but no physical group, so its material is unknown.
-    #[error("volume {volume} belongs to no physical volume")]
+    /// A volume has no physical group, so its material is unknown. Gmsh may have left its elements out of
+    /// the file.
+    #[error("volume {volume} belongs to no physical volume; add it to one or delete it from the geometry")]
     NoRegion {
         /// Tag of the geometric volume.
         volume: i32,
@@ -123,9 +124,12 @@ fn assemble(contents: Contents) -> Result<MeshData, MshError> {
     let (tags, coordinates) = contents.nodes.ok_or(MshError::MissingSection("Nodes"))?;
     let blocks = contents.elements.ok_or(MshError::MissingSection("Elements"))?;
 
-    for ((dim, _), groups) in &entities {
+    for ((dim, entity), groups) in &entities {
         if let Some(&tag) = groups.iter().find(|&&tag| !names.iter().any(|n| (n.dim, n.tag) == (*dim, tag))) {
             return Err(MshError::UnnamedGroup { kind: KINDS[*dim], tag });
+        }
+        if *dim == 3 && groups.is_empty() {
+            return Err(MshError::NoRegion { volume: *entity });
         }
     }
     let in_group = |block: &ElementBlock, dim: usize, tag: i32| {

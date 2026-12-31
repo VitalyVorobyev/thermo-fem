@@ -174,7 +174,8 @@ fn physical_names(c: &mut Cursor) -> Result<Vec<GroupName>, MshError> {
             let (numbers, rest) = line.split_once('"')?;
             let mut numbers = numbers.split_whitespace();
             let dim = numbers.next()?.parse().ok().filter(|&dim| dim < KINDS.len())?;
-            let tag = numbers.next()?.parse().ok()?;
+            // The sign only encodes an orientation, here and in the entities.
+            let tag = numbers.next()?.parse::<i32>().ok()?.saturating_abs();
             let name = rest.strip_suffix('"')?.to_owned();
             numbers.next().is_none().then_some(GroupName { dim, tag, name })
         })();
@@ -204,7 +205,6 @@ fn entities(c: &mut Cursor) -> Result<Entities, MshError> {
             }
             let mut groups = Vec::new();
             for _ in 0..c.count("the number of physical tags")? {
-                // The sign only encodes an orientation.
                 groups.push(c.int("a physical tag")?.saturating_abs());
             }
             if dim > 0 {

@@ -176,7 +176,11 @@ fn errors_name_the_line_or_the_object() {
             "4 1 2 9\n",
             "physical surface `bottom` contains node 9, which belongs to no volume element",
         ),
-        ("1 0 0 0 1 1 1 1 4 1 1", "1 0 0 0 1 1 1 0 1 1", "volume 1 belongs to no physical volume"),
+        (
+            "1 0 0 0 1 1 1 1 4 1 1",
+            "1 0 0 0 1 1 1 0 1 1",
+            "volume 1 belongs to no physical volume; add it to one or delete it from the geometry",
+        ),
         ("1 0 0 0 1 1 1 1 4 1 1", "1 0 0 0 1 1 1 1 7 1 1", "the physical volume with tag 7 has no name"),
         // Found by the mesh checks
         ("2 1 2 1\n4 1 2 3", "2 7 2 1\n4 1 2 3", "surface `bottom` is empty"),
@@ -207,6 +211,24 @@ fn a_volume_in_two_regions_is_rejected() {
         .replace("1 0 0 0 1 1 1 1 4 1 1", "1 0 0 0 1 1 1 2 4 5 1 1");
     let error = parse_msh(text.as_bytes()).expect_err("two regions");
     assert_eq!(error.to_string(), "element 5 belongs to both region `other` and region `body`");
+}
+
+/// Gmsh leaves the elements of a volume without a physical group out of the file, so a forgotten part
+/// shows only in the list of entities.
+#[test]
+fn a_volume_without_region_and_elements_is_reported() {
+    let text = TETRAHEDRON
+        .replace("$Entities\n2 1 1 1\n", "$Entities\n2 1 1 2\n")
+        .replace("$EndEntities", "2 1 0 0 2 1 1 0 0\n$EndEntities");
+    let error = parse_msh(text.as_bytes()).expect_err("volume without region").to_string();
+    assert_eq!(error, "volume 2 belongs to no physical volume; add it to one or delete it from the geometry");
+}
+
+/// The sign of a physical tag stands for an orientation, in both places.
+#[test]
+fn negative_physical_tags_find_their_name() {
+    let text = TETRAHEDRON.replace("2 3 \"bottom\"", "2 -3 \"bottom\"");
+    assert!(parse_msh(text.as_bytes()).expect("valid file").surface("bottom").is_some());
 }
 
 #[test]
