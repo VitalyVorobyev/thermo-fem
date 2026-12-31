@@ -607,6 +607,65 @@ fn backward_euler_with_steps_of_any_length() {
     }
 }
 
+/// Surroundings that jump while the length of the steps stays the same. What a program keeps from the steps before then belongs to another temperature:
+/// from 4 K to 3000 K, the slope of the radiation grows by a factor of 4e8.
+#[test]
+fn jumps_of_the_surroundings_between_equal_steps() {
+    let radiator = Radiator::new();
+    let problem = radiator.problem();
+    for (cold, hot) in [(4.0, 3000.0), (4.0, 293.15), (293.15, 3000.0)] {
+        for step in [1e-3, 0.1, 10.0, 1e3, 1e5, 1e8] {
+            for method in METHODS {
+                let case = format!("{method:?}, from {cold} K to {hot} K, steps of {step} s");
+                let table = [(0.0, cold), (2.0 * step, cold), (2.0 * step, hot), (4.0 * step, hot)];
+                let loads = Radiator::loads(Value::Table(&table));
+                let intervals = [interval(2.0 * step, 2), interval(4.0 * step, 2)];
+                let found = integrate(&problem, cold, &loads, &intervals, method)
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+                let flow = |_: f64, t: f64| BETA * (hot.powi(4) - t.powi(4));
+                let equation = Scalar { capacity: 1.0, held: &|_| 0.0, flow: &flow, zero: 0.0 };
+                let mut expected = cold;
+                for (i, output) in found.iter().enumerate() {
+                    if i > 2 {
+                        let stages = equation.step(method, 0.0, step, expected).expect("above 0 K");
+                        expected = stages[stages.len() - 1].temperature;
+                    }
+                    for value in &output.values {
+                        assert_close(*value, expected, ITERATION * hot, &format!("{case}, output {i}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Steps of a length that was last used when the body was much hotter. Every stage must still be solved to rounding, which the balance of stored and
+/// radiated heat shows. The step length takes many values, because the iteration can end too early only if its changes happen to have a certain size.
+#[test]
+fn steps_of_a_length_used_at_another_temperature() {
+    let radiator = Radiator::new();
+    let problem = radiator.problem();
+    let mut largest = 0.0_f64;
+    for i in 0..100 {
+        // `4 β Δt T³` is 0.01 to 1 at 300 K, and 37 times as much at 1000 K.
+        let step = 0.1 * 100_f64.powf(f64::from(i) / 100.0);
+        let (first, second) = (step, step + 10.0 * (1.0 + 0.1 * f64::from(i % 7)));
+        let intervals = [interval(first, 1), interval(second, 20), interval(second + 3.0 * step, 3)];
+        let table = [(0.0, 300.0), (second, 300.0), (second, 330.0)];
+        let loads = Radiator::loads(Value::Table(&table));
+        let found = integrate(&problem, 1000.0, &loads, &intervals, TimeMethod::BackwardEuler)
+            .unwrap_or_else(|error| panic!("{step} s: {error}"));
+        for output in &found[1..] {
+            let missing =
+                (output.heat.radiation["skin"] - output.stored).abs() / Radiator::capacity() / 1000.0;
+            largest = largest.max(missing);
+        }
+    }
+    println!("largest imbalance {largest:.1e}");
+    // Rounding of some hundred operations in each of 24 steps.
+    assert!(largest <= 1e-12, "{largest:e}");
+}
+
 /// TR-BDF2 when a body is heated, with steps of any length, and when it cools as long as both stages of a step stay above 0 K. This is so for
 /// `β Δt T³ < 2.8` in cold surroundings, as the bisection shows.
 #[test]
@@ -653,8 +712,8 @@ fn automatic_steps_stay_above_absolute_zero_with_any_tolerance() {
     let problem = radiator.problem();
     for start in [10.0, 300.0, 3000.0] {
         for around in [0.1, 4.0] {
-            for tolerance in [1.0, 10.0, 100.0, 1000.0] {
-                for duration in [1e-3, 1.0, 1e3, 1e6] {
+            for tolerance in (0..20).map(|i| 10_f64.powf(0.1 + f64::from(i) / 5.0)) {
+                for duration in [0.1, 10.0, 1e3] {
                     let case = format!("{start} K, {around} K, tolerance {tolerance} K, {duration} s");
                     let loads = Radiator::loads(Value::Uniform(around));
                     let (outputs, _) = adapt(&problem, start, &loads, &[duration], tolerance)

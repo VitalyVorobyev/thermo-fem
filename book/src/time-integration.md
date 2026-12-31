@@ -45,11 +45,11 @@ With radiation, $\mathbf r$ also contains the flux $\mathbf q(\mathbf T)$ from t
 $$ \mathbf A \mathbf T - s\, \mathbf q(\mathbf T) = \mathbf b, \qquad \mathbf A = \mathbf C + s\,\mathbf K, \quad s = d\,\Delta t . $$
 
 These are again the equations for the minimum of a convex function, so [Newton's method with step control](heat-conduction.md#radiation-to-the-surroundings) finds the only solution. In one step the temperature, and with it the
-tangent, changes little. A factorization is therefore used for many stages and steps, as long as each solution with it reduces the error at least tenfold, and is then replaced by the one at the current temperature. The iteration
+tangent, changes little. A factorization is therefore used for many stages and steps, as long as each solution with it reduces the error at least tenfold and passes the same step control, and is then replaced by the one at the current temperature. The iteration
 continues until only rounding is left, so that the heat balance below holds as without radiation. The error estimate uses the factorization at hand.
 
 The overshoot of TR-BDF2 in [long steps](#long-steps-after-a-sudden-change) is worse with radiation: a body at 3000 K in surroundings of 4 K would get a negative absolute temperature, which is reported as an error. Automatic steps are
-short enough while it cools quickly, and a step whose result is below 0 K by no more than the tolerance is repeated with a shorter one. Backward Euler has no overshoot.
+short enough while it cools quickly, and a step whose result is below 0 K by no more than ten times the tolerance is repeated with a shorter one. Backward Euler has no overshoot.
 
 ## Heat over time
 

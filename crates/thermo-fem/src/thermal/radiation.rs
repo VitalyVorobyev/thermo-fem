@@ -280,8 +280,10 @@ impl System<'_> {
         let free = self.elimination.free();
         let zero = vec![0.0; temperature.len()];
         let mut factorizations = 0;
-        // Relative change by the step before, and whether the present factorization gave it.
-        let mut last: Option<(f64, bool)> = None;
+        // Relative changes by the last step with the present factorization, and by the last step with a tangent at its own temperature.
+        let mut last: Option<f64> = None;
+        let mut last_new: Option<f64> = None;
+        let mut is_second_attempt = false;
         let mut correction = 0.0;
         for _ in 0..MAX_ITERATIONS {
             let shift = self.middle(temperature);
@@ -296,55 +298,85 @@ impl System<'_> {
                 None => {
                     factorizations += 1;
                     let tangent = self.tangent(stage.matrix, stage.weight, temperature, stage.case.reference);
-                    analysis.factorize(self.elimination.reduce_matrix(&tangent))?
+                    match analysis.factorize(self.elimination.reduce_matrix(&tangent)) {
+                        Err(SolveError::NotPositiveDefinite { .. }) if !is_second_attempt => {
+                            // In a very long step, only radiation holds the temperature, and hardly does so at a few kelvin.
+                            is_second_attempt = true;
+                            let warm = self.warm_start(stage.case, stage.time, temperature)?;
+                            free.iter().for_each(|&node| temperature[node] = warm);
+                            last_new = None;
+                            continue;
+                        }
+                        result => result?,
+                    }
                 }
             };
             let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
             let direction = self.elimination.expand(&current.solve(&reduced)?.values, &zero);
             let change = self.relative_change(stage.case, stage.time, temperature, &direction)?;
-            let ratio = last.map(|(last, _)| change / last);
-            let is_proven = last.is_some_and(|(_, is_same)| is_same);
             let is_rounding = self.is_rounding(stage, temperature, &net);
-            if is_proven
-                && change > CONVERGED_CHANGE
-                && !is_rounding
-                && ratio.is_some_and(|ratio| ratio > SLOW_RATIO)
-            {
-                last = last.map(|(change, _)| (change, false));
+            let ratio = last.map(|last| change / last);
+            if !is_new && !is_rounding && ratio.is_some_and(|ratio| ratio > SLOW_RATIO) {
+                last = None;
                 continue;
             }
-            let factor = if is_new && change > QUADRATIC_CHANGE && !is_rounding {
+            let factor = if change > QUADRATIC_CHANGE && !is_rounding {
                 self.step_length(stage, temperature, &net, &direction)?
             } else {
                 1.0
             };
+            // The proof that a step decreases the function needs the tangent at its start.
+            if !is_new && factor < 1.0 {
+                last = None;
+                continue;
+            }
             *temperature = moved(temperature, factor, &direction);
             correction = direction.iter().fold(0.0, |largest: f64, step| largest.max((factor * step).abs()));
-            let is_done = match ratio {
-                // The next change would be about the square of this one.
-                _ if is_new && change <= CONVERGED_CHANGE => true,
-                // Only rounding is left.
-                Some(ratio) if ratio >= 0.5 && (is_new || is_proven) => {
-                    change <= QUADRATIC_CHANGE || is_rounding
+            let is_done = if is_new {
+                // The next change would be about the square of this one. If it is not much smaller than the one before, only rounding is left.
+                let stagnates = last_new.is_some_and(|last| change >= 0.5 * last);
+                change <= CONVERGED_CHANGE || (change <= QUADRATIC_CHANGE || is_rounding) && stagnates
+            } else {
+                match ratio {
+                    // All later changes together, as a geometric series.
+                    Some(ratio) if ratio <= SLOW_RATIO => {
+                        change * ratio / (1.0 - ratio) <= CONVERGED_CHANGE * CONVERGED_CHANGE
+                    }
+                    Some(_) => is_rounding,
+                    // How fast an old factorization converges is not known after one step.
+                    None => change <= CONVERGED_CHANGE * CONVERGED_CHANGE,
                 }
-                // All later changes together, as a geometric series.
-                Some(ratio) if is_proven => {
-                    change * ratio / (1.0 - ratio) <= CONVERGED_CHANGE * CONVERGED_CHANGE
-                }
-                // How fast an old factorization converges is not known after one step.
-                _ => change <= CONVERGED_CHANGE * CONVERGED_CHANGE,
             };
             // The tangent changes by three times the relative change of the temperature, and the next change shrinks by as much.
-            let is_kept = is_done || !(is_new && 3.0 * change > SLOW_RATIO);
+            let is_kept = is_done || !is_new || 3.0 * change <= SLOW_RATIO;
             if is_kept {
                 *factorization = Some(current);
             }
             if is_done {
                 return Ok(factorizations);
             }
-            last = Some((change, is_kept));
+            last = is_kept.then_some(change);
+            if is_new {
+                last_new = Some(change);
+            }
         }
         Err(ThermalError::NoConvergence { iterations: MAX_ITERATIONS, correction })
+    }
+
+    /// Uniform temperature relative to the reference of `case` that is not below the solution on any radiating surface that holds the temperature of
+    /// its part alone: none is hotter than all surroundings and all of `temperature`, unless it has to emit heat supplied.
+    fn warm_start(&self, case: Case<'_>, time: Instant, temperature: &[f64]) -> Result<f64, ThermalError> {
+        let mut highest = temperature.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        for (name, value) in &case.loads.surroundings {
+            integrate_surface(self.mesh, self.radiators[name].0, |point| {
+                let quantity = "temperature of the surroundings";
+                highest = highest.max(case.temperature(quantity, name, value, point.position, time)?);
+                Ok(())
+            })?;
+        }
+        let (_, heat) = self.load(case, time)?;
+        let [_, high_start] = self.starts(case, highest + case.reference, &heat);
+        Ok(high_start)
     }
 
     /// Middle between the lowest and the highest temperature that is not prescribed.

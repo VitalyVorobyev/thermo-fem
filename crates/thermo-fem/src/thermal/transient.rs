@@ -418,11 +418,11 @@ impl<'a> TransientConduction<'a> {
                 let error = self.error(&attempt, &method, &mut matrices[0])?;
                 // The error of a step grows with the third power of its size. Aim at half the tolerance.
                 let doublings = (tolerance / 2.0 / error).log2() / 3.0;
-                // An allowed error can lead below absolute zero, where a shorter step stays above it. Temperatures further below are not
-                // due to the size of the step.
+                // An allowed error can lead below absolute zero, where a shorter step stays above it. In long steps, the error can be a few
+                // times larger than its estimate. Temperatures much further below are not due to the size of the step.
                 let lowest =
                     attempt.values.iter().copied().fold(f64::INFINITY, f64::min) + attempt.case.reference;
-                let is_too_cold = lowest <= 0.0 && lowest >= -tolerance && level < finest;
+                let is_too_cold = lowest <= 0.0 && lowest >= -10.0 * tolerance && level < finest;
                 if error <= tolerance && !is_too_cold {
                     statistics.accepted += 1;
                     current = self.accept(&mut state, &mut case, attempt, time, step, &method);

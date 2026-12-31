@@ -817,6 +817,49 @@ fn a_radiating_body_in_equilibrium_does_not_drift() {
     }
 }
 
+/// One step far longer than any time constant warms a cold bar of polished metal to the temperature `T_s` of its surroundings.
+///
+/// At 4 K the slope of the radiation, 4 ε σ T³ = 2.9e-7 W/(m² K), is less than 1e-12 of the conductance `k / Δx` of the thin layers, so that it vanishes
+/// in rounding. At the solution it is at least 400 times as large.
+///
+/// What the step leaves, with `r = ρ c L / (Δt h)`, `h = 4 ε σ T_s³`, and heat flows of at least `h |T_s - T| / 4` for `0 < T < T_s`: backward Euler leaves `ρ c L (T - T_0) / Δt`
+/// of the flux, so `|T_s - T| ≤ 4 r T_s`. In TR-BDF2, the flux at `γ Δt` is that at the start with the opposite sign, up to `ρ c L (T_1 - T_0) / (d Δt)`, and `T_1 < 2^(1/4) T_s`.
+/// At the end `ρ c L / (d Δt) (1 + 2^(1/4) w / d) T_s` = 8.4 r h T_s remains, so `|T_s - T| ≤ 34 r T_s`.
+#[test]
+fn a_very_long_step_from_a_few_kelvin() {
+    const K: f64 = 237.0;
+    const EMISSIVITY: f64 = 0.02;
+    const START: f64 = 4.0;
+    for (degree, ratio, end) in DEGREES
+        .into_iter()
+        .flat_map(|degree| [(degree, 100.0, "x0"), (degree, 100.0, "x1"), (degree, 1e4, "x0")])
+    {
+        let mesh = thin_layers(degree, ratio);
+        let model = ConductionModel {
+            conductivities: named([("body", isotropic(K))]),
+            emissivities: named([(end, EMISSIVITY)]),
+            ..Default::default()
+        };
+        let capacities = named([("body", CAPACITY)]);
+        let problem =
+            TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+        for (around, step) in [(30.0, 1e12), (30.0, 1e15), (300.0, 1e11), (300.0, 1e13), (3000.0, 1e11)] {
+            let loads =
+                ThermalLoads { surroundings: named([(end, Value::Uniform(around))]), ..Default::default() };
+            let film = 4.0 * EMISSIVITY * STEFAN_BOLTZMANN * f64::powi(around, 3);
+            let remains = CAPACITY * 0.02 / (step * film);
+            for method in METHODS {
+                let intervals = [Interval { end: step, steps: 1 }];
+                let found = integrate(&problem, Value::Uniform(START), &loads, &intervals, method);
+                let error = largest(found[1].values.iter().map(|t| (t / around - 1.0).abs()));
+                let case = format!("{degree:?}, {method:?}, {ratio} {end}, {around} K, {step:e} s");
+                println!("{case}: {error:.1e} of {:.1e}", 34.0 * remains);
+                assert!(error <= 34.0 * remains + SOLVER_PRECISION, "{case}: {error:e}");
+            }
+        }
+    }
+}
+
 /// A difference of 0.01 K decays like that with convection of the film coefficient `h = 4 ε σ T_s³`, which is linear and has its own tests.
 ///
 /// The exact coefficient is `ε σ (T + T_s) (T² + T_s²)`, larger than h by at most the fraction `1.5 · 0.01 K / T_s` = 5.1e-5. A relative change `δ` of the rate changes `θ e^(-λ t)` by at most
