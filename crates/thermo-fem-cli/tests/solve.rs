@@ -266,6 +266,49 @@ fn a_joint_with_a_conductance_is_solved_and_written() {
     assert!(heat["imbalance"].as_f64().is_some_and(|value| value.abs() < 1e-7), "{heat}");
 }
 
+/// Four elements around a line, in the regions a, b, a and b, with joints between them. Both copies of `a` at the line look the same in
+/// `nodal.csv`, but not in the other files.
+#[test]
+fn joints_that_nodal_results_cannot_describe_are_reported_first() {
+    let mut mesh = String::from(
+        "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n$PhysicalNames\n3\n2 1 \"joint\"\n3 2 \"a\"\n3 3 \"b\"\n",
+    );
+    mesh += "$EndPhysicalNames\n$Entities\n0 0 1 2\n1 -1 -1 0 1 1 1 1 1 0\n";
+    mesh += "1 -1 -1 0 1 1 1 1 2 0\n2 -1 -1 0 1 1 1 1 3 0\n$EndEntities\n";
+    mesh +=
+        "$Nodes\n1 6 1 6\n3 1 0 6\n1\n2\n3\n4\n5\n6\n0 0 0\n0 0 1\n1 0 0\n0 1 0\n-1 0 0\n0 -1 0\n$EndNodes\n";
+    mesh += "$Elements\n3 8 1 8\n2 1 2 4\n1 1 2 3\n2 1 2 4\n3 1 2 5\n4 1 2 6\n";
+    mesh += "3 1 4 2\n5 1 3 4 2\n6 1 5 6 2\n3 2 4 2\n7 1 4 5 2\n8 1 6 3 2\n$EndElements\n";
+    let output = directory("ambiguous");
+    std::fs::create_dir_all(&output).expect("own directory");
+    std::fs::write(output.join("mesh.msh"), mesh).expect("own file");
+    let problem = output.join("problem.toml");
+    let text = r#"
+format = 1
+mesh = "mesh.msh"
+[materials.metal]
+conductivity = 10.0
+[regions]
+a = { material = "metal" }
+b = { material = "metal" }
+[conductance]
+joint = 100.0
+[cases.operation]
+temperature = { joint = 300.0 }
+"#;
+    std::fs::write(&problem, text).expect("own file");
+    let [problem, results] = [problem, output.join("results")].map(|path| path.display().to_string());
+    let result = run(&["solve", &problem, "--output", &results, "--csv"]);
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{message}");
+    assert!(message.contains("mesh.msh: node ") && message.contains("without --csv"), "{message}");
+    assert!(!message.contains("cannot write") && !Path::new(&results).exists(), "{message}");
+
+    let result = run(&["solve", &problem, "--output", &results]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(Path::new(&results).join("operation.vtu").exists());
+}
+
 /// Reading only the first lines of the messages, as `head` does, must not cost any results.
 #[test]
 fn results_do_not_depend_on_a_reader_of_the_messages() {

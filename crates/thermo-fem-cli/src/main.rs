@@ -95,7 +95,10 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     problem.check_names(&mesh).map_err(|error| format!("{}: {error}", path.display()))?;
     let joints: Vec<_> = problem.model.conductances.keys().map(String::as_str).collect();
     let mesh = mesh.split(&joints).map_err(|error| format!("{}: conductance: {error}", path.display()))?;
-    calculate(&mesh, &problem, &output, csv)
+    let rows = csv.then(|| nodal_rows(&mesh)).transpose();
+    let rows =
+        rows.map_err(|error| format!("{}: {error}, or solve without --csv", problem.mesh.display()))?;
+    calculate(&mesh, &problem, &output, rows)
 }
 
 /// Why a load case ended early.
@@ -123,9 +126,16 @@ impl Display for Failure {
 
 /// Solves all load cases and writes temperatures as soon as they are known. A case that fails keeps the results it has, and does
 /// not stop the others.
-fn calculate(mesh: &Mesh, problem: &Problem, output: &Path, csv: bool) -> Result<(), Box<dyn Error>> {
+///
+/// With `rows`, also writes `nodal.csv`.
+fn calculate(
+    mesh: &Mesh,
+    problem: &Problem,
+    output: &Path,
+    rows: Option<Rows<'_>>,
+) -> Result<(), Box<dyn Error>> {
     let no_access = |error: Box<dyn Error>| format!("cannot write to {}: {error}", output.display());
-    let open = || Results::create(output, mesh, problem, csv).map_err(no_access);
+    let open = || Results::create(output, mesh, problem, rows).map_err(no_access);
     let mut failed = 0;
     // At once, because an error of the output can follow.
     let mut check = |name: &str, failure: Option<Failure>| match failure {
@@ -206,11 +216,13 @@ fn vtu_name(case: &str, output: Option<usize>) -> String {
     }
 }
 
+/// Node and region of every row of an output in `nodal.csv`, see [`nodal_rows`].
+type Rows<'a> = Vec<(usize, Option<&'a str>)>;
+
 /// The file `nodal.csv`.
 struct Nodal<'a> {
     file: NodalWriter,
-    /// Node and region of every row of an output, see [`nodal_rows`].
-    rows: Vec<(usize, Option<&'a str>)>,
+    rows: Rows<'a>,
 }
 
 /// Files with the results.
@@ -228,10 +240,8 @@ impl<'a> Results<'a> {
         directory: &'a Path,
         mesh: &'a Mesh,
         problem: &Problem,
-        csv: bool,
+        rows: Option<Rows<'a>>,
     ) -> Result<Self, Box<dyn Error>> {
-        // Before anything is written.
-        let rows = csv.then(|| nodal_rows(mesh)).transpose()?;
         std::fs::create_dir_all(directory)?;
         // First, so that no report describes files that are gone.
         let report = Report::new(mesh, "sparse Cholesky");
