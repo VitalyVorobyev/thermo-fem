@@ -280,8 +280,27 @@ impl<'a> TransientConduction<'a> {
         tolerance: f64,
         mut output: impl FnMut(&TransientTemperature),
     ) -> Result<StepStatistics, ThermalError> {
+        self.try_solve_adaptive(initial, loads, ends, tolerance, |state| {
+            output(state);
+            Ok(())
+        })
+    }
+
+    /// Like [`solve_adaptive`](Self::solve_adaptive), but ends as soon as `output` returns an error, for example because a
+    /// result cannot be stored.
+    ///
+    /// # Errors
+    /// Those of `solve_adaptive` and that of `output`.
+    pub fn try_solve_adaptive<E: From<ThermalError>>(
+        &self,
+        initial: Value<'_>,
+        loads: &ThermalLoads<'_>,
+        ends: &[f64],
+        tolerance: f64,
+        mut output: impl FnMut(&TransientTemperature) -> Result<(), E>,
+    ) -> Result<StepStatistics, E> {
         if !(tolerance > 0.0 && tolerance.is_finite()) {
-            return Err(ThermalError::Tolerance(tolerance));
+            return Err(ThermalError::Tolerance(tolerance).into());
         }
         let method = TR_BDF2;
         let tables = loads.tables_with_ends(ends);
@@ -292,7 +311,7 @@ impl<'a> TransientConduction<'a> {
         if ends.is_empty() {
             self.begin_interval(&mut state, case, jump_distance(0.0, 1.0))?;
             state.stored = self.stored(&state.values, &initial);
-            output(&state);
+            output(&state)?;
         }
 
         let mut statistics = StepStatistics::default();
@@ -313,7 +332,7 @@ impl<'a> TransientConduction<'a> {
             let mut position = 0_u64;
             if start == 0.0 {
                 state.stored = self.stored(&state.values, &initial);
-                output(&state);
+                output(&state)?;
             }
             while position < 1 << level {
                 let count = (1_u64 << level) as f64;
@@ -329,7 +348,7 @@ impl<'a> TransientConduction<'a> {
                 // With more, a pulse can lie between them.
                 if has_kinks(loads, state.time, time) {
                     if level >= finest {
-                        return Err(ThermalError::StepTooSmall { time: state.time });
+                        return Err(ThermalError::StepTooSmall { time: state.time }.into());
                     }
                     (level, position) = (level + 1, position * 2);
                     continue;
@@ -359,7 +378,7 @@ impl<'a> TransientConduction<'a> {
                     statistics.accepted += 1;
                     current = self.accept(&mut state, attempt, time, step, &method);
                     state.stored = self.stored(&state.values, &initial);
-                    output(&state);
+                    output(&state)?;
                     position += 1;
                     let mut growth = doublings.floor().clamp(0.0, 3.0) as u32;
                     let allowed = step * f64::from(1 << growth);
@@ -372,7 +391,7 @@ impl<'a> TransientConduction<'a> {
                     statistics.rejected += 1;
                     current = attempt.into_start();
                     if level >= finest {
-                        return Err(ThermalError::StepTooSmall { time: state.time });
+                        return Err(ThermalError::StepTooSmall { time: state.time }.into());
                     }
                     let halvings = ((-doublings).ceil().clamp(1.0, 10.0) as u32).min(finest - level);
                     (level, position) = (level + halvings, position << halvings);

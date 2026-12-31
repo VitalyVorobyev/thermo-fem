@@ -2,13 +2,14 @@
 
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
+use std::fmt::{Display, Formatter};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::mesh::Mesh;
-use thermo_fem::thermal::{SteadyConduction, TransientConduction, Value};
+use thermo_fem::thermal::{SteadyConduction, ThermalError, TransientConduction, Value};
 use thermo_fem_io::{
     Field, FieldValues, MshError, NodalRecord, NodalWriter, OutputReport, Problem, ProblemError, Report,
     read_msh, read_problem, write_collection, write_vtu,
@@ -25,8 +26,8 @@ Solves steady or transient heat conduction for every load case of a problem file
 
 Results: report.json and, for each load case, <case>.vtu if the problem is steady. If it is transient,
 <case>-0001.vtu and so on for each output time, and <case>.pvd to open them together in ParaView.
-Files of the same name are replaced. If a load case fails, the results it reached and the other cases
-are still written.";
+Files of the same name are replaced, and those of a load case from an earlier run removed. If a load
+case fails, the results it reached and the other cases are still written.";
 
 fn main() -> ExitCode {
     // Paths need not be valid UTF-8, options are.
@@ -90,25 +91,59 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     calculate(&mesh, &problem, &output, csv)
 }
 
-/// Solves all load cases and writes every result as soon as it is known. A case that fails keeps the results it has, and does not
-/// stop the others.
+/// Why a load case ended early.
+enum Failure {
+    /// It cannot be solved. This does not affect other cases.
+    Solver(ThermalError),
+    /// Its results cannot be written, and so nor can those of other cases.
+    Output(Box<dyn Error>),
+}
+
+impl From<ThermalError> for Failure {
+    fn from(error: ThermalError) -> Self {
+        Self::Solver(error)
+    }
+}
+
+impl Display for Failure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Solver(error) => error.fmt(f),
+            Self::Output(error) => error.fmt(f),
+        }
+    }
+}
+
+/// Solves all load cases and writes temperatures as soon as they are known. A case that fails keeps the results it has, and does
+/// not stop the others.
 fn calculate(mesh: &Mesh, problem: &Problem, output: &Path, csv: bool) -> Result<(), Box<dyn Error>> {
     let no_access = |error: Box<dyn Error>| format!("cannot write to {}: {error}", output.display());
-    let open = || Results::create(output, mesh, csv).map_err(no_access);
-    let mut errors = Vec::new();
+    let open = || Results::create(output, mesh, problem, csv).map_err(no_access);
+    let mut failed = 0;
+    // At once, because an error of the output can follow.
+    let mut check = |name: &str, failure: Option<Failure>| match failure {
+        None => Ok(()),
+        Some(Failure::Output(error)) => Err(no_access(error)),
+        Some(Failure::Solver(error)) => {
+            failed += 1;
+            eprintln!("load case `{name}`: {error}");
+            Ok(())
+        }
+    };
     let mut results;
     match &problem.transient {
         None => {
             let conduction = SteadyConduction::new(mesh, &problem.model, &SparseCholesky)?;
             results = open()?;
             for (name, case) in &problem.cases {
-                let result = conduction.solve(&case.loads()).map_err(|error| error.to_string());
-                if let Ok(state) = &result {
-                    results.write(name, None, &state.values).map_err(no_access)?;
-                }
-                results.report.add_steady(name, result.as_ref().map_err(String::clone));
-                errors.extend(result.err().map(|error| format!("load case `{name}`: {error}")));
-                results.write_report().map_err(no_access)?;
+                let result = conduction.solve(&case.loads()).map_err(Failure::Solver).and_then(|state| {
+                    results.write(name, None, &state.values).map_err(Failure::Output)?;
+                    Ok(state)
+                });
+                results.report.add_steady(name, result.as_ref().map_err(Failure::to_string));
+                let reported = results.write_report();
+                check(name, result.err())?;
+                reported.map_err(no_access)?;
             }
         }
         Some(transient) => {
@@ -120,25 +155,28 @@ fn calculate(mesh: &Mesh, problem: &Problem, output: &Path, csv: bool) -> Result
                 let loads = case.loads();
                 let ends = loads.interval_ends(&transient.output_times);
                 let (mut files, mut outputs) = (Vec::new(), Vec::new());
-                let mut written = Ok(());
-                let result =
-                    conduction.solve_adaptive(initial, &loads, &ends, transient.tolerance, |state| {
+                let result: Result<_, Failure> =
+                    conduction.try_solve_adaptive(initial, &loads, &ends, transient.tolerance, |state| {
                         // The ends of intervals are met exactly.
-                        if written.is_ok() && transient.output_times.contains(&state.time) {
-                            let output = Some((files.len() + 1, state.time));
-                            written = results.write(name, output, &state.values).map(|file| {
-                                files.push((state.time, file));
-                                outputs.push(OutputReport::new(state));
-                            });
+                        if transient.output_times.contains(&state.time) {
+                            let number = files.len() + 1;
+                            let file = results.write(name, Some((number, state.time)), &state.values);
+                            files.push((state.time, file.map_err(Failure::Output)?));
+                            outputs.push(OutputReport::new(state));
                         }
+                        Ok(())
                     });
-                written.map_err(no_access)?;
-                write_collection(output.join(format!("{name}.pvd")), &files)
-                    .map_err(|error| no_access(error.into()))?;
-                let result = result.map_err(|error| error.to_string());
-                errors.extend(result.as_ref().err().map(|error| format!("load case `{name}`: {error}")));
-                results.report.add_transient(name, outputs, result);
-                results.write_report().map_err(no_access)?;
+                // Both also after an error, for the outputs that exist.
+                let listed = write_collection(output.join(format!("{name}.pvd")), &files);
+                let (statistics, failure) = match result {
+                    Ok(statistics) => (Ok(statistics), None),
+                    Err(failure) => (Err(failure.to_string()), Some(failure)),
+                };
+                results.report.add_transient(name, outputs, statistics);
+                let reported = results.write_report();
+                check(name, failure)?;
+                listed.map_err(|error| no_access(error.into()))?;
+                reported.map_err(no_access)?;
             }
         }
     }
@@ -147,7 +185,17 @@ fn calculate(mesh: &Mesh, problem: &Problem, output: &Path, csv: bool) -> Result
         print(message)?;
     }
     print(&format!("results written to {}", output.display()))?;
-    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n").into()) }
+    match failed {
+        0 => Ok(()),
+        _ => Err(format!("{failed} of {} load cases failed", problem.cases.len()).into()),
+    }
+}
+
+/// Whether a file with the name of a load case and this ending is one of its results.
+fn is_result_suffix(suffix: &str) -> bool {
+    let is_number = |text: &str| text.len() >= 4 && text.bytes().all(|byte| byte.is_ascii_digit());
+    let output = suffix.strip_prefix('-').and_then(|rest| rest.strip_suffix(".vtu"));
+    matches!(suffix, ".vtu" | ".pvd") || output.is_some_and(is_number)
 }
 
 /// Files with the results.
@@ -160,8 +208,28 @@ struct Results<'a> {
 }
 
 impl<'a> Results<'a> {
-    fn create(directory: &'a Path, mesh: &'a Mesh, csv: bool) -> Result<Self, Box<dyn Error>> {
+    /// Prepares the directory. Files that this run will write must not remain from an earlier one if it fails or is interrupted.
+    fn create(
+        directory: &'a Path,
+        mesh: &'a Mesh,
+        problem: &Problem,
+        csv: bool,
+    ) -> Result<Self, Box<dyn Error>> {
         std::fs::create_dir_all(directory)?;
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let is_result = entry.file_name().to_str().is_some_and(|file| {
+                problem
+                    .cases
+                    .iter()
+                    .any(|(case, _)| file.strip_prefix(case.as_str()).is_some_and(is_result_suffix))
+            });
+            if is_result && !entry.file_type()?.is_dir() {
+                std::fs::remove_file(entry.path())
+                    .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+            }
+        }
+        Report::new(mesh, "sparse Cholesky").write(directory.join("report.json"))?;
         let nodal = csv.then(|| NodalWriter::create(directory.join("nodal.csv"))).transpose()?;
         let report = Report::new(mesh, "sparse Cholesky");
         Ok(Self { directory, mesh, nodal, report, messages: Vec::new() })

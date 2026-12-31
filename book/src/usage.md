@@ -95,5 +95,9 @@ Two pairs with the same time make a jump. In the example, the power rises for 30
 
 Heat is in W for a steady problem. For a transient one it is the heat in J since time 0, and `stored` is the part that remained in the body.
 
-Existing files of the same name are replaced. If anything goes wrong, the program prints the reason and ends with exit code 1.
-Results are written as soon as they are known. A load case that fails keeps the output times it has reached, `report.json` gives the reason under `error`, and the other cases are still solved.
+If anything goes wrong, the program prints the reason and ends with exit code 1.
+
+- Existing files of the same name are replaced. All VTU and PVD files that an earlier run wrote for a load case of the problem are removed at the start, so use another directory to keep them.
+- Temperatures are written as soon as they are known, `report.json` and `<case>.pvd` at the end of each load case.
+- A load case that fails keeps the output times it has reached, `report.json` gives the reason under `error`, and the other cases are still solved.
+- If results cannot be written, the calculation ends.

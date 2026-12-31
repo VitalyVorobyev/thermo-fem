@@ -117,10 +117,9 @@ fn a_transient_problem_is_solved_and_written() {
     assert!(!output.join("warmup.vtu").exists());
 }
 
-/// Two prescribed temperatures that agree until 60 s and then drift apart at their common edge stop a case after two outputs.
-/// Its results so far and the other case remain.
-#[test]
-fn a_case_that_fails_late_costs_no_other_results() {
+/// Case `drift`: two prescribed temperatures that agree until 60 s and then drift apart at their common edge, which stops it after
+/// two of three outputs. Case `steady` has no such problem.
+fn write_drifting_problem(path: &Path) {
     let text = std::fs::read_to_string(format!("{VALIDATION}/cases/warmup_assembly/problem.toml"));
     let text = text.expect("the problem of the warm-up");
     let start = text.find("[convection]").expect("a section");
@@ -139,10 +138,21 @@ flux = { mount = 100.0 }
 temperature = { lit = "22 °C", air = "22 °C" }
 flux = { mount = 100.0 }
 "#;
+    std::fs::write(path, text).expect("own file");
+}
+
+/// The results so far and the other case remain, and nothing in the directory is from an earlier run.
+#[test]
+fn a_case_that_fails_late_costs_no_other_results() {
     let output = directory("late");
     std::fs::create_dir_all(&output).expect("own directory");
     let problem = output.join("problem.toml");
-    std::fs::write(&problem, text).expect("own file");
+    write_drifting_problem(&problem);
+    // Of an earlier run with more outputs, of another case, and results that this run does not write.
+    let old = ["drift-0003.vtu", "drift-12345.vtu", "steady.vtu", "drift-old.vtu", "other-0001.vtu"];
+    for file in old {
+        std::fs::write(output.join(file), "old").expect("own file");
+    }
     let [problem, directory] = [&problem, &output].map(|path| path.to_str().expect("UTF-8"));
     let result = run(&["solve", problem, "--output", directory, "--csv"]);
     let message = String::from_utf8_lossy(&result.stderr);
@@ -164,7 +174,49 @@ flux = { mount = 100.0 }
     let collection = |name: &str| std::fs::read_to_string(output.join(name)).expect("a collection");
     assert_eq!(collection("drift.pvd").matches("<DataSet").count(), 2);
     assert_eq!(collection("steady.pvd").matches("<DataSet").count(), 3);
-    assert!(output.join("drift-0002.vtu").exists() && !output.join("drift-0003.vtu").exists());
+    assert!(output.join("drift-0002.vtu").exists());
+    assert_eq!(old.map(|file| output.join(file).exists()), [false, false, false, true, true]);
+}
+
+/// The second output of the case `steady` cannot be written, because a directory has its name.
+#[test]
+fn an_output_that_cannot_be_written_costs_no_other_results() {
+    let output = directory("blocked");
+    std::fs::create_dir_all(output.join("steady-0002.vtu")).expect("own directory");
+    let problem = output.join("problem.toml");
+    write_drifting_problem(&problem);
+    std::fs::write(output.join("nodal.csv"), "own data").expect("own file");
+    let [problem, directory] = [&problem, &output].map(|path| path.to_str().expect("UTF-8"));
+    let result = run(&["solve", problem, "--output", directory]);
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{message}");
+    // Both reasons, also that of the case before.
+    assert!(message.contains("different temperatures"), "{message}");
+    assert!(message.contains("cannot write to") && message.contains("steady-0002.vtu"), "{message}");
+
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let steady = &report["cases"]["steady"];
+    assert!(steady["error"].as_str().is_some_and(|e| e.contains("steady-0002.vtu")), "{steady}");
+    assert_eq!(steady["outputs"].as_array().map(Vec::len), Some(1));
+    let collection = std::fs::read_to_string(output.join("steady.pvd")).expect("a collection");
+    assert_eq!(collection.matches("<DataSet").count(), 1);
+    // Without `--csv` this file is not one of the results.
+    assert_eq!(std::fs::read_to_string(output.join("nodal.csv")).expect("own file"), "own data");
+}
+
+/// A run that is interrupted before its first case ends must not leave the report of an earlier run.
+#[test]
+fn an_old_report_does_not_outlive_the_start() {
+    let output = directory("old");
+    std::fs::create_dir_all(output.join("nodal.csv")).expect("own directory");
+    std::fs::write(output.join("report.json"), "old").expect("own file");
+    let problem = format!("{VALIDATION}/cases/two_material_block/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert_eq!(result.status.code(), Some(1));
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert!(report["cases"].as_object().is_some_and(serde_json::Map::is_empty), "{report}");
 }
 
 /// Reading only the first lines of the messages, as `head` does, must not cost any results.
