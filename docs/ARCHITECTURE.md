@@ -47,8 +47,10 @@ energy or force balance, iteration counts, and the supports used. One result per
 because optical post-processing needs it (`book/src/optics.md`). Zernike fits and optical formats stay downstream.
 
 **Files.** The manifest is TOML with a format version; unknown keys are errors. Results are a binary VTU with all fields, a
-`report.json`, and optionally `nodal.csv` with the columns of the reference data (`docs/VERIFICATION.md`) plus `case` and
-`region`. These formats may still change before release 0.1; the first implementation settles the details here.
+`report.json`, and optionally `nodal.csv`. The VTU also holds mesh tags (`node`, `element`) and the index of each element's `region`; its
+arrays are inline base64, because the raw appended form is not valid XML and `meshio` fails to read it without compression. `nodal.csv` has the
+columns of the reference data (`docs/VERIFICATION.md`), then `case` and `region`; `region` is set only where a node has two values at an
+interface. These formats may still change before release 0.1.
 
 **Linear response.** `thermo-vision` uses the library to reduce an assembly to the motion of mounting faces and the
 temperature of a few points per unit load. It needs the load cases above, the integral of each shape function over a named

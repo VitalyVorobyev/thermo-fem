@@ -8,7 +8,7 @@ around and the reasons for choosing them; a method is available only if it appea
 | Mesh input | Gmsh `.msh` 4.1, ASCII and binary, see [below](#mesh-files) |
 | Heat conduction | None yet |
 | Thermo-elasticity | None yet |
-| Result output | None yet |
+| Result output | VTU files with node and element fields; nodal values as CSV, see [below](#result-files) |
 
 The library is in early development and has no stable release. Its interface will change.
 
@@ -33,6 +33,15 @@ Reported with their line, tag or name are:
 
 Two parts that touch or overlap without any common node positions are *not* detected and stay unconnected.
 
+## Result files
+
+**VTU** files hold the mesh and any number of scalar and vector fields in double precision, for ParaView and other programs based on VTK.
+They also contain the tags of the mesh file (`node`, `element`) and the number of each element's region (`region`, counted from 0).
+
+**CSV** files with one row per node serve to compare results between programs. The columns are
+`time,node,x,y,z,T,ux,uy,uz,case,region`, in SI units with absolute temperatures. `node` is the tag in the mesh file, and values that were not
+computed stay empty.
+
 ## Verified so far
 
 The reference tool chain (Gmsh and CalculiX) that the library will be compared with reproduces the exact solution of
@@ -40,6 +49,8 @@ a [freely expanding block](benchmarks.md#freely-expanding-block).
 
 Volumes, surface areas and normals of generated and Gmsh meshes agree with exact geometry to rounding error. On a ball with curved
 quadratic elements, volume and area converge with the fourth power of the element size, as theory predicts.
+
+VTU files are read back with [meshio](https://github.com/nschloe/meshio), which must return the same coordinates, elements and fields bit for bit.
 
 ## Outside the scope
 
