@@ -100,7 +100,7 @@ Two pairs with the same time make a jump. In the example, the power rises for 30
 | `<case>.vtu` | Steady: mesh and temperature `T` in K, for ParaView |
 | `<case>-0001.vtu`, … | Transient: the same for each output time |
 | `<case>.pvd` | Transient: list of these files with their times. Open it in ParaView to see all of them as an animation |
-| `report.json` | Per case: lowest and highest temperature, heat into the body through each surface and from each region, heat through each joint, and the accuracy of the solution. With radiation, also the largest change of a temperature in each [iteration](heat-conduction.md#radiation-to-the-surroundings), under `corrections`. Transient: these values for each output time, and the number of steps |
+| `report.json` | Per case: lowest and highest temperature, heat into the body through each surface and from each region, heat through each joint, and how well the solution satisfies the equations. With radiation, also the largest change of a temperature in each [iteration](heat-conduction.md#radiation-to-the-surroundings), under `corrections`. Transient: these values for each output time, and the number of steps |
 | `nodal.csv` | Temperature at every node, all cases and output times in one file. The time of a steady solution is 0. A node of a joint has one row for each region it belongs to, with the name in `region` |
 
 Heat through a joint, under `conductance`, is positive if it leaves the part whose region comes first in the mesh file. It stays in the body and does not count in the balance.

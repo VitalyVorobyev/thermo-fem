@@ -445,6 +445,47 @@ fn thin_strip_held_by_weak_radiation() {
     }
 }
 
+/// Foils of copper whose only link to the surroundings is weak radiation at a narrow edge. Heat enters at the opposite edge.
+///
+/// The film `h = 4 ε σ T³` at the edge conducts 1e-11 to 1e-12 times as much as a cell through its thickness, `k a² / t`. Rounding relative to
+/// a temperature `D` K away from the solution changes the level by some units of `ε D` times the inverse, which can be more than 1e-4 of `T`. Newton's
+/// method then never comes to rest if it counts from the given temperature. Counting from the solution, `D` is the range of the solution, at most 0.25 mK.
+/// A start at the uniform temperature that emits the heat is exact up to this range, so few steps must do.
+///
+/// The heat hidden by rounding, some units of `ε D k a² / t` at each node, adds up over the foil like the steps of a random walk, with the square root of
+/// the number of nodes.
+#[test]
+fn foils_held_by_weak_radiation() {
+    const K: f64 = 400.0;
+    for (cells, thickness, emissivity, surroundings, flux) in
+        [(40, 5e-6, 0.003, 4.0_f64, 1.0), (60, 5e-6, 0.003, 4.0, 1.0), (50, 5e-6, 0.003, 20.0, 1.0)]
+    {
+        let mesh = Mesh::new(block(Degree::Linear, [0.1, 0.1, thickness], [cells, cells, 1], 0.1))
+            .expect("valid mesh");
+        let model = ConductionModel {
+            conductivities: named([("body", isotropic(K))]),
+            emissivities: named([("x1", emissivity)]),
+            ..Default::default()
+        };
+        let loads = ThermalLoads {
+            surroundings: named([("x1", Value::Uniform(surroundings))]),
+            fluxes: named([("x0", Value::Uniform(flux))]),
+            ..Default::default()
+        };
+        let case = format!("{cells} cells, {thickness} m, {surroundings} K");
+        let found = solve(&mesh, &model, &loads, &case);
+        let end = (surroundings.powi(4) + flux / (emissivity * STEFAN_BOLTZMANN)).sqrt().sqrt();
+        let error = largest_error(&mesh, &found.values, |_, x| end + flux * (0.1 - x[0]) / K);
+        let cell = 0.1 / cells as f64;
+        let ratio = K * cell * cell / thickness / (film(emissivity, end) * 0.1 * thickness);
+        let nodes = mesh.nodes().len() as f64;
+        let limit = 4.0 * f64::EPSILON * (end + flux * 0.1 / K * ratio * nodes.sqrt());
+        println!("{case}: {end:.2} K, error {error:.1e} of {limit:.1e} K, {}", short(&found.corrections));
+        assert!(error <= limit, "{case}: {error:e} K");
+        assert!(found.corrections.len() <= 4, "{case}: {}", short(&found.corrections));
+    }
+}
+
 /// A thin heated strip next to a large cold panel, both radiating to 4 K and separated by a joint. The strip receives all heat and needs its
 /// 20 µW to leave through 4 mm² with ε = 0.002, at 459 K. The panel emits 4e5 times as well, so a uniform temperature at which both
 /// together would emit the heat is 18 K. There the film of the strip is 2e4 times weaker, and its matrix cannot be told from a singular one.
@@ -946,8 +987,8 @@ impl Assembly {
 /// proportional to `δ²`, so half the step has a quarter of the error, and `(4 D(δ/2) - D(δ)) / 3` an error of the order `δ⁴`.
 ///
 /// The changes are up to 10 K for a factor of 1. The step is 1/8 of this, or about 0.0025 of the absolute temperatures, and 0.04 of the 80 K on
-/// one surface. So the errors are of the order 1e-5 to 1e-3 before and 1e-10 to 1e-6 after the extrapolation, with factors far below 1 because
-/// a surface at 80 K contributes little. Rounding adds about `ε T / (δ |dT|)` = 1e-13 · 500 / 1 = 5e-11.
+/// one surface. So the errors are of the order 1e-5 to 1e-3 before and 1e-10 to 1e-6 after the extrapolation. The upper ends belong to the surface at
+/// 80 K, whose heat is a small part of the whole: 4 σ 80³ is 1/240 of the film at 500 K. That leaves 1e-10 to 4e-9. Rounding adds about `ε T / (δ |dT|)` = 1e-13 · 500 / 1 = 5e-11.
 #[test]
 fn response_is_the_derivative_of_the_solution() {
     const STEP: f64 = 0.125;

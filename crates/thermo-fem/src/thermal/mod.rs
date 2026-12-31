@@ -244,7 +244,8 @@ pub struct SteadyTemperature {
     pub values: Vec<f64>,
     /// Where the heat comes from and where it goes.
     pub heat: HeatBalance,
-    /// See [`crate::linsolve::Solution::backward_error`]. With radiation, that of the last linear system.
+    /// See [`crate::linsolve::Solution::backward_error`]. With radiation, the largest net heat into a node that is not prescribed, relative to
+    /// `‖K + J‖ ‖T‖` with the tangent `J` of radiation and absolute temperatures.
     pub backward_error: f64,
     /// Largest change of any nodal temperature in K in each step of Newton's method. Empty without radiation. Close to the
     /// solution, each entry is proportional to the square of the one before, until rounding dominates. The last corrections, which

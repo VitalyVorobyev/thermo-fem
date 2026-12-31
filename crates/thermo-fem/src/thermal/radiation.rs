@@ -26,6 +26,14 @@ const CONVERGED_CHANGE: f64 = 1e-8;
 /// rounding could decide the check.
 const QUADRATIC_CHANGE: f64 = 1e-4;
 
+/// Temperatures relative to the reference of `case`, with the load vector and the net heat into every node for the same reference.
+struct Iterate<'l> {
+    case: Case<'l>,
+    load: Vec<f64>,
+    temperature: Vec<f64>,
+    net: Vec<f64>,
+}
+
 /// `ε σ (T_s⁴ - |T| T³)` in W/m². Both temperatures are given relative to `reference`, and their difference is not rounded.
 fn flux(emissivity: f64, surroundings: f64, temperature: f64, reference: f64) -> f64 {
     let (s, t) = (surroundings + reference, temperature + reference);
@@ -108,56 +116,54 @@ impl System<'_> {
         analysis: &dyn Analysis,
     ) -> Result<SteadyTemperature, ThermalError> {
         let [low, high] = self.given_temperatures(loads)?;
-        let case = Case { loads, reference: low.midpoint(high), is_change: false };
-        let (load, mut heat) = self.load(case, Instant::Steady)?;
-        let (values, owners) = self.prescribed_values(case, Instant::Steady)?;
+        let given = Case { loads, reference: low.midpoint(high), is_change: false };
+        let (_, heat) = self.load(given, Instant::Steady)?;
         let free = self.elimination.free();
-        let [start, high_start] = self.starts(case, high, &heat);
-        let mut temperature = self.elimination.expand(&vec![start; free.len()], &values);
+        let [start, high_start] = self.starts(given, high, &heat).map(|start| {
+            self.elimination.expand(&vec![start; free.len()], &vec![0.0; self.mesh.nodes().len()])
+        });
+        let mut iterate = self.centred(given, start)?;
         let mut is_second_attempt = false;
 
         let project =
             |net: &[f64], direction: &[f64]| free.iter().map(|&i| net[i] * direction[i]).sum::<f64>();
-
-        let mut net = self.net_heat(case, &load, &temperature)?;
+        let zero = vec![0.0; self.mesh.nodes().len()];
         let mut corrections: Vec<f64> = Vec::new();
-        let zero = vec![0.0; temperature.len()];
         let factorization = loop {
-            let tangent = self.elimination.reduce_matrix(&self.tangent(&temperature, case.reference));
-            let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
+            let Iterate { case, load, temperature, net } = &iterate;
+            let tangent = self.elimination.reduce_matrix(&self.tangent(temperature, case.reference));
             let factorization = match analysis.factorize(tangent) {
                 Err(SolveError::NotPositiveDefinite { .. }) if !is_second_attempt => {
                     is_second_attempt = true;
-                    temperature = self.elimination.expand(&vec![high_start; free.len()], &values);
-                    net = self.net_heat(case, &load, &temperature)?;
+                    iterate = self.centred(given, high_start.clone())?;
                     corrections.clear();
                     continue;
                 }
                 result => result?,
             };
+            let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
             let direction = self.elimination.expand(&factorization.solve(&reduced)?.values, &zero);
-            let change = self.relative_change(case, &temperature, &direction)?;
+            let change = self.relative_change(*case, temperature, &direction)?;
 
             let moved = |factor: f64| -> Vec<f64> {
                 temperature.iter().zip(&direction).map(|(value, step)| value + factor * step).collect()
             };
             let mut factor = 1.0;
-            let mut next = moved(factor);
-            let mut next_net = self.net_heat(case, &load, &next)?;
             if change > QUADRATIC_CHANGE {
                 // `project` is minus the slope of the convex function along the step. It decreases from a positive value. Where it is
                 // clearly negative, the step is far beyond the minimum on its line. A step that passes this test decreases the
                 // function (book chapter "Heat conduction").
-                let slope = project(&net, &direction);
-                while project(&next_net, &direction) < -0.5 * slope && factor > f64::MIN_POSITIVE {
+                let slope = project(net, &direction);
+                while project(&self.net_heat(*case, load, &moved(factor))?, &direction) < -0.5 * slope
+                    && factor > f64::MIN_POSITIVE
+                {
                     factor *= 0.5;
-                    next = moved(factor);
-                    next_net = self.net_heat(case, &load, &next)?;
                 }
             }
-            (temperature, net) = (next, next_net);
+            let next = moved(factor);
             let correction =
                 direction.iter().fold(0.0, |largest: f64, step| largest.max((factor * step).abs()));
+            iterate = self.centred(*case, next)?;
             let stagnates = corrections.last().is_some_and(|&last| correction >= 0.5 * last);
             corrections.push(correction);
             if change <= CONVERGED_CHANGE || change <= QUADRATIC_CHANGE && stagnates {
@@ -168,34 +174,47 @@ impl System<'_> {
             }
         };
 
-        // The solution can be far from the given temperatures, for example between a heat source and cold surroundings. Rounding errors
-        // that follow from this distance disappear with corrections relative to the middle of the solution. The first one moves this
-        // middle by the errors it removes, so a second one follows. The last tangent is accurate enough for both.
-        let (mut case, mut load) = (case, load);
-        let mut backward_error = 0.0;
-        for _ in 0..2 {
-            let (low, high) = free.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &node| {
-                (low.min(temperature[node]), high.max(temperature[node]))
-            });
-            let shift = if low <= high { low.midpoint(high) } else { 0.0 };
-            case.reference += shift;
-            load = self.load(case, Instant::Steady)?.0;
-            let shifted: Vec<_> = free.iter().map(|&node| temperature[node] - shift).collect();
-            temperature =
-                self.elimination.expand(&shifted, &self.prescribed_values(case, Instant::Steady)?.0);
-            let net = self.net_heat(case, &load, &temperature)?;
-            let correction = factorization.solve(&free.iter().map(|&i| net[i]).collect::<Vec<_>>())?;
-            free.iter().zip(&correction.values).for_each(|(&node, change)| temperature[node] += change);
-            backward_error = correction.backward_error;
-        }
+        // The last step was relative to the iterate before it. If this was far away, rounding errors remain that one more correction
+        // removes. The last tangent is accurate enough for it.
+        let Iterate { case, load, mut temperature, net } = iterate;
+        let correction = factorization.solve(&free.iter().map(|&i| net[i]).collect::<Vec<_>>())?;
+        free.iter().zip(&correction.values).for_each(|(&node, change)| temperature[node] += change);
 
+        let (_, mut heat) = self.load(case, Instant::Steady)?;
+        let (_, owners) = self.prescribed_values(case, Instant::Steady)?;
+        let net = self.net_heat(case, &load, &temperature)?;
         let mut total = load;
         self.add_radiation(case, &temperature, &mut total, &mut heat.radiation)?;
         heat.add_prescribed(&owners, &self.elimination.reactions(&self.matrix, &total, &temperature));
         self.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         temperature.iter_mut().for_each(|value| *value += case.reference);
         self.check_absolute(&temperature)?;
+        let largest = |values: &[f64]| free.iter().fold(0.0, |max: f64, &node| max.max(values[node].abs()));
+        let backward_error = match largest(&net) {
+            0.0 => 0.0,
+            missing => missing / (factorization.matrix().norm() * largest(&temperature)),
+        };
         Ok(SteadyTemperature { values: temperature, heat, backward_error, corrections })
+    }
+
+    /// The same temperatures relative to their own middle, with everything that follows from this reference.
+    ///
+    /// The solution can be far from the given temperatures, for example between a heat source and cold surroundings. Rounding errors of `K T`
+    /// follow the distance from the reference. Where only weak radiation fixes the temperature of a part, they could be larger
+    /// than the steps of the iteration and keep it from ending.
+    fn centred<'l>(&self, mut case: Case<'l>, temperature: Vec<f64>) -> Result<Iterate<'l>, ThermalError> {
+        let free = self.elimination.free();
+        let (low, high) = free.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &node| {
+            (low.min(temperature[node]), high.max(temperature[node]))
+        });
+        let shift = if low <= high { low.midpoint(high) } else { 0.0 };
+        case.reference += shift;
+        let (load, _) = self.load(case, Instant::Steady)?;
+        let (values, _) = self.prescribed_values(case, Instant::Steady)?;
+        let shifted: Vec<_> = free.iter().map(|&node| temperature[node] - shift).collect();
+        let temperature = self.elimination.expand(&shifted, &values);
+        let net = self.net_heat(case, &load, &temperature)?;
+        Ok(Iterate { case, load, temperature, net })
     }
 
     /// Net heat in W into the body at every node, which is zero at the free ones for the solution. `load` is that of
