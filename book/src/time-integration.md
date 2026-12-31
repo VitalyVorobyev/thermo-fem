@@ -20,7 +20,7 @@ begin with a few backward Euler steps, which goes back to Rannacher {{#cite rann
 needs no history, and contains an error estimate {{#cite hosea1996analysis}}. It belongs to the diagonally implicit Runge–Kutta methods, whose
 strongly stable members for stiff systems were studied by Alexander {{#cite alexander1977diagonally}}.
 
-The design uses TR-BDF2 as the default and keeps backward Euler as a simple, robust reference.
+TR-BDF2 is the default, and backward Euler serves as a simple, robust reference.
 
 ## TR-BDF2 for the heat equation
 
@@ -34,6 +34,37 @@ Both stages share one matrix, so a single factorization serves the whole step an
 through the same matrix once more, because the raw estimate greatly exaggerates the error of stiff components {{#cite hosea1996analysis}}:
 
 $$ (\mathbf C + d\,\Delta t\,\mathbf K)\, \mathbf E = \Delta t \left( \tfrac{4w-1}{3}\, \mathbf r_n - \tfrac13\, \mathbf r_\gamma + \tfrac{2d}{3}\, \mathbf r_{n+1} \right) . $$
+
+Time-dependent prescribed temperatures enter through both $\mathbf K$ and $\mathbf C$: free nodes receive heat from the warming of their prescribed neighbours.
+Both stages use the prescribed values at their own times, which keeps the second order.
+
+## Heat over time
+
+The last stage writes a step as $\mathbf C (\mathbf T_{n+1} - \mathbf T_n) = \Delta t\, (w\, \mathbf r_n + w\, \mathbf r_\gamma + d\, \mathbf r_{n+1})$. The same weights applied to the
+heat flows through surfaces and from sources therefore give heat amounts that match the heat stored up to rounding. At a node with a prescribed temperature,
+the equation does not hold by itself; the difference between its two sides is the heat supplied there.
+
+If a prescribed temperature jumps, its nodes take the new value at once and the others keep theirs. The heat for this is
+$\sum_a \Delta T_a \int \rho c_p N_a\, dV$ over the nodes $a$ that jump. It belongs to the finite size of the elements and vanishes as the mesh is refined.
+
+The heat stored is computed from the temperatures alone. Its difference from the heat that entered shows how much rounding has changed the solution. To
+keep this small, the calculation uses temperatures relative to the mean initial temperature, weighted with the heat capacity: with absolute values, rounding errors of $\mathbf K \mathbf T$ would act
+as heat sources in thin layers with large conductance. In an insulated copper bar with layers of 0.5 µm that warms by 10 K in 1000 steps of one day, the remaining
+error is 2·10⁻⁵ of the warming with TR-BDF2 and 7·10⁻⁴ with backward Euler, and the difference shows the same values.
+
+## Long steps after a sudden change
+
+An exact solution approaches its new steady state from one side. In one step, a mode that decays as $e^{-\lambda t}$ is multiplied with TR-BDF2 by
+
+$$ R(y) = \frac{1 - (\sqrt 2 - 1)\, y}{(1 + d\,y)^2}, \qquad y = \lambda\, \Delta t . $$
+
+This is negative for $y > 1 + \sqrt 2 \approx 2.4$ and has its minimum $-(\sqrt 2 - 1)/2 \approx -0.21$ at $y = 4 + 3\sqrt 2 \approx 8.2$. A step much longer than the time constant
+$1/\lambda$ of a body can therefore overshoot. For a body of nearly uniform temperature it is up to 21 % of the jump. Inside a body whose surface temperature jumps it
+can be more, for example 28 % at the centre of a ball. A block at 400 K that cools in surroundings of 300 K reaches 279 K after one
+step of 8.2 time constants, then 304 K and 299 K. The deviation shrinks at least by a factor of 4.8 in each step, so the steady state is not affected.
+
+To follow the transition, take several steps per time constant after each jump. If only the later state matters, backward Euler is the safe choice for long steps: its factor
+$1/(1 + y)$ is always positive.
 
 ## Step size
 

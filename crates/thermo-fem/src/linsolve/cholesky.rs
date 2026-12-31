@@ -146,7 +146,12 @@ impl Factorization for CholeskyFactorization {
         let size = self.matrix.size();
         check_size("the load", size, load.len())?;
         check_finite("the load", load)?;
-        let mut values = load.to_vec();
+        // Numbers below 1e-308 have fewer digits, which would make correct solutions of tiny loads look inaccurate. Loads
+        // get there when a field fades away over many time steps. Powers of two scale without rounding.
+        let is_tiny = load.iter().all(|value| value.abs() < 1e-100);
+        let scale = if is_tiny { 2_f64.powi(600) } else { 1.0 };
+        let load: Vec<f64> = load.iter().map(|value| value * scale).collect();
+        let mut values = load.clone();
         let par = Par::rayon(0);
         let mut memory = workspace(self.symbolic.factor.solve_in_place_scratch::<f64>(1, par))?;
         LltRef::new(&self.symbolic.factor, &self.factor).solve_in_place_with_conj(
@@ -155,7 +160,9 @@ impl Factorization for CholeskyFactorization {
             par,
             MemStack::new(&mut memory),
         );
-        accept(&self.matrix, load, values)
+        let mut solution = accept(&self.matrix, &load, values)?;
+        solution.values.iter_mut().for_each(|value| *value /= scale);
+        Ok(solution)
     }
 }
 

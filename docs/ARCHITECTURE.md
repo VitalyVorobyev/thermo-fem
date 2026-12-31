@@ -21,7 +21,7 @@ material    conductivity, elasticity and expansion tensors with orientation
 assembly    sparsity pattern, parallel assembly, block structure
 constraint  prescribed values, supports, elimination
 linsolve    solver trait, direct and iterative solvers, orderings
-thermal     steady, nonlinear and transient conduction
+thermal     steady, nonlinear and transient conduction (one private `System` holds matrix, loads and heat flows of all)
 elastic     thermo-elastic statics
 recover     fluxes, strains, stresses, reactions
 ```
