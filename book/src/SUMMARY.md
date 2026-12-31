@@ -2,6 +2,7 @@
 
 [Introduction](introduction.md)
 [Capabilities](capabilities.md)
+[Solving a problem](usage.md)
 
 # Theory
 

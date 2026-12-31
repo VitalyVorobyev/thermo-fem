@@ -1,0 +1,120 @@
+//! Runs the program on a complete problem.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const VALIDATION: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../validation");
+
+fn run(arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_thermo-fem")).args(arguments).output().expect("the program starts")
+}
+
+/// Empty directory of this test run.
+fn directory(name: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    if path.exists() {
+        std::fs::remove_dir_all(&path).expect("own directory");
+    }
+    path
+}
+
+#[test]
+fn a_problem_is_solved_and_written() {
+    let output = directory("solve");
+    let problem = format!("{VALIDATION}/cases/two_material_block/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+
+    // CalculiX on the same mesh; tolerance and its reason are those of the parity test in `validation`.
+    let read = |path: &Path| thermo_fem_io::read_nodal(path).expect("nodal values");
+    let temperatures = |path: &Path| -> HashMap<u64, f64> {
+        read(path).iter().map(|r| (r.node, r.temperature.expect("a temperature"))).collect()
+    };
+    let expected = temperatures(&Path::new(VALIDATION).join("reference/two_material_block/nodal.csv"));
+    let found = temperatures(&output.join("nodal.csv"));
+    assert_eq!(found.len(), expected.len());
+    // The reference extends from 298.706 to 375.848 K.
+    assert!(expected.iter().all(|(node, t)| (found[node] - t).abs() <= 1e-4 * 77.1));
+    assert!(read(&output.join("nodal.csv")).iter().all(|r| r.case.as_deref() == Some("operation")));
+
+    let vtu = std::fs::read_to_string(output.join("operation.vtu")).expect("a VTU file");
+    assert!(vtu.contains("Name=\"T\""));
+
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(report["format"], 1);
+    assert_eq!(report["mesh"]["nodes"], 3134);
+    assert_eq!(report["mesh"]["elements"], 1630);
+    assert_eq!(report["solver"], "sparse Cholesky");
+    let case = &report["cases"]["operation"];
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    assert!((number(&case["heat"]["source"]["board"]) - 18.0).abs() < 1e-9);
+    // Heat removed at the sink according to CalculiX: 16.3514 W.
+    assert!((number(&case["heat"]["convection"]["sink"]) + 16.3514).abs() < 2e-3);
+    assert!(number(&case["heat"]["imbalance"]).abs() < 1e-9 * 18.0);
+    assert!((number(&case["temperature"]["maximum"]) - 375.848).abs() < 0.01);
+    assert!(number(&case["backward_error"]) < 1e-14);
+}
+
+/// Reading only the first lines of the messages, as `head` does, must not cost any results.
+#[test]
+fn results_do_not_depend_on_a_reader_of_the_messages() {
+    let output = directory("pipe");
+    let problem = format!("{VALIDATION}/cases/two_material_block/problem.toml");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thermo-fem"))
+        .args(["solve", &problem, "--csv", "--output"])
+        .arg(&output)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the program starts");
+    drop(child.stdout.take());
+    assert!(child.wait().expect("the program ends").success());
+    for file in ["operation.vtu", "nodal.csv", "report.json"] {
+        assert!(output.join(file).exists(), "{file}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn file_names_need_not_be_utf_8() {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.toml");
+    let result = Command::new(env!("CARGO_BIN_EXE_thermo-fem"))
+        .arg("solve")
+        .arg(name)
+        .output()
+        .expect("the program starts");
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{message}");
+    assert!(message.starts_with("cannot read caf"), "{message}");
+}
+
+#[test]
+fn errors_are_reported_without_a_result() {
+    let output = directory("errors");
+    let output_text = output.to_str().expect("UTF-8");
+    let valid = format!("{VALIDATION}/cases/two_material_block/problem.toml");
+    let missing = format!("{VALIDATION}/missing.toml");
+    for (arguments, part) in [
+        (&[][..], "usage"),
+        (&["solve"], "usage"),
+        (&["melt", &valid], "usage"),
+        (&["solve", &valid, "--fast"], "--fast"),
+        (&["solve", &valid, "--output"], "--output needs a directory"),
+        (&["solve", &valid, "--output", "--csv"], "--output needs a directory"),
+        (&["solve", &missing, "--output", output_text], "missing.toml"),
+    ] {
+        let result = run(arguments);
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{arguments:?}: {message}");
+        assert!(message.contains(part), "{arguments:?}: {message}");
+        assert!(!message.contains("panicked"), "{message}");
+        assert!(message.matches("missing.toml").count() <= 1, "{message}");
+    }
+    assert!(!output.exists());
+    for argument in ["--help", "--version"] {
+        let result = run(&[argument]);
+        assert!(result.status.success() && !result.stdout.is_empty(), "{argument}");
+    }
+}

@@ -46,7 +46,7 @@ External tools must be able to swap CalculiX and `thermo-fem` without changing d
 energy or force balance, iteration counts, and the supports used. One result per load case. Named surfaces can be evaluated at any face point with shape functions,
 because optical post-processing needs it (`book/src/optics.md`). Zernike fits and optical formats stay downstream.
 
-**Files.** The manifest is TOML with a format version; unknown keys are errors. Results are a binary VTU with all fields, a
+**Files.** The manifest is TOML with a format version; unknown keys are errors (`book/src/usage.md`). Results are a binary VTU with all fields, a
 `report.json`, and optionally `nodal.csv`. The VTU also holds mesh tags (`node`, `element`) and the index of each element's `region`; its
 arrays are inline base64, because the raw appended form is not valid XML and `meshio` fails to read it without compression. `nodal.csv` has the
 columns of the reference data (`docs/VERIFICATION.md`), then `case` and `region`; `region` is set only where a node has two values at an
@@ -56,7 +56,8 @@ interface. These formats may still change before release 0.1.
 temperature of a few points per unit load. It needs the load cases above, the integral of each shape function over a named
 surface (area weights), and for radiating problems the solution of the system linearized at the converged state.
 
-Region and surface names are the only link between mesh and problem. An unknown or unused name is an error.
+Region and surface names are the only link between mesh and problem. An unknown or unused name is an error. The
+manifest lists surfaces and node sets that are deliberately unused.
 
 ## Design rules
 
@@ -120,7 +121,7 @@ Measured with faer 0.24 on Tet10 elasticity, 8 threads of an Apple M4 Pro:
 
 Pure Rust and permissive licences, enforced by `deny.toml` for everything compiled on the listed targets. `faer` for sparse Cholesky
 (without default features, with `std`, `rayon` and `sparse-linalg`: the default `npy` feature pulls in a C compiler), `rayon` for parallelism, `serde`
-for manifests, `thiserror` for error types. Gmsh and CalculiX (both GPL) are separate programs used only to produce reference data.
+with `toml` for manifests and `serde_json` for reports, `thiserror` for error types. Gmsh and CalculiX (both GPL) are separate programs used only to produce reference data.
 
 The `.msh` reader is our own: `mshio` ignores physical group names, which are the only link between mesh and problem, and gives
 no line numbers.
