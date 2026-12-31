@@ -73,6 +73,7 @@ low is worse: next to 4 K, the tangent of radiation nearly vanishes, and the fir
 multiplies the temperature by about 3/4. Close to it, each error is proportional to the square of the previous one. In between, a step can be too long. Let $\phi(t)$ be the minimised function along the
 step, with $0 \le t \le 1$. $\phi''$ is a convex function of $t$, and Newton's method chooses the step such that $\phi'(0) = -\phi''(0)$. The step is halved until its end $s$ satisfies
 $\phi'(s) \le \phi''(0)/2$. Convexity then gives $\phi(s) \le \phi(0) - s\,\phi''(0)/3$, so every step brings $\phi$ closer to its minimum, the solution.
+Last corrections relative to the middle of the solution remove rounding errors, which would otherwise be large if weak radiation alone fixes the temperature of a part.
 
 ### Linear response
 

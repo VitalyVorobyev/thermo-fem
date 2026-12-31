@@ -247,7 +247,8 @@ pub struct SteadyTemperature {
     /// See [`crate::linsolve::Solution::backward_error`]. With radiation, that of the last linear system.
     pub backward_error: f64,
     /// Largest change of any nodal temperature in K in each step of Newton's method. Empty without radiation. Close to the
-    /// solution, each entry is proportional to the square of the one before, until rounding dominates.
+    /// solution, each entry is proportional to the square of the one before, until rounding dominates. The last corrections, which
+    /// only remove rounding errors, are not listed. Empty also for a [linear response](SteadyConduction::respond).
     pub corrections: Vec<f64>,
 }
 

@@ -107,6 +107,9 @@ Steady conduction reproduces linear and quadratic temperature fields on distorte
 decreases with the second (Tet4) and third (Tet10) power of the element size. The [NAFEMS case T4](benchmarks.md#thermal-nafems-cases) and a
 [comparison with CalculiX](benchmarks.md#two-bonded-materials-with-a-heat-source) are described with the benchmarks.
 
+With radiation, the [NAFEMS case T2](benchmarks.md#thermal-nafems-cases) is met to all digits of its exact value, and a [radiating module](benchmarks.md#module-on-a-radiating-panel) agrees with CalculiX. The orders of convergence are the
+same as without radiation, on flat and curved surfaces. The changes in Newton's method decrease quadratically. The linear response agrees with finite differences of the solution to 5·10⁻¹⁰.
+
 Transient conduction reproduces temperatures that are quadratic in time to rounding error with TR-BDF2, and linear ones with backward Euler. The error
 decreases with the second and first power of the step size. After a jump of a surface temperature, both methods approach the new state without lasting
 oscillation. The [NAFEMS case T3](benchmarks.md#thermal-nafems-cases) is met within 0.5 %.

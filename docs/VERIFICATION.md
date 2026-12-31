@@ -49,6 +49,10 @@ CalculiX facts that affect comparisons:
   rule gives slightly different temperatures: 2.2e-5 in the parity norm for `two_material_block`, 0.8e-5 with elements of 4 mm instead of 6 mm.
   With the 3-point rule in our code, 2.0e-7 remains. Stronger films (25 and 80 instead of 12 and 40 W/(m² K)) raise it to 6.5e-5, too close to the
   tolerance to leave room for other differences.
+- `*RADIATE` uses the same 3 points, (1/6, 1/6), (2/3, 1/6) and (1/6, 2/3). A separate program with this rule agrees with `radiating_module` to 2.2e-7;
+  exact integrals of convection and radiation differ by 5.5e-5, and by 2.7e-5 on a mesh with twice as many nodes. `*PHYSICAL CONSTANTS` sets absolute zero and the
+  Stefan-Boltzmann constant.
+- Newton's method in CalculiX stops at corrections of 1 % of the total change. `radiating_module` sets stricter limits with `*CONTROLS`.
 - The heat capacity of C3D10 is integrated with 4 points (rank 4 of 10). Transient results differ on coarse meshes; refine until
   the difference is below the tolerance. It is largest soon after a sudden load: in `warmup_assembly` 8.1e-4 after 5 s, 4.0e-5 after 20 s and
   1e-5 after 60 s. At 5 s it is 1.3e-3 with 563 elements and 3.8e-4 with 2492 instead of 1537, and

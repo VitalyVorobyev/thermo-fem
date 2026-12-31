@@ -88,8 +88,8 @@ impl System<'_> {
     /// Uniform temperature from which the iteration starts, relative to the reference: at least the highest one given, and
     /// high enough for the radiating surfaces to emit all heat supplied.
     ///
-    /// Above the solution, steps are never too long, and the tangent is far from singular. At the temperature of cold
-    /// surroundings it can be so small that rounding decides the first step.
+    /// At the temperature of cold surroundings, the tangent can be so small that rounding decides the first step. Where a lot of
+    /// heat enters locally, the solution is still hotter, and the first steps have to be shortened.
     fn start(&self, case: Case<'_>, highest: f64, heat: &HeatBalance) -> Result<f64, ThermalError> {
         let supplied: f64 = heat.sources.values().chain(heat.fluxes.values()).map(|flow| flow.max(0.0)).sum();
         let mut emitting = 0.0;
@@ -114,25 +114,17 @@ impl System<'_> {
         let start = self.start(case, high, &heat)?;
         let mut temperature = self.elimination.expand(&vec![start; free.len()], &values);
 
-        // Net heat into the body at every node, which is zero at the free ones for the solution.
-        let residual = |temperature: &[f64]| -> Result<Vec<f64>, ThermalError> {
-            let mut net = load.clone();
-            self.add_radiation(case, temperature, &mut net, &mut BTreeMap::new())?;
-            let conducted = self.matrix.multiply(temperature);
-            net.iter_mut().zip(conducted).for_each(|(net, conducted)| *net -= conducted);
-            Ok(net)
-        };
         let project =
             |net: &[f64], direction: &[f64]| free.iter().map(|&i| net[i] * direction[i]).sum::<f64>();
 
-        let mut net = residual(&temperature)?;
+        let mut net = self.net_heat(case, &load, &temperature)?;
         let mut corrections: Vec<f64> = Vec::new();
         let zero = vec![0.0; temperature.len()];
-        let backward_error = loop {
+        let factorization = loop {
             let tangent = self.elimination.reduce_matrix(&self.tangent(&temperature, case.reference));
             let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
-            let solution = analysis.factorize(tangent)?.solve(&reduced)?;
-            let direction = self.elimination.expand(&solution.values, &zero);
+            let factorization = analysis.factorize(tangent)?;
+            let direction = self.elimination.expand(&factorization.solve(&reduced)?.values, &zero);
             let change = self.relative_change(case, &temperature, &direction)?;
 
             let moved = |factor: f64| -> Vec<f64> {
@@ -140,7 +132,7 @@ impl System<'_> {
             };
             let mut factor = 1.0;
             let mut next = moved(factor);
-            let mut next_net = residual(&next)?;
+            let mut next_net = self.net_heat(case, &load, &next)?;
             if change > QUADRATIC_CHANGE {
                 // `project` is minus the slope of the convex function along the step. It decreases from a positive value. Where it is
                 // clearly negative, the step is far beyond the minimum on its line. A step that passes this test decreases the
@@ -149,7 +141,7 @@ impl System<'_> {
                 while project(&next_net, &direction) < -0.5 * slope && factor > f64::MIN_POSITIVE {
                     factor *= 0.5;
                     next = moved(factor);
-                    next_net = residual(&next)?;
+                    next_net = self.net_heat(case, &load, &next)?;
                 }
             }
             (temperature, net) = (next, next_net);
@@ -158,12 +150,33 @@ impl System<'_> {
             let stagnates = corrections.last().is_some_and(|&last| correction >= 0.5 * last);
             corrections.push(correction);
             if change <= CONVERGED_CHANGE || change <= QUADRATIC_CHANGE && stagnates {
-                break solution.backward_error;
+                break factorization;
             }
             if corrections.len() == MAX_ITERATIONS {
                 return Err(ThermalError::NoConvergence { iterations: MAX_ITERATIONS, correction });
             }
         };
+
+        // The solution can be far from the given temperatures, for example between a heat source and cold surroundings. Rounding errors
+        // that follow from this distance disappear with corrections relative to the middle of the solution. The first one moves this
+        // middle by the errors it removes, so a second one follows. The last tangent is accurate enough for both.
+        let (mut case, mut load) = (case, load);
+        let mut backward_error = 0.0;
+        for _ in 0..2 {
+            let (low, high) = free.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &node| {
+                (low.min(temperature[node]), high.max(temperature[node]))
+            });
+            let shift = if low <= high { low.midpoint(high) } else { 0.0 };
+            case.reference += shift;
+            load = self.load(case, Instant::Steady)?.0;
+            let shifted: Vec<_> = free.iter().map(|&node| temperature[node] - shift).collect();
+            temperature =
+                self.elimination.expand(&shifted, &self.prescribed_values(case, Instant::Steady)?.0);
+            let net = self.net_heat(case, &load, &temperature)?;
+            let correction = factorization.solve(&free.iter().map(|&i| net[i]).collect::<Vec<_>>())?;
+            free.iter().zip(&correction.values).for_each(|(&node, change)| temperature[node] += change);
+            backward_error = correction.backward_error;
+        }
 
         let mut total = load;
         self.add_radiation(case, &temperature, &mut total, &mut heat.radiation)?;
@@ -171,6 +184,16 @@ impl System<'_> {
         self.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         temperature.iter_mut().for_each(|value| *value += case.reference);
         Ok(SteadyTemperature { values: temperature, heat, backward_error, corrections })
+    }
+
+    /// Net heat in W into the body at every node, which is zero at the free ones for the solution. `load` is that of
+    /// [`load`](Self::load) for the same case.
+    fn net_heat(&self, case: Case<'_>, load: &[f64], temperature: &[f64]) -> Result<Vec<f64>, ThermalError> {
+        let mut net = load.to_vec();
+        self.add_radiation(case, temperature, &mut net, &mut BTreeMap::new())?;
+        let conducted = self.matrix.multiply(temperature);
+        net.iter_mut().zip(conducted).for_each(|(net, conducted)| *net -= conducted);
+        Ok(net)
     }
 
     /// Largest change by a full step relative to the temperature, or to that of the surroundings if this is higher, over
