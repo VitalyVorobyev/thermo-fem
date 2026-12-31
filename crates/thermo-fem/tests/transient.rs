@@ -1027,3 +1027,34 @@ fn loads_need_no_value_at_time_zero() {
     let outputs = insulated(Value::History(&source), Value::Uniform(300.0), &[interval(1e-3, 1)]);
     assert_close(outputs[1].values[0], 300.001, 300.0, "1 K/s for 1 ms, sin(t)/t = 1 - 2e-7");
 }
+
+/// After a heat pulse, a body returns to the temperature of its surroundings, where it started. In long steps the
+/// difference falls below the smallest number that has full precision, which must not count as a failed solution.
+#[test]
+fn a_body_may_return_to_equilibrium_completely() {
+    let mesh = one_element();
+    // Heat capacities that give each node a simple number, so that the mean temperature is exactly 300 K.
+    let region = mesh.regions()[0].name().to_owned();
+    let surface = mesh.surfaces()[0].name().to_owned();
+    let mut model = ConductionModel::default();
+    model.conductivities.insert(region.clone(), Conductivity::isotropic(8.0).expect("positive"));
+    model.film_coefficients.insert(surface.clone(), 5.0);
+    let mut loads = ThermalLoads::default();
+    loads.ambient.insert(surface, Value::Uniform(300.0));
+    loads.sources.insert(region.clone(), Value::Table(&[(0.0, 200.0), (10.0, 200.0), (10.0, 0.0)]));
+    for capacity in [3.0, 6.0, 24.0, 96.0, 100.0, 384.0] {
+        let capacities = BTreeMap::from([(region.clone(), capacity)]);
+        let problem =
+            TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+        for (method, step) in METHODS.into_iter().flat_map(|m| [1e2, 1e3, 1e4].map(|step| (m, step))) {
+            let intervals = [interval(10.0, 1), interval(10.0 + 500.0 * step, 500)];
+            let outputs = integrate(&problem, Value::Uniform(300.0), &loads, &intervals, method)
+                .unwrap_or_else(|error| panic!("{method:?}, {capacity} J/(m³ K), step {step} s: {error}"));
+            assert!(
+                outputs[1].values.iter().all(|&value| value > 300.1),
+                "{method:?}: the pulse warms the body"
+            );
+            assert_eq!(outputs[501].values, [300.0; 4], "{method:?}, step {step} s");
+        }
+    }
+}

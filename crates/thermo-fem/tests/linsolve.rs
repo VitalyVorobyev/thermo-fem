@@ -621,3 +621,26 @@ fn values_that_are_not_finite_are_errors() {
         }
     }
 }
+
+/// The solution for `2^n f` is `2^n x`, digit for digit, down to the smallest numbers, which have fewer digits. Loads that
+/// fade away over time reach them.
+#[test]
+fn tiny_loads_are_solved_like_others() {
+    let diagonal = (0..50).map(|i| (i, i, 2.1e3));
+    let entries: Vec<_> = diagonal.chain((1..50).map(|i| (i - 1, i, -1e3))).collect();
+    let solver = factorize(matrix(50, &entries)).expect("positive definite");
+    let load = integers(3, 50);
+    let solution = solver.solve(&load).expect("solvable");
+    for exponent in [-300, -600, -1000, -1030, -1050, -1070, -1080] {
+        // Two factors, because the smallest powers of two are not all numbers of full precision.
+        let scaled = |x: &[f64]| -> Vec<f64> {
+            x.iter().map(|x| x * 2_f64.powi(exponent / 2) * 2_f64.powi(exponent - exponent / 2)).collect()
+        };
+        let tiny = scaled(&load);
+        let found = solver.solve(&tiny).unwrap_or_else(|error| panic!("2^{exponent}: {error}"));
+        assert!(found.backward_error <= MAX_BACKWARD_ERROR, "2^{exponent}: {:e}", found.backward_error);
+        if exponent >= -1000 {
+            assert_eq!(found.values, scaled(&solution.values), "2^{exponent}");
+        }
+    }
+}
