@@ -2,6 +2,8 @@
 //!
 //! The work is split into three steps, so that it can be reused: [`LinearSolver::analyse`] depends only on the
 //! pattern of the matrix, [`Analysis::factorize`] on its values, [`Factorization::solve`] on the right-hand side.
+//!
+//! Solutions may differ in the last digits for different numbers of threads, unlike the assembled matrix.
 
 mod cholesky;
 
@@ -64,11 +66,12 @@ pub trait Factorization: Send + Sync {
     fn solve(&self, load: &[f64]) -> Result<Solution, SolveError>;
 }
 
-/// Largest accepted [`Solution::backward_error`].
+/// Largest accepted [`Solution::backward_error`] of a direct solver, which normally reaches 1e-15.
 ///
-/// The relative residual cannot serve as the criterion: with weak convection, rounding the exact temperatures to
-/// `f64` alone can leave one above 1e-9 (book chapter "Linear solvers", "When to stop").
-pub const MAX_BACKWARD_ERROR: f64 = 1e-12;
+/// This detects a broken factorization. It says little about the error of the solution, which can be larger by
+/// about twice the condition number. The relative residual cannot serve as the criterion: with weak convection,
+/// errors in the last digit of the temperatures alone can leave one above 1e-8 (book chapter "Linear solvers").
+pub const MAX_BACKWARD_ERROR: f64 = 1e-14;
 
 /// Solution of a linear system.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,7 +105,9 @@ pub enum SolveError {
     /// The matrix or the load contains an infinite value or NaN.
     #[error("{0} contains a value that is not finite")]
     NotFinite(&'static str),
-    /// The matrix is not positive definite.
+    /// The matrix is not positive definite, or so close to a singular one that rounding decides the solution. The
+    /// usual cause is a body whose temperature or position nothing fixes. Rounding can hide such a case, so it
+    /// must also be excluded before solving.
     #[error("the matrix is not positive definite, found at unknown {unknown}")]
     NotPositiveDefinite {
         /// Unknown whose elimination failed. The cause may lie elsewhere in the same connected part.
@@ -135,7 +140,9 @@ fn check_finite(what: &'static str, values: &[f64]) -> Result<(), SolveError> {
 /// Computes how well `values` solve the system, and rejects them if that is not good enough.
 fn accept(matrix: &SymmetricMatrix, load: &[f64], values: Vec<f64>) -> Result<Solution, SolveError> {
     let largest = |values: &[f64]| values.iter().fold(0.0, |max: f64, value| max.max(value.abs()));
-    let euclidean = |values: &[f64]| values.iter().map(|value| value * value).sum::<f64>().sqrt();
+    // Squares of the unscaled values could overflow.
+    let euclidean =
+        |values: &[f64], scale: f64| values.iter().map(|value| (value / scale).powi(2)).sum::<f64>().sqrt();
     let load_size = largest(load);
     if load_size == 0.0 && largest(&values) == 0.0 {
         return Ok(Solution { values, backward_error: 0.0, relative_residual: 0.0 });
@@ -147,7 +154,7 @@ fn accept(matrix: &SymmetricMatrix, load: &[f64], values: Vec<f64>) -> Result<So
     let matrix_size = (0..matrix.size()).map(row_sum).fold(0.0, f64::max);
     let backward_error = largest(&residual) / (matrix_size * largest(&values) + load_size);
     if is_finite && backward_error <= MAX_BACKWARD_ERROR {
-        let relative_residual = euclidean(&residual) / euclidean(load);
+        let relative_residual = euclidean(&residual, load_size) / euclidean(load, load_size);
         Ok(Solution { values, backward_error, relative_residual })
     } else {
         let backward_error = if is_finite { backward_error } else { f64::INFINITY };
@@ -167,16 +174,22 @@ mod tests {
 
         // The exact solution is (1, 1). An error e in x[0] gives the residual (-2 e, e) and, with the matrix norm 3
         // and the load norm 1, the backward error 2 e / 4 for small e.
-        let e = 2_f64.powi(-40);
-        let solution = result(1.0 + e).expect("4.5e-13 is accepted");
+        let e = 2_f64.powi(-47);
+        let solution = result(1.0 + e).expect("3.6e-15 is accepted");
         assert!((solution.backward_error / (e / 2.0) - 1.0).abs() < 1e-9);
         assert!((solution.relative_residual / (e * 2.5_f64.sqrt()) - 1.0).abs() < 1e-9);
-        let e = 2_f64.powi(-37);
+        let e = 2_f64.powi(-45);
         match result(1.0 + e) {
             Err(SolveError::Inaccurate { backward_error }) => {
                 assert!((backward_error / (e / 2.0) - 1.0).abs() < 1e-9);
             }
-            other => panic!("3.6e-12 must be rejected: {other:?}"),
+            other => panic!("1.4e-14 must be rejected: {other:?}"),
+        }
+        for scale in [1e-170, 1e155] {
+            let load = [scale, scale];
+            let solution =
+                accept(&matrix, &load, vec![scale * (1.0 + 2_f64.powi(-47)), scale]).expect("accurate");
+            assert!((1e-15..1e-13).contains(&solution.relative_residual), "{:e}", solution.relative_residual);
         }
         for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
             assert!(matches!(result(x), Err(SolveError::Inaccurate { .. })), "{x}");

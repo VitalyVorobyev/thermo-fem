@@ -456,6 +456,56 @@ fn matrices_that_are_not_positive_definite() {
     assert!(unknown(2, &[(0, 0, 4.0), (0, 1, -4.0), (1, 1, 4.0)]) < 2);
 }
 
+/// The same for a dense matrix, which is factorized as one block. With the eigenvalues 1 and 41 without the bad
+/// entry, only the elimination of that entry can fail.
+#[test]
+fn the_failing_unknown_of_a_dense_block_has_its_original_number() {
+    let size = 40;
+    for bad in 0..size {
+        let mut entries: Vec<_> = (0..size).flat_map(|i| (i..size).map(move |j| (i, j, 1.0))).collect();
+        entries.extend((0..size).map(|i| (i, i, 1.0)));
+        entries.push((bad, bad, -100.0));
+        let result = factorize(matrix(size, &entries)).err();
+        assert_eq!(result, Some(SolveError::NotPositiveDefinite { unknown: bad }));
+    }
+}
+
+/// Bodies whose temperature nothing fixes. Their matrices are singular, but rounding often leaves a tiny positive
+/// last pivot instead of zero. The huge solution that follows would have a small backward error.
+#[test]
+fn floating_bodies_are_not_positive_definite() {
+    let conductors = |links: &[(usize, usize, f64)]| -> Vec<_> {
+        links.iter().flat_map(|&(i, j, c)| [(i, i, c), (j, j, c), (i, j, -c)]).collect()
+    };
+    let check = |size: usize, links: &[(usize, usize, f64)], name: &str| {
+        let mut entries = conductors(links);
+        let result = factorize(matrix(size, &entries)).err();
+        assert!(matches!(result, Some(SolveError::NotPositiveDefinite { .. })), "{name}: {result:?}");
+        // A weak link to the surroundings makes the same body solvable.
+        entries.push((0, 0, 1e-4));
+        assert!(factorize(matrix(size, &entries)).is_ok(), "{name}, anchored");
+    };
+    for (a, b, c) in [(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)] {
+        check(3, &[(a, b, 0.1), (b, c, 0.3)], "three points");
+    }
+    // Conductances from 0.1 to 100, in grids small and large enough for every way of factorizing.
+    for n in [3, 5, 8, 14] {
+        for seed in 0..5 {
+            let mut links = Vec::new();
+            for point in 0..n * n * n {
+                for (axis, stride) in [1, n, n * n].into_iter().enumerate() {
+                    if point / stride % n + 1 < n {
+                        let random =
+                            (bits((seed * 10_000 + point) * 3 + axis) >> 11) as f64 / (1_u64 << 53) as f64;
+                        links.push((point, point + stride, 10_f64.powf(3.0 * random - 1.0)));
+                    }
+                }
+            }
+            check(n * n * n, &links, &format!("grid {n}, seed {seed}"));
+        }
+    }
+}
+
 /// Sixty separate chains of four unknowns with `d` on the diagonal and -1 beside it have the eigenvalues
 /// `d - 2 cos(π k / 5)`: positive for d = 2, and -0.62 to 2.62 for d = 1. No rounding hides such a negative eigenvalue.
 /// Each chain is the bad one in turn. Unknowns are numbered at random, so an index of the reordered matrix points to

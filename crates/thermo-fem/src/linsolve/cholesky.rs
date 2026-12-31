@@ -18,6 +18,13 @@ use crate::assembly::{Pattern, SymmetricMatrix};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SparseCholesky;
 
+/// Smallest accepted pivot relative to its diagonal entry in the matrix.
+///
+/// For a positive definite matrix scaled to a unit diagonal, no pivot is below 1/κ with the condition number κ. A
+/// smaller one than this limit means κ > 1e11, so that rounding could change the solution by κ ε > 1e-5. Pivots
+/// that should be zero come out at up to about 1e-12 for conductances that differ by a factor of 10⁴.
+const MIN_RELATIVE_PIVOT: f64 = 1e-11;
+
 /// Pattern of the matrix and of its factor, shared by all factorizations.
 struct Symbolic {
     pattern: Arc<Pattern>,
@@ -82,16 +89,49 @@ impl Analysis for CholeskyAnalysis {
             MemStack::new(&mut memory),
             Default::default(),
         );
-        match result {
-            Ok(_) => Ok(Box::new(CholeskyFactorization { symbolic: Arc::clone(symbolic), matrix, factor })),
-            Err(LltError::NonPositivePivot { index }) => {
-                // Position in the order of elimination, which faer counts from one on this path.
-                let position = match symbolic.factor.raw() {
-                    SymbolicCholeskyRaw::Simplicial(_) => index - 1,
-                    SymbolicCholeskyRaw::Supernodal(_) => index,
-                };
-                let unknown = symbolic.factor.perm().map_or(position, |order| order.arrays().0[position]);
-                Err(SolveError::NotPositiveDefinite { unknown })
+        // Position in the order of elimination. faer counts it from one in simplicial factorizations.
+        let failure = match (result, symbolic.factor.raw()) {
+            (Ok(_), _) => symbolic.first_small_pivot(&factor, &matrix),
+            (Err(LltError::NonPositivePivot { index }), SymbolicCholeskyRaw::Simplicial(_)) => {
+                Some(index - 1)
+            }
+            (Err(LltError::NonPositivePivot { index }), SymbolicCholeskyRaw::Supernodal(_)) => Some(index),
+        };
+        match failure {
+            Some(position) => Err(SolveError::NotPositiveDefinite { unknown: symbolic.unknown(position) }),
+            None => Ok(Box::new(CholeskyFactorization { symbolic: Arc::clone(symbolic), matrix, factor })),
+        }
+    }
+}
+
+impl Symbolic {
+    /// Unknown eliminated at a position.
+    fn unknown(&self, position: usize) -> usize {
+        self.factor.perm().map_or(position, |order| order.arrays().0[position])
+    }
+
+    /// Position of the first pivot below [`MIN_RELATIVE_PIVOT`].
+    fn first_small_pivot(&self, factor: &[f64], matrix: &SymmetricMatrix) -> Option<usize> {
+        let is_small = |position: usize, root: f64| {
+            let unknown = self.unknown(position);
+            let diagonal: f64 =
+                matrix.row(unknown).filter(|entry| entry.0 == unknown).map(|entry| entry.1).sum();
+            root * root < MIN_RELATIVE_PIVOT * diagonal
+        };
+        match self.factor.raw() {
+            // The diagonal entry comes first in each column.
+            SymbolicCholeskyRaw::Simplicial(columns) => {
+                let starts = &columns.col_ptr()[..matrix.size()];
+                starts.iter().enumerate().find(|(j, start)| is_small(*j, factor[**start])).map(|(j, _)| j)
+            }
+            // Each block of columns is a dense matrix stored by columns, with the diagonal block on top.
+            SymbolicCholeskyRaw::Supernodal(blocks) => {
+                let bounds = blocks.supernode_begin().iter().zip(blocks.supernode_end());
+                let values = blocks.col_ptr_for_val().windows(2);
+                bounds.zip(values).find_map(|((&begin, &end), values)| {
+                    let rows = (values[1] - values[0]) / (end - begin);
+                    (begin..end).find(|&j| is_small(j, factor[values[0] + (j - begin) * (rows + 1)]))
+                })
             }
         }
     }
