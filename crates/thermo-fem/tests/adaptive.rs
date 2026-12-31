@@ -1281,3 +1281,18 @@ fn jumps_of_tables_become_ends_of_intervals() {
     assert_eq!(loads.interval_ends(&[0.3, 60.0]), [0.3, 60.0]);
     assert!(loads.interval_ends(&[]).is_empty());
 }
+
+/// Several nearly equal times are one jump from the first to the last value. Only as many as rounding explains are taken together: a
+/// table with times on another clock, too large to resolve its steps of 10 µs, is an error and not a single jump.
+#[test]
+fn groups_of_nearly_equal_times_are_one_jump() {
+    let table = [(0.0, 0.0), (0.3, 0.0), (0.3, 50.0), (after(1), 100.0), (20.0, 100.0)];
+    let mut last = 0.0;
+    insulated(Value::Table(&table), &[0.3, 1.0], 1e-3, |o| last = o.values[0]).expect("solvable");
+    assert_close(last, 370.0, 1e-9, "100 K/s for 0.7 s");
+
+    let clock = 1.7e9;
+    let table: Vec<_> = (0..1000).map(|i| (clock + 1e-5 * f64::from(i), f64::from(i))).collect();
+    let result = insulated(Value::Table(&table), &[clock, clock + 1.0], 1e-3, |_| ());
+    assert!(matches!(result, Err(ThermalError::Jump { .. })), "{result:?}");
+}

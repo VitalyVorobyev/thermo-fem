@@ -126,16 +126,29 @@ impl<'a> ThermalLoads<'a> {
 
 /// Table without rounding in its times: consecutive times that differ only by rounding become equal, and equal to the end of
 /// an interval if one of them differs from it only by rounding. After this, times can be compared exactly, and both sides
-/// of a jump are where the integration reads them.
+/// of a jump are where the integration reads them. Of several pairs with the same time, the first and the last one remain.
 fn move_to_ends(pairs: &[(f64, f64)], ends: &[f64]) -> Vec<(f64, f64)> {
     let end_at = |time: f64| {
         let next = ends.partition_point(|&end| end < time);
         ends[next.saturating_sub(1)..].iter().take(2).copied().find(|&end| is_same_time(end, time))
     };
-    let mut moved = pairs.to_vec();
-    for group in moved.chunk_by_mut(|a, b| is_same_time(a.0, b.0)) {
-        let time = group.iter().find_map(|pair| end_at(pair.0)).unwrap_or(group[0].0);
-        group.iter_mut().for_each(|pair| pair.0 = time);
+    let mut moved: Vec<(f64, f64)> = Vec::with_capacity(pairs.len());
+    let mut rest = pairs;
+    while let Some(&(first, _)) = rest.first() {
+        // All of them are close to the first one. A chain of close neighbours could be a whole table.
+        let count = rest.iter().take_while(|pair| is_same_time(first, pair.0)).count().max(1);
+        let (group, later) = rest.split_at(count);
+        let time = group.iter().find_map(|pair| end_at(pair.0)).unwrap_or(first);
+        for &(_, value) in group {
+            if let [.., before, last] = &mut moved[..]
+                && before.0 == time
+            {
+                *last = (time, value);
+            } else {
+                moved.push((time, value));
+            }
+        }
+        rest = later;
     }
     moved
 }

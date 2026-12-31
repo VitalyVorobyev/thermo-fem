@@ -198,8 +198,9 @@ impl<'a> TransientConduction<'a> {
             .map(|(start, interval)| (interval.end - start) / interval.steps as f64)
             .collect();
         let tables = loads.tables_with_ends(&ends);
-        let loads = &loads.with_tables(&tables);
-        let (case, initial, mut state) = self.start(&initial, loads, &ends)?;
+        let given = loads;
+        let loads = &given.with_tables(&tables);
+        let (case, initial, mut state) = self.start(&initial, given, loads, &ends)?;
         let mut output = |state: &TransientTemperature| output(&absolute(state, case.reference));
 
         // Without intervals, any step size shows the state after a jump at time 0.
@@ -284,8 +285,9 @@ impl<'a> TransientConduction<'a> {
         }
         let method = TR_BDF2;
         let tables = loads.tables_with_ends(ends);
-        let loads = &loads.with_tables(&tables);
-        let (case, initial, mut state) = self.start(&initial, loads, ends)?;
+        let given = loads;
+        let loads = &given.with_tables(&tables);
+        let (case, initial, mut state) = self.start(&initial, given, loads, ends)?;
         let mut output = |state: &TransientTemperature| output(&absolute(state, case.reference));
         if ends.is_empty() {
             self.begin_interval(&mut state, case, jump_distance(0.0, 1.0))?;
@@ -382,11 +384,12 @@ impl<'a> TransientConduction<'a> {
         Ok(statistics)
     }
 
-    /// Checks a load case and evaluates the initial temperature. Returns it relative to the reference of the case, and the
+    /// Checks a load case and evaluates the initial temperature. `loads` is the case `given` with [`move_to_ends`](super::move_to_ends) applied. Returns it relative to the reference of the case, and the
     /// state at time 0 before prescribed temperatures jump.
     fn start<'l>(
         &self,
         initial: &Value<'_>,
+        given: &ThermalLoads<'_>,
         loads: &'l ThermalLoads<'l>,
         ends: &[f64],
     ) -> Result<(Case<'l>, Vec<f64>, TransientTemperature), ThermalError> {
@@ -399,7 +402,10 @@ impl<'a> TransientConduction<'a> {
             start = end;
         }
         check_table("initial temperature", "all nodes", initial)?;
-        check_tables(loads, ends)?;
+        for (quantity, name, value) in given.all() {
+            check_table(quantity, name, value)?;
+        }
+        check_jumps(loads, ends)?;
 
         let nodes = self.system.mesh.nodes().iter();
         let initial = nodes
@@ -601,11 +607,10 @@ fn has_kinks(loads: &ThermalLoads<'_>, start: f64, end: f64) -> bool {
     })
 }
 
-/// Checks that tables are complete and jump only at the ends of intervals.
-fn check_tables(loads: &ThermalLoads<'_>, ends: &[f64]) -> Result<(), ThermalError> {
+/// Checks that tables jump only at the ends of intervals.
+fn check_jumps(loads: &ThermalLoads<'_>, ends: &[f64]) -> Result<(), ThermalError> {
     let last = ends.last().copied().unwrap_or(0.0);
     for (quantity, name, value) in loads.all() {
-        check_table(quantity, name, value)?;
         let Value::Table(pairs) = value else { continue };
         let is_jump = |pair: &&[(f64, f64)]| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1;
         let is_inside = |time: f64| time > 0.0 && time < last && !ends.contains(&time);
