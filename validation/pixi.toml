@@ -1,0 +1,11 @@
+# Pinned external reference tools. Used only to (re)generate reference data
+# and to run the parity suite; ordinary `cargo test` does not need them.
+[workspace]
+name = "thermo-fem-reference"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-64"]
+
+[dependencies]
+calculix = "2.24.*"
+gmsh = "4.15.2.*"
+python = "3.13.*"

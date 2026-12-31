@@ -1,0 +1,99 @@
+# Benchmarks
+
+Problem definitions used to test the library. The NAFEMS cases come from *The Standard NAFEMS Benchmarks*, TNSB Rev. 3 (1990), which
+we know only through the vendor documentation linked in each case. Results of `thermo-fem` appear here once a case is part of the
+automated tests.
+
+## Exact solutions
+
+### Freely expanding block
+
+A block of 100 × 20 × 20 mm with one corner at the origin has the temperature $T = T_0 + g\,x$, and supports that only
+prevent rigid motion. It stays free of stress and deforms by
+
+$$ \mathbf u = \alpha g \left( \tfrac12 (x^2 - y^2 - z^2),\; x y,\; x z \right) . $$
+
+With $g$ = 200 K/m and $\alpha$ = 23·10⁻⁶ 1/K, CalculiX reproduces this on a Tet10 mesh to a relative accuracy of
+4·10⁻⁸ in displacement and 8·10⁻⁷ in temperature, the resolution of its single-precision output.
+
+### Hollow cylinder with radial heat flow
+
+Inner radius $a$ at $T_a$, outer radius $b$ at $T_b$, $\Delta T = T_a - T_b$, no net axial force. Far from the ends,
+$T = T_b + \Delta T \ln(b/r) / \ln(b/a)$ and
+
+$$ \sigma_\theta = \frac{E \alpha \Delta T}{2(1-\nu) \ln(b/a)} \left[ 1 - \ln\frac br - \frac{a^2}{b^2 - a^2} \left( 1 + \frac{b^2}{r^2} \right) \ln\frac ba \right] . $$
+
+Thermal stresses of this kind are treated by Hetnarski and Eslami {{#cite hetnarski2019thermal}}. For $b = 2a$ and
+$\nu = 0.3$, $\sigma_\theta$ is $-0.8743\, E\alpha\Delta T$ at the inner and $+0.5543\, E\alpha\Delta T$ at the outer surface. The case
+covers conduction, coupling and stress in one problem.
+
+### Pressurized thick cylinder
+
+Internal pressure $p$, plane strain:
+
+$$ u_r = \frac{(1+\nu)\, p\, a^2}{E (b^2 - a^2)} \left[ (1 - 2\nu)\, r + \frac{b^2}{r} \right] . $$
+
+As $\nu \to \tfrac12$ the displacement stays finite, and the stresses $\sigma_r, \sigma_\theta$ do not depend on $\nu$ at all. An element
+that locks gives a displacement close to zero instead.
+
+### Bimetallic strip
+
+Timoshenko's curvature of a strip of two bonded layers {{#cite timoshenko1925analysis}}, with thickness ratio $m = t_1/t_2$, stiffness
+ratio $n = E_1/E_2$ and total thickness $h$:
+
+$$ \kappa = \frac{6 (\alpha_2 - \alpha_1) \Delta T\, (1+m)^2}{h \left[ 3(1+m)^2 + (1 + m n) \left( m^2 + \frac{1}{m n} \right) \right]} . $$
+
+This is beam theory. A three-dimensional strip has the same curvature at mid-length if both layers have the *same* Poisson's
+ratio. Different ratios change it by an amount that grows with width, and preventing lateral strain multiplies it by $1 + \nu$. The ends
+bend differently over about one thickness, so curvature, not tip deflection, is the quantity to compare.
+
+### Cantilever
+
+An exact plane elasticity solution exists, but only for parabolic shear traction at the ends and a matching displacement at the root. Ignoring
+this is a known source of confusion {{#cite augarde2008use}}. A fully clamped root is a different problem with singular corners. Convergence rates need
+the exact boundary data; a slender clamped beam can be compared with beam theory to about one percent.
+
+## Thermal NAFEMS cases
+
+For these three cases we also give the exact value, which allows a stricter test than the rounded target.
+
+| Case | Quantity | Published target | Exact |
+|---|---|---|---|
+| [T2](https://docs.software.vt.edu/abaqusv2025/English/SIMACAEBMKRefMap/simabmk-c-t2.htm) | Temperature at the radiating end | 927 K | 927.008 K |
+| [T3](https://docs.software.vt.edu/abaqusv2025/English/SIMACAEBMKRefMap/simabmk-c-t3.htm) | Temperature at x = 0.08 m, t = 32 s | 36.60 °C | 36.603 °C |
+| [T4](https://docs.software.vt.edu/abaqusv2025/English/SIMACAEBMKRefMap/simabmk-c-t4.htm) | Temperature at point E | 18.3 °C | 18.254 °C |
+
+**T2, radiation.** A bar of 0.1 m, k = 55.6 W/(m K), has 1000 K at one end and radiates to 300 K at the other with $\varepsilon$ = 0.98 and
+$\sigma$ = 5.67·10⁻⁸ W/(m² K⁴). Its sides are insulated.
+
+**T3, transient.** A bar of 0.1 m with k = 35 W/(m K), c = 440.5 J/(kg K), ρ = 7200 kg/m³ starts at 0 °C. One end stays at 0 °C, the
+other follows 100 sin(πt/40) °C. Its sides are insulated.
+
+**T4, convection.** A rectangle of 0.6 × 1.0 m, k = 52 W/(m K). The bottom is at 100 °C and the left side is insulated. The right and top sides lose heat to
+0 °C with h = 750 W/(m² K). Point E lies on the right side, 0.2 m above the bottom. The boundary condition jumps at the lower right corner, so the
+mesh needs grading towards it.
+
+T1 is not in this list: despite its letter, it is a plane-stress thermal stress problem.
+
+## Mechanical NAFEMS cases
+
+Both use E = 210 GPa and ν = 0.3.
+
+**[LE10](https://docs.software.vt.edu/abaqusv2025/English/SIMACAEBMKRefMap/simabmk-c-le10.htm), thick plate under pressure.** A quarter of an elliptic plate 0.6 m thick,
+between the ellipses $(x/2)^2 + y^2 = 1$ and $(x/3.25)^2 + (y/2.75)^2 = 1$ (metres). A pressure of 1 MPa acts on the upper face. The cut faces have
+symmetry conditions. On the outer curved face $u_x = u_y = 0$, and $u_z = 0$ only along its middle line.
+
+Target: $\sigma_{yy} = -5.38$ MPa at (2, 0) on the upper face. Some documentation prints the target without its sign. The line support is singular,
+so results next to it do not converge.
+
+**[LE11](https://docs.software.vt.edu/abaqusv2025/English/SIMACAEBMKRefMap/simabmk-c-le11.htm), solid cylinder, taper and sphere under temperature.** A quarter of a body of
+revolution with the meridian section below, $\alpha$ = 2.3·10⁻⁴ 1/K and the temperature $\sqrt{x^2 + y^2} + z$ °C (coordinates in metres).
+
+| Side | Points (r, z) in m |
+|---|---|
+| Inner | arc of radius 1 from (1, 0) to (0.7071, 0.7071), then vertical to (0.7071, 1.79) |
+| Outer | arc of radius 1.4 from (1.4, 0) to (1.2124, 0.7), straight to (1.0, 1.39), vertical to (1.0, 1.79) |
+
+Symmetry conditions hold on the cut faces, and $u_z = 0$ on the bottom **and** the top face. Target: $\sigma_{zz} = -105$ MPa at (1, 0).
+
+The temperature must be prescribed at all nodes: it does not satisfy the heat equation without sources.

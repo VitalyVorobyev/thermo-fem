@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Mesh a case with Gmsh, solve it with CalculiX and write nodal reference data.
+
+Usage: pixi run python run_reference.py CASE... [--update]
+
+Each case directory holds `mesh.geo` and `job.inp`. In `job.inp`:
+  *INCLUDE, INPUT=mesh.inp      pulls in nodes, C3D elements and named groups
+                                (NSET for every group, ELSET for volumes, NSET Nall)
+  @FACES group, X{n}, args...   expands to one line per element face of a surface
+                                group, e.g. `@FACES hot, F{n}, 300., 25.` in *FILM
+
+Without --update the result is compared with the committed reference. With it, the
+reference (mesh.msh and nodal.csv) is rewritten.
+"""
+import argparse
+import concurrent.futures
+import csv
+import os
+import pathlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+# CalculiX tetrahedron faces as zero-based corner positions.
+TET_FACES = [(0, 1, 2), (0, 3, 1), (1, 3, 2), (2, 3, 0)]
+REPRODUCIBILITY_TOL = 1e-6
+
+
+def convert_mesh(raw, out):
+    """Drop surface elements from a Gmsh .inp file; return {surface: [(element, face)]}."""
+    blocks, sets, nsets, nodes = [], {}, [], []
+    kind = None
+    for line in raw.read_text().splitlines():
+        if line.startswith("**"):
+            continue
+        if line.startswith("*"):
+            opts = dict(re.findall(r"(\w+)\s*=\s*([^,\s]+)", line))
+            key = line.split(",")[0].strip().upper()
+            kind = key
+            if key == "*ELEMENT":
+                blocks.append((opts["type"].upper(), {}))
+                pending = []
+            elif key == "*ELSET":
+                sets[opts["ELSET"]] = []
+                current = sets[opts["ELSET"]]
+            elif key == "*NSET":
+                nsets.append(line)
+            continue
+        if kind == "*NODE":
+            nodes.append(line)
+        elif kind == "*NSET":
+            nsets.append(line)
+        elif kind == "*ELSET":
+            current += [int(v) for v in line.split(",") if v.strip()]
+        elif kind == "*ELEMENT":
+            pending += [int(v) for v in line.split(",") if v.strip()]
+            if not line.rstrip().endswith(","):
+                blocks[-1][1][pending[0]] = pending[1:]
+                pending = []
+    volume = {e: c for t, b in blocks if t.startswith("C3D") for e, c in b.items()}
+    surface = {e: c for t, b in blocks if t.startswith("CPS") for e, c in b.items()}
+    face_of = {}
+    for e, conn in volume.items():
+        for n, corners in enumerate(TET_FACES, start=1):
+            face_of.setdefault(frozenset(conn[i] for i in corners), []).append((e, n))
+    faces = {}
+    with out.open("w") as f:
+        f.write("*NODE, NSET=Nall\n" + "\n".join(nodes) + "\n")
+        for etype, block in blocks:
+            if etype.startswith("C3D"):
+                f.write(f"*ELEMENT, TYPE={etype}\n")
+                f.writelines(", ".join(map(str, [e, *c])) + "\n" for e, c in block.items())
+        for name, ids in sets.items():
+            if all(i in volume for i in ids):
+                f.write(f"*ELSET, ELSET={name}\n" + "".join(f"{i},\n" for i in ids))
+            else:
+                faces[name] = [face_of[frozenset(surface[i][:3])][0] for i in ids]
+        f.write("\n".join(nsets) + "\n")
+    return faces
+
+
+def expand_job(src, dst, faces):
+    lines = []
+    for line in src.read_text().splitlines():
+        if line.startswith("@FACES"):
+            group, rest = line[len("@FACES"):].split(",", 1)
+            lines += [f"{e}, {rest.strip().replace('{n}', str(n))}" for e, n in faces[group.strip()]]
+        else:
+            lines.append(line)
+    dst.write_text("\n".join(lines) + "\n")
+
+
+def read_frd(path):
+    """Read nodes and the last value of every nodal field from a binary .frd file."""
+    data, pos = path.read_bytes(), 0
+    nodes, fields = {}, {}
+
+    def next_line():
+        nonlocal pos
+        end = data.index(b"\n", pos)
+        line, pos = data[pos:end].decode("ascii", "replace"), end + 1
+        return line
+
+    def records(count, ncomp, code):
+        nonlocal pos
+        rec = struct.Struct(f"<i{ncomp}{code}")
+        for _ in range(count):
+            n, *values = rec.unpack_from(data, pos)
+            pos += rec.size
+            yield n, values
+
+    while pos < len(data):
+        line = next_line()
+        if line.startswith("    2C"):
+            count, fmt = int(line[24:36]), int(line.split()[-1])
+            if fmt not in (2, 3):
+                raise ValueError(f"{path}: ASCII output; use *NODE OUTPUT and *ELEMENT OUTPUT")
+            nodes = dict(records(count, 3, "f" if fmt == 2 else "d"))
+        elif line.startswith("    3C"):
+            count, fmt = int(line[24:36]), int(line.split()[-1])
+            for _ in range(count):  # element connectivity, not needed
+                _, etype, _, _ = struct.unpack_from("<4i", data, pos)
+                pos += 16 + 4 * {3: 4, 6: 10}[etype]
+        elif line.startswith("  100C"):
+            count, fmt = int(line[24:36]), int(line.split()[-1])
+        elif line.startswith(" -4"):
+            name, ncomp = line[5:13].strip(), int(line[13:18])
+            stored = 0
+            for _ in range(ncomp):
+                stored += not next_line()[5:13].strip().startswith("ALL")
+            fields[name] = dict(records(count, stored, "f" if fmt == 2 else "d"))
+        elif line.startswith(" 9999"):
+            break
+    return nodes, fields
+
+
+def solve(case, work):
+    src = HERE / "cases" / case
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    env = os.environ | {"OMP_NUM_THREADS": "2"}
+
+    def run(*cmd):
+        r = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True)
+        (work / f"{cmd[0]}.log").write_text(r.stdout + r.stderr)
+        if r.returncode or "*ERROR" in r.stdout:
+            raise RuntimeError(f"{case}: {cmd[0]} failed\n" + (r.stdout + r.stderr)[-2000:])
+
+    run("gmsh", "-3", "-format", "msh41", "-o", "mesh.msh", str(src / "mesh.geo"))
+    run("gmsh", "mesh.msh", "-save", "-format", "inp", "-setnumber", "Mesh.SaveGroupsOfNodes", "1", "-o", "raw.inp")
+    faces = convert_mesh(work / "raw.inp", work / "mesh.inp")
+    expand_job(src / "job.inp", work / "job.inp", faces)
+    run("ccx", "job")
+    return read_frd(work / "job.frd")
+
+
+def write_csv(path, nodes, fields):
+    t, u = fields.get("NDTEMP", {}), fields.get("DISP", {})
+    with path.open("w", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["node", "x", "y", "z", "T", "ux", "uy", "uz"])
+        for n, xyz in sorted(nodes.items()):
+            w.writerow([n, *map(repr, xyz), *(f"{v:.8e}" for v in [*t.get(n, []), *u.get(n, [])])])
+
+
+def read_csv(path):
+    with path.open() as f:
+        return [[float(v) for v in row] for row in list(csv.reader(f))[1:]]
+
+
+def deviation(a, b, cols):
+    """Largest nodal difference divided by the largest reference magnitude (or range for T)."""
+    ref = [[row[c] for c in cols] for row in b]
+    if len(cols) == 1:
+        scale = max(r[0] for r in ref) - min(r[0] for r in ref)
+    else:
+        scale = max(sum(v * v for v in r) ** 0.5 for r in ref)
+    diff = max(sum((x[c] - y[c]) ** 2 for c in cols) ** 0.5 for x, y in zip(a, b, strict=True))
+    return diff / scale if scale else diff
+
+
+def process(case, update):
+    work, ref = HERE / "out" / case, HERE / "reference" / case
+    nodes, fields = solve(case, work)
+    write_csv(work / "nodal.csv", nodes, fields)
+    if update:
+        ref.mkdir(parents=True, exist_ok=True)
+        shutil.copy(work / "nodal.csv", ref / "nodal.csv")
+        shutil.copy(work / "mesh.msh", ref / "mesh.msh")
+        return True, f"{case}: reference updated ({len(nodes)} nodes)"
+    a, b = read_csv(work / "nodal.csv"), read_csv(ref / "nodal.csv")
+    if len(a) != len(b):
+        return False, f"{case}: {len(a)} nodes, reference has {len(b)}"
+    dev = {}
+    if "NDTEMP" in fields:
+        dev["T"] = deviation(a, b, [4])
+    if "DISP" in fields:
+        dev["u"] = deviation(a, b, [5, 6, 7])
+    ok = all(v <= REPRODUCIBILITY_TOL for v in dev.values())
+    return ok, f"{case}: {'ok' if ok else 'MISMATCH'} " + " ".join(f"{k}={v:.1e}" for k, v in dev.items())
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("cases", nargs="*", help="default: every directory in cases/")
+    p.add_argument("--update", action="store_true")
+    args = p.parse_args()
+    cases = args.cases or sorted(d.name for d in (HERE / "cases").iterdir() if d.is_dir())
+    failed = False
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for job in [pool.submit(process, c, args.update) for c in cases]:
+            try:
+                ok, message = job.result()
+            except Exception as e:  # report every case before failing
+                ok, message = False, str(e)
+            print(message)
+            failed |= not ok
+    sys.exit(failed)
+
+
+if __name__ == "__main__":
+    main()

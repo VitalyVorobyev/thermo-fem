@@ -1,0 +1,21 @@
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# Permissive licences only: the library must stay embeddable in closed products.
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "MPL-2.0"]
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+# Pure-Rust promise: nothing in the dependency tree may compile C, C++ or Fortran.
+deny = [{ crate = "cc" }, { crate = "cmake" }, { crate = "bindgen" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

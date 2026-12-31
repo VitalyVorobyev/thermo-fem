@@ -1,0 +1,70 @@
+# Heat conduction
+
+## Discrete problem
+
+With shape functions $N_i$, the [weak form](governing-equations.md#heat-conduction) becomes
+$\mathbf C \dot{\mathbf T} + \mathbf K \mathbf T = \mathbf f$ with
+
+$$ C_{ij} = \int_\Omega \rho c_p N_i N_j \,dV, \qquad
+K_{ij} = \int_\Omega \nabla N_i \cdot \mathbf k \nabla N_j \,dV + \int_{\Gamma_h} h N_i N_j \,dA . $$
+
+$\mathbf C$ is positive definite. $\mathbf K$ is positive definite once every connected body is linked to a known temperature,
+through a prescribed value, convection, radiation or an interface to such a body. Without that link a steady temperature is
+undetermined, and the problem is rejected.
+
+Orthotropic conductivity is given in material axes and rotated to global axes, $\mathbf k = \mathbf R\, \mathbf k_m \mathbf R^T$. Circuit
+boards need this: they conduct far better in their plane than through their thickness.
+
+## Interfaces with finite conductance
+
+Two parts pressed together touch only at some points. The heat flux through the joint is proportional to the temperature jump:
+
+$$ q = h_c\,(T_1 - T_2) . $$
+
+The mesh carries this as pairs of coincident faces with separate nodes. With $H_{ij} = \int h_c N_i N_j \,dA$, each pair adds
+
+$$ \mathbf K_c = \begin{bmatrix} \mathbf H & -\mathbf H \\ -\mathbf H & \mathbf H \end{bmatrix}, \qquad
+\mathbf x^T \mathbf K_c \mathbf x = \int h_c\,(T_1 - T_2)^2 \,dA \ge 0 . $$
+
+The matrix stays symmetric and positive semi-definite, and equal temperatures on both sides exchange no heat. Elements of this kind are
+used for coupled thermo-elastic fracture {{#cite sapora2014coupled}}, where conductance changes as the joint opens. With constant conductance
+those coupling terms vanish. Well-posedness and error estimates for diffusion with contact resistance are given by Ben Belgacem and co-authors
+{{#cite benbelgacem2015finite}}.
+
+A very large $h_c$ acts like a penalty and degrades the conditioning. For a perfect bond, let both parts share their nodes.
+
+### Which value to use
+
+Conductance is the least certain number in most thermal models. For flat, rough metal surfaces with contact pressure $P$, a widely
+used correlation is
+
+$$ \frac{h_c\,\sigma}{k_s\, m} = 1.25 \left( \frac{P}{H_c} \right)^{0.95} , $$
+
+with combined roughness $\sigma$, combined surface slope $m$, harmonic mean conductivity $k_s$ and microhardness $H_c$
+{{#cite yovanovich2005four}}. It goes back to Cooper, Mikic and Yovanovich {{#cite cooper1969thermal}}. A filler of thickness $t$ and
+conductivity $k$ adds the resistance $t/k$ in series; a gas gap conducts in parallel {{#cite savija2003review}}.
+
+Bolted joints are much worse than this ideal, because bolts press only locally. Measurements on small bolted aluminium blocks in air gave about
+6000 W/(m² K) bare and 1160 W/(m² K) with a 0.2 mm silicone layer {{#cite yeh2001experimental}}. Large plates with bolts at the edge can be
+far lower away from the bolts. Vary the value over its plausible range before trusting a result.
+
+## Radiation to the surroundings
+
+A small convex surface at $T$ in large surroundings at $T_\infty$ loses the net flux $\varepsilon\sigma(T^4 - T_\infty^4)$
+{{#cite modest2022radiative}}. This makes the problem nonlinear. Newton's method uses
+
+$$ R_i = \int_{\Gamma_r} \varepsilon\sigma\,(T^4 - T_\infty^4)\, N_i \,dA, \qquad
+J_{ij} = \int_{\Gamma_r} 4\,\varepsilon\sigma\, T^3 N_i N_j \,dA . $$
+
+The tangent is symmetric and positive semi-definite, so the same linear solvers apply. The flux increases with temperature, so the
+discrete solution is unique. The steady problem in three dimensions has been analysed in this form, as an equivalent minimisation problem
+solved with Newton iteration {{#cite liu2009numerical}}. Residual and tangent must use the same quadrature rule, otherwise quadratic
+convergence is lost.
+
+Replacing radiation by the constant film coefficient $4\varepsilon\sigma T_\infty^3$, about 5.7 W/(m² K) for a black surface at
+20 °C, is common. It underestimates the flux by about 5 % at 10 K above ambient, 11 % at 20 K and 29 % at 50 K. The coefficient itself is comparable to
+natural convection in air, so radiation is not negligible for painted or anodized housings.
+
+**Limit.** Surfaces that see each other at different temperatures, such as the inside of a lens barrel, exchange radiation directly. That needs view
+factors, which are outside the scope. Two close, parallel faces can be modelled as an interface with
+$h_c = 4\sigma \bar T^3 / (1/\varepsilon_1 + 1/\varepsilon_2 - 1)$.
