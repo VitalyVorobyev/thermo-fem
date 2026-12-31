@@ -64,7 +64,7 @@ Region and surface names are the only link between mesh and problem. An unknown 
    Regions share nodes, so perfect bonding needs nothing. An interface with finite conductance is made by
    duplicating nodes along a named internal surface; by default displacement stays continuous. Coincident nodes
    that are not shared are an error, because an unmerged assembly would act as an insulating crack. Parts that
-   touch without coincident nodes are not recognized. Non-matching meshes are out of scope.
+   touch or overlap without coincident nodes are not recognized. Non-matching meshes are out of scope.
 2. **Global matrices are symmetric positive definite.** Constraints are eliminated, never penalized or enforced with
    multipliers. Nearly incompressible regions use the 3D Crouzeix-Raviart element (quadratic plus face and cell bubbles,
    discontinuous linear pressure), with pressure and cell bubble condensed out. The simpler quadratic / constant-pressure

@@ -2,7 +2,7 @@
 
 use std::f64::consts::PI;
 
-use thermo_fem::mesh::Mesh;
+use thermo_fem::mesh::{Elements, Mesh, MeshData, MeshError};
 use validation::meshes::{Degree, ball, block};
 
 #[track_caller]
@@ -68,4 +68,32 @@ fn ball_volume_and_area_converge() {
             assert!((observed - order).abs() < 0.15, "{degree:?}: orders {orders:?}");
         }
     }
+}
+
+/// Two blocks of unit cells with separate nodes; the second is a single cell with its corner at `offset`.
+fn two_blocks(cells: usize, offset: f64) -> MeshData {
+    let mut data = block(Degree::Linear, [cells as f64; 3], [cells; 3], 0.0);
+    let other = block(Degree::Linear, [1.0; 3], [1; 3], 0.0);
+    let (nodes, elements) = (data.nodes.len(), data.elements.len());
+    data.nodes.extend(other.nodes.iter().map(|x| x.map(|v| v + offset)));
+    data.node_tags.extend(other.node_tags.iter().map(|t| t + nodes as u64));
+    data.element_tags.extend(other.element_tags.iter().map(|t| t + elements as u64));
+    data.regions.push(("inclusion".into(), (elements..elements + other.elements.len()).collect()));
+    match (&mut data.elements, other.elements) {
+        (Elements::Tet4(all), Elements::Tet4(new)) => all.extend(new.iter().map(|e| e.map(|n| n + nodes))),
+        _ => unreachable!("both blocks are linear"),
+    }
+    data
+}
+
+/// An inclusion inside a block that was not cut out, and blocks that touch at one corner. The offsets
+/// just inside the tolerance of 1e-6 place the nodes of a pair in different cells of the search grid.
+#[test]
+fn separate_parts_with_nodes_at_the_same_place_are_rejected() {
+    for (cells, offset) in [(3, 1.0), (1, 1.0), (1, 1.0 + 5e-7), (1, 1.0 - 5e-7), (3, 1.0 - 5e-7)] {
+        let result = Mesh::new(two_blocks(cells, offset));
+        assert!(matches!(result, Err(MeshError::CoincidentNodes { .. })), "{cells} {offset}: {result:?}");
+    }
+    // A gap far below the element size is still a gap.
+    assert!(Mesh::new(two_blocks(1, 1.0 + 1e-5)).is_ok());
 }

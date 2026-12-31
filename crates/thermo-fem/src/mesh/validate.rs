@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     Elements, Face, Facet, GroupKind, Mesh, MeshData, MeshError, NodeSet, Region, Surface, Triangles,
-    face_nodes,
 };
 use crate::element::{
     ReferenceElement, TET4_FACES, Tet4, Tet10, map_volume,
@@ -38,7 +37,7 @@ pub(super) fn build(data: MeshData) -> Result<Mesh, MeshError> {
         Elements::Tet10(all) => match_edges(all, &node_tags, &element_tags)?,
     };
     let faces = match_faces(&elements, &element_regions, &element_tags)?;
-    check_coincidence(&nodes, &elements, &faces, &node_tags)?;
+    check_coincidence(&nodes, &elements, &node_tags)?;
 
     check_names(GroupKind::Surface, surfaces.iter().map(|s| s.0.as_str()))?;
     let surfaces = surfaces
@@ -255,13 +254,9 @@ fn match_faces(
     Ok(faces)
 }
 
-/// Finds boundary nodes at the same place. Inside the body, elements would overlap or be flat.
-fn check_coincidence(
-    nodes: &[[f64; 3]],
-    elements: &Elements,
-    faces: &HashMap<[usize; 3], Facet>,
-    node_tags: &[u64],
-) -> Result<(), MeshError> {
+/// Finds nodes at the same place: parts that touch without being connected, or a part that was not cut out
+/// of the one around it.
+fn check_coincidence(nodes: &[[f64; 3]], elements: &Elements, node_tags: &[u64]) -> Result<(), MeshError> {
     let distance = |a: usize, b: usize| {
         let squares = nodes[a].iter().zip(nodes[b]).map(|(a, b)| (a - b).powi(2));
         squares.sum::<f64>().sqrt()
@@ -271,14 +266,10 @@ fn check_coincidence(
     // Far above round-off in the file, far below any intended gap.
     let tolerance = 1e-6 * shortest;
 
-    let boundary = faces.values().filter(|facet| facet.opposite.is_none());
-    let mut candidates: Vec<usize> = boundary.flat_map(|f| face_nodes(elements, f.face)).collect();
-    candidates.sort_unstable();
-    candidates.dedup();
     // Nodes closer than the tolerance are in the same or in neighbouring cells of this grid.
     let cell = |n: usize| nodes[n].map(|x| (x / tolerance).floor() as i64);
-    let mut cells: HashMap<[i64; 3], usize> = HashMap::with_capacity(candidates.len());
-    for &n in &candidates {
+    let mut cells: HashMap<[i64; 3], usize> = HashMap::with_capacity(nodes.len());
+    for n in 0..nodes.len() {
         let [x, y, z] = cell(n);
         for i in 0..27 {
             let shift = |c: i64, step: i64| c.saturating_add(i / step % 3 - 1);

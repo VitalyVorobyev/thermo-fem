@@ -5,8 +5,9 @@
 //! surface triangle is a face of an element. Indices are zero-based; the tags of the mesh file are
 //! kept for output.
 //!
-//! Parts are connected only through shared nodes. Coincident nodes that are not shared are an error, but
-//! parts that touch without any coincident nodes are not recognized and stay separate.
+//! Parts are connected only through shared nodes. Coincident nodes that are not shared are an error; parts
+//! that are meant to be separate need a real gap. Parts that touch or overlap without any coincident
+//! nodes are not recognized and stay unconnected.
 
 mod error;
 mod validate;
@@ -282,9 +283,10 @@ impl Mesh {
         self.sum_area(surface, |a| [(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()])[0]
     }
 
-    /// Integral of the unit normal over a surface in m²: area times normal if it is flat, zero if it
-    /// encloses a volume. `None` if the normals have no common direction because a region lies on both
-    /// sides of the surface.
+    /// Integral of the unit normal over a surface in m²: zero if it encloses a volume, area times normal if
+    /// it is flat and lies on the boundary or between two regions. The normal points out of the body, or
+    /// out of the region listed first. `None` if one region lies on both sides, because the normals then
+    /// have no common meaning.
     ///
     /// # Panics
     /// If `surface` belongs to a larger mesh.
