@@ -357,6 +357,19 @@ fn inverted_flat_and_non_finite_elements_are_rejected() {
     assert_eq!(rejected_determinant::<Tet4, 4>(&flat, CENTROID), 0.0);
     assert_eq!(rejected_determinant::<Tet10, 10>(&tet10(&flat, &STRAIGHT), CENTROID), 0.0);
 
+    // In a general orientation round-off gives a flat element a tiny determinant of either sign.
+    for i in 0..200 {
+        let t = 0.1 * f64::from(i);
+        let (u, v) = ([t.sin(), t.cos(), 0.3], [(3.0 * t).cos(), 0.7, (2.0 * t).sin()]);
+        let point = |a: f64, b: f64| from_fn(|k| 1.0 + MM * (a * u[k] + b * v[k]));
+        let corners = [point(0.0, 0.0), point(1.0, 0.1), point(0.2, 1.0), point(1.3, 1.7)];
+        rejected_determinant::<Tet4, 4>(&corners, CENTROID);
+    }
+    // A layer 1000 times thinner than wide is a sound element, wherever it lies.
+    let layer = [[0.0; 3], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 0.01]];
+    let layer = layer.map(|x| x.map(|v| 1.0 + v * MM));
+    assert!(map_volume::<Tet4, 4>(&layer, CENTROID).is_ok());
+
     // `determinant <= 0` is false for NaN, and for the infinity that finite coordinates overflow to.
     let mut nan = SKEWED;
     nan[2][1] = f64::NAN;

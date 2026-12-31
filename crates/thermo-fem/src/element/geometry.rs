@@ -2,12 +2,19 @@
 
 use super::ReferenceElement;
 
+/// Smallest accepted determinant relative to the product of the tangent lengths.
+///
+/// The exact value of a flat element is zero, but round-off in the coordinates leaves about
+/// `ε |x| / h` for elements of size `h` at a distance `|x|` from the origin: 1e-12 for `|x| = 10⁴ h`. Sound
+/// elements are far above the limit; a layer 1000 times thinner than wide has 1e-3.
+const FLATNESS_LIMIT: f64 = 1e-10;
+
 /// The element mapping is not usable at a point.
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
 pub enum GeometryError {
-    /// The Jacobian determinant is zero, negative or not finite: the element is flat, inverted or
-    /// has misplaced nodes.
-    #[error("Jacobian determinant {determinant:e} is not positive")]
+    /// The Jacobian determinant is negative, not finite, or zero up to round-off: the element is
+    /// flat, inverted or has misplaced nodes.
+    #[error("flat, inverted or folded element (Jacobian determinant {determinant:e} m³)")]
     NonPositiveJacobian {
         /// Determinant in m³.
         determinant: f64,
@@ -41,7 +48,8 @@ where
     let cofactors = [cross(b, c), cross(c, a), cross(a, b)];
     let determinant = dot(a, cofactors[0]);
     // Written so that NaN is rejected too.
-    if !(determinant > 0.0 && determinant.is_finite()) {
+    let limit = FLATNESS_LIMIT * (dot(a, a) * dot(b, b) * dot(c, c)).sqrt();
+    if !(determinant > limit && determinant.is_finite()) {
         return Err(GeometryError::NonPositiveJacobian { determinant });
     }
     let gradients = reference
@@ -50,6 +58,9 @@ where
 }
 
 /// Maps a surface element with node coordinates `x` (metres) at reference point `xi`.
+///
+/// Nothing is checked here: the faces of an element that passes [`map_volume`] have independent
+/// tangents. A triangle that is not such a face can give a zero area vector.
 pub fn map_surface<E, const N: usize>(x: &[[f64; 3]; N], xi: [f64; 2]) -> SurfaceMap
 where
     E: ReferenceElement<2, N>,
