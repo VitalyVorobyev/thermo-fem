@@ -51,7 +51,8 @@ Resolve every Critical and Major finding. Re-review after substantial fixes.
 ## 7. Ship
 
 1. Commit, push the branch, `gh pr create`. The body states what changed, gate results with numbers, and open concerns.
-2. `gh pr checks --watch`. Fix failures at the cause.
+2. `gh pr checks --watch` in the background. Fix failures at the cause. If GitHub never assigned a runner (check with
+   `gh run view`), that is not a test result: use `gh run rerun <id> --failed`. Never merge with a check red or pending.
 3. `gh pr merge --squash --delete-branch` once CI is green and findings are resolved.
 4. A milestone is finished only when every gate item is checked with a measured value.
 
