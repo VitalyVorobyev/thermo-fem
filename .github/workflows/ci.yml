@@ -26,11 +26,7 @@ jobs:
       - run: scripts/check_wording.sh
 
   test:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    runs-on: ubuntu-latest # no macOS: GitHub often assigns no runner; `just verify` covers it locally
     steps:
       - uses: actions/checkout@v7
       - run: rustup show
