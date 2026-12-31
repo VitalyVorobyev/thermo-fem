@@ -76,9 +76,11 @@ const TR_BDF2: Method = Method {
     stages: &[(GAMMA, &[GAMMA / 2.0]), (1.0, &[SQRT_2 / 4.0, SQRT_2 / 4.0])],
 };
 
-/// Distance from a jump at which functions of time are read, as a fraction of the step. It must be far above the rounding
-/// of times, also after a conversion to a clock, and far below any change of a load that the step resolves.
-const JUMP_DISTANCE: f64 = 1e-6;
+/// Distance in s from a jump at `time` at which functions of time are read: far below any change of a load that the step
+/// resolves, but at least some digits above the rounding of the time.
+fn jump_distance(time: f64, step: f64) -> f64 {
+    (1e-6 * step).max(8.0 * (time.next_up() - time))
+}
 
 /// `r = f - K T` at one instant, with the heat flows in W except those at prescribed temperatures.
 struct Flows {
@@ -175,8 +177,10 @@ impl<'a> TransientConduction<'a> {
             .map(|&at| initial.temperature_at("initial temperature", "all nodes", at, Instant::At(0.0)))
             .collect::<Result<Vec<_>, _>>()?;
         // The equations are linear, so any temperature can count as zero. With one close to the solution, rounding errors
-        // of `K T` stay small; with absolute zero they heat bodies of thin layers noticeably in long steps.
-        let reference = initial.iter().sum::<f64>() / initial.len() as f64;
+        // of `K T` stay small; with absolute zero they heat bodies of thin layers noticeably in long steps. An insulated
+        // body ends at the mean weighted with the heat capacity.
+        let weighted: f64 = initial.iter().zip(&self.nodal_capacity).map(|(value, c)| value * c).sum();
+        let reference = weighted / self.nodal_capacity.iter().sum::<f64>();
         let initial: Vec<f64> = initial.iter().map(|value| value - reference).collect();
         let case = Case { loads, reference };
         let mut output = |state: &TransientTemperature| {
@@ -187,10 +191,9 @@ impl<'a> TransientConduction<'a> {
         let mut state = TransientTemperature {
             time: 0.0,
             values: initial.clone(),
-            heat: self.system.load(case, Instant::At(0.0))?.1,
+            heat: self.system.no_heat(loads),
             stored: 0.0,
         };
-        state.heat = zeroed(&state.heat);
         // Without intervals, any step size shows the state after a jump at time 0.
         let first_step = step_sizes.first().copied().unwrap_or(1.0);
         let mut flows = self.begin_interval(&mut state, case, first_step)?;
@@ -218,7 +221,7 @@ impl<'a> TransientConduction<'a> {
                 let fraction = number as f64 / interval.steps as f64;
                 let (time, end) = if number == interval.steps {
                     let time = interval.end;
-                    (time, Instant::Before { time, distance: JUMP_DISTANCE * step })
+                    (time, Instant::Before { time, distance: jump_distance(time, step) })
                 } else {
                     let time = start + (interval.end - start) * fraction;
                     (time, Instant::At(time))
@@ -239,7 +242,7 @@ impl<'a> TransientConduction<'a> {
         case: Case<'_>,
         step: f64,
     ) -> Result<Flows, ThermalError> {
-        let time = Instant::After { time: state.time, distance: JUMP_DISTANCE * step };
+        let time = Instant::After { time: state.time, distance: jump_distance(state.time, step) };
         let (values, owners) = self.system.prescribed_values(case, time)?;
         let mut heat = vec![0.0; values.len()];
         for node in (0..values.len()).filter(|&node| owners[node].is_some()) {
@@ -324,13 +327,6 @@ impl<'a> TransientConduction<'a> {
         let change = temperature.iter().zip(initial).map(|(now, before)| now - before);
         self.nodal_capacity.iter().zip(change).map(|(capacity, change)| capacity * change).sum()
     }
-}
-
-/// The same names with zero heat.
-fn zeroed(heat: &HeatBalance) -> HeatBalance {
-    let mut zero = HeatBalance::default();
-    zero.add_scaled(0.0, heat);
-    zero
 }
 
 /// Checks that a value given as a table is complete.

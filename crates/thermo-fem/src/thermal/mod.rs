@@ -41,7 +41,8 @@ pub enum Value<'a> {
     /// the first one ends the past, the second one starts the future.
     Table(&'a [(f64, f64)]),
     /// Function of the global coordinates and the time. At the ends of intervals it may jump. The values on both sides
-    /// are extrapolated from 1e-6 and 2e-6 of a step away, so its value at exactly this time does not matter.
+    /// are extrapolated from about 1e-6 of a step away. Its value at exactly this time does not matter, but the jump must
+    /// not be further from the end of the interval than that.
     History(&'a (dyn Fn([f64; 3], f64) -> f64 + Sync)),
 }
 
@@ -373,13 +374,26 @@ impl<'a> System<'a> {
         check_names("ambient temperature", self.films.keys(), &loads.ambient)
     }
 
+    /// Zero for every name that has a heat flow.
+    fn no_heat(&self, loads: &ThermalLoads<'_>) -> HeatBalance {
+        fn zeros<'n>(names: impl Iterator<Item = &'n String>) -> BTreeMap<String, f64> {
+            names.map(|name| (name.clone(), 0.0)).collect()
+        }
+        HeatBalance {
+            prescribed: zeros(self.prescribed.keys()),
+            convection: zeros(self.films.keys()),
+            fluxes: zeros(loads.fluxes.keys()),
+            sources: zeros(loads.sources.keys()),
+        }
+    }
+
     /// Load vector, and the heat flows that do not depend on the temperature. The others are zero.
     fn load(
         &self,
         Case { loads, reference }: Case<'_>,
         time: Instant,
     ) -> Result<(Vec<f64>, HeatBalance), ThermalError> {
-        let mut heat = HeatBalance::default();
+        let mut heat = self.no_heat(loads);
         let mut load = vec![0.0; self.mesh.nodes().len()];
         for (name, value) in &loads.sources {
             let region = find_region(self.mesh, name)?;
@@ -410,9 +424,7 @@ impl<'a> System<'a> {
                 point.add_to(&mut load, film * (ambient - reference) * point.measure);
                 Ok(())
             })?;
-            heat.convection.insert(name.clone(), 0.0);
         }
-        heat.prescribed = self.prescribed.keys().map(|name| (name.clone(), 0.0)).collect();
         Ok((load, heat))
     }
 
@@ -506,13 +518,11 @@ impl Value<'_> {
             }
             (Self::Table(pairs), _) => interpolate_table(pairs, time),
             (Self::History(function), Instant::At(time)) => function(at, time),
-            // Read a little away from the jump, the function gives the value of the right side, even if it rounds the
-            // time in a conversion to other units. Extrapolating removes the effect of the distance on smooth functions.
             (Self::History(function), Instant::Before { time, distance }) => {
-                2.0 * function(at, time - distance) - function(at, time - 2.0 * distance)
+                beside_jump(|step| function(at, time - step), distance)
             }
             (Self::History(function), Instant::After { time, distance }) => {
-                2.0 * function(at, time + distance) - function(at, time + 2.0 * distance)
+                beside_jump(|step| function(at, time + step), distance)
             }
         };
         if is_valid(value) {
@@ -520,6 +530,20 @@ impl Value<'_> {
         } else {
             Err(ThermalError::InvalidValue { quantity, name: name.into(), value, at })
         }
+    }
+}
+
+/// Value of a function on one side of a jump, extrapolated from its values one, two and three times `distance` away.
+///
+/// Reading at the jump itself would leave the side to chance, because functions round the time, for example in a
+/// conversion to other units. The extrapolation makes the result exact for functions that are linear in time.
+fn beside_jump(value: impl Fn(f64) -> f64, distance: f64) -> f64 {
+    let [first, second, third] = [1.0, 2.0, 3.0].map(|factor| value(factor * distance));
+    if (first - second).abs() > 2.0 * (second - third).abs() {
+        // The jump lies between the first two values, so only the others are on this side.
+        3.0 * second - 2.0 * third
+    } else {
+        2.0 * first - second
     }
 }
 

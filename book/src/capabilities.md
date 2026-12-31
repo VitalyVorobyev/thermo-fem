@@ -59,7 +59,7 @@ From Rust, not yet with a problem file. Everything said about steady conduction 
 - A part may be fully insulated.
 
 Loads may jump where two parts of the time axis meet. After a jump, take several steps per time constant of the body: with TR-BDF2, much
-[longer steps overshoot](time-integration.md#long-steps-after-a-sudden-change) by up to 21 % of the jump before the solution settles. Very short steps can cause
+[longer steps overshoot](time-integration.md#long-steps-after-a-sudden-change) by 20 % to 30 % of the jump in unfavourable cases before the solution settles. Very short steps can cause
 [small overshoots](time-integration.md#steps-can-also-be-too-small) next to a surface whose temperature jumps.
 
 ## Result files

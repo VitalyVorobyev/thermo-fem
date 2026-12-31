@@ -979,3 +979,51 @@ fn step_sizes_that_differ_by_more_than_rounding_do_not_share_a_factorization() {
         .expect("valid loads");
     assert_eq!(solver.factorizations.load(Ordering::Relaxed), 2);
 }
+
+/// Near 86400 s, numbers are 1.5e-11 s apart, so a small fraction of a short step cannot be added. A function on a clock
+/// in seconds since 1970 rounds the time to 2.4e-7 s, and 333.3334 s is a rounded 1000/3 s. All jumps are far closer to
+/// the end of the interval than one step.
+#[test]
+fn jumps_of_functions_are_found_whatever_the_step() {
+    let step_after = |end: f64, jump: f64, clock: f64, step: f64| {
+        let source = move |_: [f64; 3], t: f64| if clock + t <= clock + jump { 0.0 } else { 100.0 / step };
+        let intervals = [interval(end, 1), interval(end + step, 1)];
+        let rise = insulated(Value::History(&source), Value::Uniform(300.0), &intervals)[2].values[0] - 300.0;
+        // The interval lasts `step` only up to the rounding of its end.
+        let expected = 100.0 * ((end + step) - end) / step;
+        assert_close(rise, expected, 300.0, &format!("jump at {jump} s, end {end} s, step {step} s"));
+    };
+    for step in [1e-6, 3e-6, 4e-6, 5e-6, 7e-6, 1e-5, 1e-3, 1.0, 1e4] {
+        step_after(86400.0, 86400.0, 0.0, step);
+    }
+    step_after(1000.0 / 3.0, 333.3334, 0.0, 51.0);
+    step_after(100.0, 100.0, 1.7e9, 0.1);
+}
+
+/// The extrapolation to a jump must not leave the range of the function: here it would give -100 K.
+#[test]
+fn jumps_of_prescribed_functions_stay_valid() {
+    let mesh = one_element();
+    let (mut model, capacities) = one_free_node();
+    model.film_coefficients.clear();
+    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let name = model.prescribed.first().expect("a prescribed surface").as_str();
+    let history = |_: [f64; 3], t: f64| if t <= 86400.0 { 300.0 } else { 700.0 };
+    let table = [(86400.0, 300.0), (86400.0, 700.0)];
+    let intervals = [interval(86400.0, 1), interval(86400.0 + 5e-6, 1)];
+    let [found, expected] = [Value::History(&history), Value::Table(&table)].map(|value| {
+        let loads =
+            ThermalLoads { temperatures: BTreeMap::from([(name.to_owned(), value)]), ..Default::default() };
+        integrate(&problem, Value::Uniform(300.0), &loads, &intervals, TimeMethod::TrBdf2)
+            .expect("valid loads")
+    });
+    assert_same(&found, &expected, "function and table");
+}
+
+/// The value of a load at exactly time 0 does not matter.
+#[test]
+fn loads_need_no_value_at_time_zero() {
+    let source = |_: [f64; 3], t: f64| t.sin() / t;
+    let outputs = insulated(Value::History(&source), Value::Uniform(300.0), &[interval(1e-3, 1)]);
+    assert_close(outputs[1].values[0], 300.001, 300.0, "1 K/s for 1 ms, sin(t)/t = 1 - 2e-7");
+}

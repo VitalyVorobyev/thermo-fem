@@ -786,3 +786,33 @@ fn heat_of_a_jump_belongs_to_its_surface() {
         assert!(error.abs() <= SOLVER_PRECISION, "{name}: {:?}", start.heat.prescribed);
     }
 }
+
+/// A bar with thin layers at one end, insulated, whose initial temperature rises linearly by 700 K, ends at the mean over
+/// its volume. The nodes crowd at the cold end, so their mean is far from that.
+///
+/// Rounding of `K T` heats the bar like a flux `ε k ΔT / ℓ` = 6e-5 W/m² at the thinnest layer, ℓ = 0.5 µm, as long as the
+/// difference ΔT from the reference lasts. If this is the final temperature, ΔT falls at least by a factor of 4.8 per step,
+/// and the flux acts for about 1.3 steps of one day: 1e-4 K with the heat capacity 6.9e4 J/(m² K) of the bar.
+#[test]
+fn thin_layers_with_an_uneven_start_do_not_drift() {
+    let layers = graded(0.02, 16, 2e4);
+    let mesh =
+        Mesh::new(grid(Degree::Quadratic, [&layers, &[0.0, 0.002], &[0.0, 0.002]])).expect("valid mesh");
+    let mut model = ConductionModel::default();
+    model.conductivities.insert("body".into(), Conductivity::isotropic(390.0).expect("positive"));
+    let problem =
+        TransientConduction::new(&mesh, &model, &capacities(3.45e6), &SparseCholesky).expect("valid model");
+    let initial = |x: Vector| 300.0 + 700.0 * x[0] / 0.02;
+    let intervals = [Interval { end: 500.0 * 86400.0, steps: 500 }];
+    for method in METHODS {
+        let mut last = Vec::new();
+        problem
+            .solve(Value::Function(&initial), &ThermalLoads::default(), &intervals, method, |output| {
+                last.clone_from(&output.values);
+            })
+            .expect("valid loads");
+        let error = largest_difference(&last, &vec![650.0; last.len()]);
+        println!("{method:?}: error {error:.1e} K");
+        assert!(error <= 1e-4, "{method:?}: {error:e} K");
+    }
+}
