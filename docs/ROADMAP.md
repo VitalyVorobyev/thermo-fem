@@ -43,7 +43,8 @@ factor-of-two step ladder, time-dependent boundary values, output times. Reasons
 - [x] Temporal order 2 (TR-BDF2) and 1 (backward Euler) on a manufactured solution. *1.995 and 0.995*
 - [x] NAFEMS T3 within 0.5 % of the exact 36.603 °C. *0.27 % (Tet4), 0.28 % (Tet10)*
 - [x] Step change in boundary temperature: no growing or persistent oscillation. *Decay within the exact bounds of both methods, which Crank–Nicolson exceeds*
-- [ ] Warm-up curve of a multi-material part: CalculiX parity 1e-3 at every output time, both converged in time
+- [x] Warm-up curve of a multi-material part: CalculiX parity 1e-3 at every output time, both converged in time.
+      *8.4e-4 of the range at 5 s, at most 5.5e-5 from 20 s on; error in time at most 1e-5 and 6e-5*
 
 ## 4. Interface conductance and radiation
 

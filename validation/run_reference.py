@@ -8,6 +8,13 @@ Each case directory holds `mesh.geo` and `job.inp`. In `job.inp`:
                                 (NSET for every group, ELSET for volumes, NSET Nall)
   @FACES group, X{n}, args...   expands to one line per element face of a surface
                                 group, e.g. `@FACES hot, F{n}, 300., 25.` in *FILM
+  @INCREMENTS n, period         data line of *HEAT TRANSFER, DIRECT: n equal increments
+
+CalculiX integrates heat conduction with backward Euler, whose error is proportional to the
+increment. A case with @INCREMENTS is therefore solved twice, with n and 2n increments in every
+step, and the reference is the extrapolation 2 T(2n) - T(n), which removes this error to first
+order. This requires that the solution depends linearly on the loads and that they change
+abruptly only between steps.
 
 Without --update, CalculiX solves on the committed mesh and the result is compared with
 the committed values. With it, the case is meshed again and the reference (mesh.msh and
@@ -86,12 +93,16 @@ def convert_mesh(raw, out):
     return faces
 
 
-def expand_job(src, dst, faces):
+def expand_job(src, dst, faces, refine=1):
+    """Write the job with all directives expanded and `refine` times the given numbers of increments."""
     lines = []
     for line in src.read_text().splitlines():
         if line.startswith("@FACES"):
             group, rest = line[len("@FACES"):].split(",", 1)
             lines += [f"{e}, {rest.strip().replace('{n}', str(n))}" for e, n in faces[group.strip()]]
+        elif line.startswith("@INCREMENTS"):
+            count, period = line[len("@INCREMENTS"):].split(",")
+            lines.append(f"{float(period) / (refine * int(count))!r}, {float(period)!r}")
         else:
             lines.append(line)
     dst.write_text("\n".join(lines) + "\n")
@@ -142,15 +153,28 @@ def read_frd(path):
     return nodes, steps
 
 
+def extrapolate(coarse, fine):
+    """Remove the first-order error from results with increments of size h and h/2."""
+    if [(t, *f) for t, f in coarse.items()] != [(t, *f) for t, f in fine.items()]:
+        raise ValueError("output times or fields depend on the increments")
+    return {
+        time: {
+            name: {n: [2 * b - a for a, b in zip(coarse[time][name][n], v, strict=True)] for n, v in values.items()}
+            for name, values in fields.items()
+        }
+        for time, fields in fine.items()
+    }
+
+
 def solve(case, work, remesh):
     src = HERE / "cases" / case
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     env = os.environ | {"OMP_NUM_THREADS": "2"}
 
-    def run(*cmd):
-        r = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True)
-        (work / f"{cmd[0]}.log").write_text(r.stdout + r.stderr)
+    def run(*cmd, cwd=work):
+        r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+        (cwd / f"{cmd[0]}.log").write_text(r.stdout + r.stderr)
         if r.returncode or "*ERROR" in r.stdout:
             raise RuntimeError(f"{case}: {cmd[0]} failed\n" + (r.stdout + r.stderr)[-2000:])
 
@@ -160,9 +184,21 @@ def solve(case, work, remesh):
         shutil.copy(HERE / "reference" / case / "mesh.msh", work / "mesh.msh")
     run("gmsh", "mesh.msh", "-save", "-format", "inp", "-setnumber", "Mesh.SaveGroupsOfNodes", "1", "-o", "raw.inp")
     faces = convert_mesh(work / "raw.inp", work / "mesh.inp")
-    expand_job(src / "job.inp", work / "job.inp", faces)
-    run("ccx", "job")
-    return read_frd(work / "job.frd")
+
+    def calculix(refine):
+        # Parallel runs need their own directories, because CalculiX also writes files with fixed names.
+        directory = work / f"ccx{refine}"
+        directory.mkdir()
+        shutil.copy(work / "mesh.inp", directory)
+        expand_job(src / "job.inp", directory / "job.inp", faces, refine)
+        run("ccx", "job", cwd=directory)
+        return read_frd(directory / "job.frd")
+
+    if "@INCREMENTS" not in (src / "job.inp").read_text():
+        return calculix(1)
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        (nodes, coarse), (_, fine) = pool.map(calculix, (1, 2))
+    return nodes, extrapolate(coarse, fine)
 
 
 def write_csv(path, nodes, steps):

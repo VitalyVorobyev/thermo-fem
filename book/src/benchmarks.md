@@ -96,6 +96,29 @@ No temperature is prescribed: convection alone fixes the level. On a mesh of 163
 `thermo-fem` differs by at most 2.2·10⁻⁵ of the range. This comes from the integration of convection: CalculiX uses three points per element face, which is not exact for the
 film matrix. The difference decreases with refinement.
 
+### Warm-up of an assembly
+
+A module of 14 × 18 × 4 mm and an aluminium upright of 10 × 30 × 24 mm stand on a steel base of 40 × 30 × 8 mm. All parts are bonded and start at 295.15 K.
+
+| Part | $k$ in W/(m K) | $\rho$ in kg/m³ | $c_p$ in J/(kg K) | Load |
+|---|---|---|---|---|
+| Base | 15 | 8000 | 500 | Convection below, 150 W/(m² K) to 290.15 K |
+| Upright | 167 | 2700 | 900 | Flux on its outer face, rising to 5000 W/m² during the first 60 s; convection on its inner and top face, 25 W/(m² K) to 298.15 K |
+| Module | 2 | 1850 | 1000 | Source of 10⁷ W/m³, and 3·10⁶ W/m³ after 600 s |
+
+The other surfaces are insulated. The slowest change has a time constant of 293 s. On a mesh of 1537 Tet10 elements,
+`thermo-fem` with TR-BDF2 and 64 steps between outputs differs from CalculiX by these fractions of the temperature range at the same time:
+
+| Time in s | 5 | 20 | 60 | 200 | 600 | 800 | 2400 |
+|---|---|---|---|---|---|---|---|
+| Temperature range in K | 23.2 | 48.4 | 60.6 | 65.9 | 65.7 | 18.7 | 17.6 |
+| Largest difference in 10⁻⁵ | 84 | 4.8 | 1.7 | 1.7 | 2.9 | 2.6 | 5.5 |
+
+CalculiX integrates in time with backward Euler. To remove most of its error, the reference is extrapolated from two runs with 280 and 560 increments; at most 6·10⁻⁵ remains, which is
+most of the difference at 2400 s. The difference at 5 s comes from the heat capacity, which CalculiX integrates with four points per element. This matters while the temperature changes
+steeply inside single elements. An independent calculation that differs only in this rule gives
+81·10⁻⁵, and 38·10⁻⁵ with 2492 elements.
+
 ## Mechanical NAFEMS cases
 
 Both use E = 210 GPa and ν = 0.3.

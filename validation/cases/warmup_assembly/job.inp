@@ -1,0 +1,96 @@
+** Warm-up of three bonded materials: a heated module and an aluminium upright on a steel base.
+** The base is cooled from below and the upright exchanges heat with air; everything else is insulated.
+** One step per output time, each with its own size of increments.
+*INCLUDE, INPUT=mesh.inp
+*MATERIAL, NAME=STEEL
+*CONDUCTIVITY
+15.
+*DENSITY
+8000.
+*SPECIFIC HEAT
+500.
+*MATERIAL, NAME=ALU
+*CONDUCTIVITY
+167.
+*DENSITY
+2700.
+*SPECIFIC HEAT
+900.
+*MATERIAL, NAME=LAMINATE
+*CONDUCTIVITY
+2.
+*DENSITY
+1850.
+*SPECIFIC HEAT
+1000.
+*SOLID SECTION, ELSET=base, MATERIAL=STEEL
+*SOLID SECTION, ELSET=upright, MATERIAL=ALU
+*SOLID SECTION, ELSET=module, MATERIAL=LAMINATE
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+Nall, 295.15
+** Radiation absorbed by the upright grows linearly during the first minute.
+*AMPLITUDE, NAME=RAMP, TIME=TOTAL TIME
+0., 0., 60., 1., 1.E6, 1.
+** 0 s to 5 s.
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 5.
+** Ambient temperature in K, film coefficient in W/(m2 K).
+*FILM
+@FACES mount, F{n}, 290.15, 150.
+@FACES air, F{n}, 298.15, 25.
+** Heat flux in W/m2.
+*DFLUX, AMPLITUDE=RAMP
+@FACES lit, S{n}, 5000.
+** Source in W/m3. Without an amplitude it has its full value from the start of the step, and stays
+** in the following steps until it is given again.
+*DFLUX
+module, BF, 1.E7
+*NODE OUTPUT, FREQUENCY=100000
+NT
+*END STEP
+** 5 s to 20 s.
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 15.
+*NODE OUTPUT, FREQUENCY=100000
+NT
+*END STEP
+** 20 s to 60 s.
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 40.
+*NODE OUTPUT, FREQUENCY=100000
+NT
+*END STEP
+** 60 s to 200 s.
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 140.
+*NODE OUTPUT, FREQUENCY=100000
+NT
+*END STEP
+** 200 s to 600 s.
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 400.
+*NODE OUTPUT, FREQUENCY=100000
+NT
+*END STEP
+** 600 s to 800 s.
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 200.
+** The module goes from full power to normal operation.
+*DFLUX
+module, BF, 3.E6
+*NODE OUTPUT, FREQUENCY=100000
+NT
+*END STEP
+** 800 s to 2400 s.
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 1600.
+*NODE OUTPUT, FREQUENCY=100000
+NT
+*END STEP
