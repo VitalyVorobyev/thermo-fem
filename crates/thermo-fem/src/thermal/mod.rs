@@ -349,6 +349,15 @@ pub enum ThermalError {
     /// Radiation in a transient problem.
     #[error("radiation of `{0}`: only steady problems can have radiation")]
     TransientRadiation(String),
+    /// The equations have a solution, but it is no possible state: more heat is removed than the surroundings can supply, or the mesh is too
+    /// coarse for steep changes near absolute zero.
+    #[error("the temperature at ({}, {}, {}) would be {temperature} K, below absolute zero", at[0], at[1], at[2])]
+    BelowAbsoluteZero {
+        /// Lowest temperature in K.
+        temperature: f64,
+        /// Its position in m.
+        at: [f64; 3],
+    },
     /// The state given for a linear response does not belong to the mesh.
     #[error("the state has {found} temperatures, but the mesh has {expected} nodes")]
     StateSize {
@@ -550,6 +559,9 @@ impl<'a> SteadyConduction<'a> {
         heat.add_prescribed(&owners, &elimination.reactions(matrix, &load, &temperature));
         self.system.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         temperature.iter_mut().for_each(|value| *value += case.reference);
+        if !case.is_change {
+            self.system.check_absolute(&temperature)?;
+        }
         Ok(SteadyTemperature {
             values: temperature,
             heat,
@@ -845,6 +857,17 @@ impl<'a> System<'a> {
         Ok(())
     }
 
+    /// Checks that all temperatures of a steady solution are above absolute zero.
+    fn check_absolute(&self, temperature: &[f64]) -> Result<(), ThermalError> {
+        let lowest = temperature.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1));
+        match lowest {
+            Some((node, &temperature)) if temperature <= 0.0 => {
+                Err(ThermalError::BelowAbsoluteZero { temperature, at: self.mesh.nodes()[node] })
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Prescribed temperature of every node, zero for free ones, and the name that prescribes it.
     fn prescribed_values(
         &self,
@@ -853,6 +876,8 @@ impl<'a> System<'a> {
     ) -> Result<(Vec<f64>, Vec<Option<&str>>), ThermalError> {
         let mut values = vec![0.0; self.mesh.nodes().len()];
         let mut owners: Vec<Option<&str>> = vec![None; values.len()];
+        // Difference between two values of one node, with the names that give them.
+        let mut differences = Vec::new();
         for (name, nodes) in &self.prescribed {
             for &node in nodes {
                 let position = self.mesh.nodes()[node];
@@ -860,14 +885,22 @@ impl<'a> System<'a> {
                 let value = case.temperature("temperature", name, value, position, time)?;
                 match owners[node] {
                     None => (values[node], owners[node]) = (value, Some(name.as_str())),
-                    // Functions may differ in the last digits where they should agree.
-                    Some(first) if (values[node] - value).abs() > 1e-9 * (value + case.reference).abs() => {
-                        let node = self.mesh.node_tags()[node];
-                        let (first, second) = (first.into(), name.clone());
-                        return Err(ThermalError::ConflictingTemperatures { first, second, node });
+                    Some(first) if values[node] != value => {
+                        differences.push(((values[node] - value).abs(), value, node, first, name));
                     }
                     Some(_) => {}
                 }
+            }
+        }
+        // Functions may differ in the last digits where they should agree. A change can pass through zero, where only the size of
+        // the other changes tells what the last digits are.
+        let largest = values.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+        for (difference, value, node, first, second) in differences {
+            let scale = if case.is_change { largest } else { value + case.reference };
+            if difference > 1e-9 * scale {
+                let node = self.mesh.node_tags()[node];
+                let (first, second) = (first.into(), second.clone());
+                return Err(ThermalError::ConflictingTemperatures { first, second, node });
             }
         }
         Ok((values, owners))

@@ -12,7 +12,7 @@ use super::{
 use crate::assembly::SymmetricMatrix;
 use crate::element::quadrature::TRI_7;
 use crate::element::{ReferenceElement, Tri3, Tri6, map_surface};
-use crate::linsolve::Analysis;
+use crate::linsolve::{Analysis, SolveError};
 use crate::mesh::{Elements, Mesh, Surface};
 
 /// Steps of Newton's method before it gives up. Far above the solution, a step reduces the temperature to about 3/4: from
@@ -85,19 +85,20 @@ impl System<'_> {
         matrix
     }
 
-    /// Uniform temperature from which the iteration starts, relative to the reference: at least the highest one given, and
-    /// high enough for the radiating surfaces to emit all heat supplied.
+    /// Two uniform temperatures from which the iteration can start, relative to the reference. Both are at least the highest one
+    /// given, because at the temperature of cold surroundings the tangent can be so small that it cannot be told from a singular one.
     ///
-    /// At the temperature of cold surroundings, the tangent can be so small that rounding decides the first step. Where a lot of
-    /// heat enters locally, the solution is still hotter, and the first steps have to be shortened.
-    fn start(&self, case: Case<'_>, highest: f64, heat: &HeatBalance) -> Result<f64, ThermalError> {
+    /// At the first one, all radiating surfaces together emit the heat supplied. It is usually close to the solution. But a small part
+    /// that receives the heat beside a large cold one is much hotter. At the second one, the surface that emits least would emit
+    /// all heat alone, so no part needs to be hotter to get rid of its heat. From there the iteration takes more steps.
+    fn starts(&self, case: Case<'_>, highest: f64, heat: &HeatBalance) -> [f64; 2] {
         let supplied: f64 = heat.sources.values().chain(heat.fluxes.values()).map(|flow| flow.max(0.0)).sum();
-        let mut emitting = 0.0;
-        for &(surface, emissivity) in self.radiators.values() {
-            emitting += emissivity * STEFAN_BOLTZMANN * self.mesh.area(surface);
-        }
-        let fourth_power = highest.powi(4) + supplied / emitting;
-        Ok(fourth_power.sqrt().sqrt() - case.reference)
+        let emitting = self
+            .radiators
+            .values()
+            .map(|&(surface, emissivity)| emissivity * STEFAN_BOLTZMANN * self.mesh.area(surface));
+        [emitting.clone().sum::<f64>(), emitting.fold(f64::INFINITY, f64::min)]
+            .map(|emitting| (highest.powi(4) + supplied / emitting).sqrt().sqrt() - case.reference)
     }
 
     /// Solves a load case with radiation by Newton's method.
@@ -111,8 +112,9 @@ impl System<'_> {
         let (load, mut heat) = self.load(case, Instant::Steady)?;
         let (values, owners) = self.prescribed_values(case, Instant::Steady)?;
         let free = self.elimination.free();
-        let start = self.start(case, high, &heat)?;
+        let [start, high_start] = self.starts(case, high, &heat);
         let mut temperature = self.elimination.expand(&vec![start; free.len()], &values);
+        let mut is_second_attempt = false;
 
         let project =
             |net: &[f64], direction: &[f64]| free.iter().map(|&i| net[i] * direction[i]).sum::<f64>();
@@ -123,7 +125,16 @@ impl System<'_> {
         let factorization = loop {
             let tangent = self.elimination.reduce_matrix(&self.tangent(&temperature, case.reference));
             let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
-            let factorization = analysis.factorize(tangent)?;
+            let factorization = match analysis.factorize(tangent) {
+                Err(SolveError::NotPositiveDefinite { .. }) if !is_second_attempt => {
+                    is_second_attempt = true;
+                    temperature = self.elimination.expand(&vec![high_start; free.len()], &values);
+                    net = self.net_heat(case, &load, &temperature)?;
+                    corrections.clear();
+                    continue;
+                }
+                result => result?,
+            };
             let direction = self.elimination.expand(&factorization.solve(&reduced)?.values, &zero);
             let change = self.relative_change(case, &temperature, &direction)?;
 
@@ -183,6 +194,7 @@ impl System<'_> {
         heat.add_prescribed(&owners, &self.elimination.reactions(&self.matrix, &total, &temperature));
         self.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         temperature.iter_mut().for_each(|value| *value += case.reference);
+        self.check_absolute(&temperature)?;
         Ok(SteadyTemperature { values: temperature, heat, backward_error, corrections })
     }
 

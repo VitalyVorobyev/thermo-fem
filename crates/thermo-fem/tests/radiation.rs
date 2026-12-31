@@ -681,6 +681,61 @@ fn changes_at_shared_nodes_need_to_be_equal() {
     }
 }
 
+/// A function that passes through zero does so only up to rounding. Relative to a change of zero, every difference would be a conflict.
+#[test]
+fn changes_at_shared_nodes_may_differ_by_rounding() {
+    let mesh = Mesh::new(two_elements()).expect("valid mesh");
+    let mut model = valid_model();
+    model.prescribed.insert("back".into());
+    let problem = SteadyConduction::new(&mesh, &model, &SparseCholesky).expect("valid model");
+    let mut loads = valid_loads();
+    loads.temperatures.insert("back".into(), Value::Uniform(300.0));
+    let state = problem.solve(&loads).expect("valid loads");
+    // The shared nodes are at (1, 0, 0) and (0, 1, 0), the third one of `back` at (1, 1, 1).
+    let wave = |x: [f64; 3]| (std::f64::consts::PI * (x[0] + x[1] + 0.5 * x[2])).sin();
+    assert!(wave([1.0, 0.0, 0.0]) != 0.0);
+    let mut change = valid_loads();
+    change.temperatures = named([("bottom", Value::Uniform(0.0)), ("back", Value::Function(&wave))]);
+    let response = problem.respond(&loads, &state, &change).expect("equal up to rounding");
+    assert_close(response.values[4], 1.0, 1.0, "at the third node");
+}
+
+/// Black surroundings at 300 K supply at most σ 300⁴ = 459 W/m². If more is removed, there is no steady state, although the equations continued
+/// to negative temperatures have a solution at -164 K. The same holds for convection: 300 K - 500 / 1 is no temperature.
+#[test]
+fn temperatures_below_absolute_zero_are_an_error() {
+    let mesh = Mesh::new(one_element()).expect("valid mesh");
+    let radiating = ConductionModel {
+        conductivities: named([("body", isotropic(10.0))]),
+        emissivities: named([("skin", 1.0)]),
+        ..Default::default()
+    };
+    let cooled = ConductionModel {
+        conductivities: named([("body", isotropic(10.0))]),
+        film_coefficients: named([("skin", 1.0)]),
+        ..Default::default()
+    };
+    let surrounded = |flux| ThermalLoads {
+        surroundings: named([("skin", Value::Uniform(300.0))]),
+        fluxes: named([("skin", Value::Uniform(flux))]),
+        ..Default::default()
+    };
+    let in_air = |flux| ThermalLoads {
+        ambient: named([("skin", Value::Uniform(300.0))]),
+        fluxes: named([("skin", Value::Uniform(flux))]),
+        ..Default::default()
+    };
+    for (model, possible, impossible) in
+        [(&radiating, surrounded(-450.0), surrounded(-500.0)), (&cooled, in_air(-290.0), in_air(-500.0))]
+    {
+        assert!(solve(&mesh, model, &possible).is_ok_and(|found| found.values.iter().all(|&t| t > 0.0)));
+        match solve(&mesh, model, &impossible) {
+            Err(ThermalError::BelowAbsoluteZero { temperature, .. }) => assert!(temperature < -100.0),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// Transient problems do not know radiation, whatever its value.
 #[test]
 fn transient_problems_refuse_radiation() {

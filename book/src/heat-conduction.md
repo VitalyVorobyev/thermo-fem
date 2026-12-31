@@ -68,12 +68,16 @@ discrete solution is unique. The steady problem in three dimensions has been ana
 solved with Newton iteration {{#cite liu2009numerical}}. Residual and tangent must use the same quadrature rule, otherwise quadratic
 convergence is lost.
 
-The iteration starts from a uniform temperature at least as high as every given one, and high enough for the radiating surfaces to emit all heat supplied. Starting too
-low is worse: next to 4 K, the tangent of radiation nearly vanishes, and the first step would be enormous. Far above the solution, where radiation dominates, a step
+The iteration starts from a uniform temperature at least as high as every given one, and high enough for the radiating surfaces together to emit all heat supplied. Starting too
+low is worse: next to 4 K, the tangent of radiation nearly vanishes. If the matrix cannot be told from a singular one, because a small heated part is much hotter than the rest, the iteration
+starts again where the weakest radiating surface alone would emit all heat. Far above the solution, where radiation dominates, a step
 multiplies the temperature by about 3/4. Close to it, each error is proportional to the square of the previous one. In between, a step can be too long. Let $\phi(t)$ be the minimised function along the
 step, with $0 \le t \le 1$. $\phi''$ is a convex function of $t$, and Newton's method chooses the step such that $\phi'(0) = -\phi''(0)$. The step is halved until its end $s$ satisfies
 $\phi'(s) \le \phi''(0)/2$. Convexity then gives $\phi(s) \le \phi(0) - s\,\phi''(0)/3$, so every step brings $\phi$ closer to its minimum, the solution.
 Last corrections relative to the middle of the solution remove rounding errors, which would otherwise be large if weak radiation alone fixes the temperature of a part.
+
+If more heat is removed than the surroundings can supply, there is no steady state. The equations, continued to negative temperatures with $|T|\,T^3$ in place of $T^4$, still have a solution, which
+is reported as an error.
 
 ### Linear response
 
