@@ -117,6 +117,56 @@ fn a_transient_problem_is_solved_and_written() {
     assert!(!output.join("warmup.vtu").exists());
 }
 
+/// Two prescribed temperatures that agree until 60 s and then drift apart at their common edge stop a case after two outputs.
+/// Its results so far and the other case remain.
+#[test]
+fn a_case_that_fails_late_costs_no_other_results() {
+    let text = std::fs::read_to_string(format!("{VALIDATION}/cases/warmup_assembly/problem.toml"));
+    let text = text.expect("the problem of the warm-up");
+    let start = text.find("[convection]").expect("a section");
+    let text = text[..start].replace("../../reference", &format!("{VALIDATION}/reference"))
+        + r#"
+[transient]
+initial = "22 °C"
+output_times = [5.0, 60.0, 200.0]
+tolerance = 0.1
+
+[cases.drift]
+temperature = { lit = "22 °C", air = [[60.0, 295.15], [100.0, 300.0]] }
+flux = { mount = 100.0 }
+
+[cases.steady]
+temperature = { lit = "22 °C", air = "22 °C" }
+flux = { mount = 100.0 }
+"#;
+    let output = directory("late");
+    std::fs::create_dir_all(&output).expect("own directory");
+    let problem = output.join("problem.toml");
+    std::fs::write(&problem, text).expect("own file");
+    let [problem, directory] = [&problem, &output].map(|path| path.to_str().expect("UTF-8"));
+    let result = run(&["solve", problem, "--output", directory, "--csv"]);
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{message}");
+    assert!(message.contains("`drift`") && message.contains("different temperatures"), "{message}");
+
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let [drift, steady] = ["drift", "steady"].map(|name| &report["cases"][name]);
+    assert!(drift["error"].as_str().is_some_and(|e| e.contains("different temperatures")), "{drift}");
+    assert_eq!(drift["outputs"].as_array().map(Vec::len), Some(2));
+    assert!(steady.get("error").is_none() && steady["steps"]["accepted"].is_u64(), "{steady}");
+    assert_eq!(steady["outputs"].as_array().map(Vec::len), Some(3));
+
+    let nodes = report["mesh"]["nodes"].as_u64().expect("a number") as usize;
+    let records = thermo_fem_io::read_nodal(output.join("nodal.csv")).expect("nodal values");
+    let count = |case: &str| records.iter().filter(|r| r.case.as_deref() == Some(case)).count();
+    assert_eq!([count("drift"), count("steady")], [2 * nodes, 3 * nodes]);
+    let collection = |name: &str| std::fs::read_to_string(output.join(name)).expect("a collection");
+    assert_eq!(collection("drift.pvd").matches("<DataSet").count(), 2);
+    assert_eq!(collection("steady.pvd").matches("<DataSet").count(), 3);
+    assert!(output.join("drift-0002.vtu").exists() && !output.join("drift-0003.vtu").exists());
+}
+
 /// Reading only the first lines of the messages, as `head` does, must not cost any results.
 #[test]
 fn results_do_not_depend_on_a_reader_of_the_messages() {

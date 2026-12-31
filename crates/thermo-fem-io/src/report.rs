@@ -7,96 +7,97 @@ use serde::Serialize;
 use thermo_fem::mesh::{Elements, Mesh};
 use thermo_fem::thermal::{HeatBalance, SteadyTemperature, StepStatistics, TransientTemperature};
 
-/// Result of one load case.
-#[derive(Debug, Clone)]
-pub enum CaseResult {
-    /// Steady state.
-    Steady(SteadyTemperature),
-    /// States at the output times, and the effort of the integration.
-    Transient(Vec<TransientTemperature>, StepStatistics),
-}
-
-#[derive(Serialize)]
-struct Report<'a> {
+/// Summary of all load cases, for `report.json`: size of the mesh, name of the linear solver and, for each case, the range of
+/// temperatures in K, the heat into the body by surface and region under the keys of the problem file, and the accuracy of
+/// the solution. Heat is in W for a steady state, and in J since time 0 for each output time of a transient problem.
+#[derive(Debug, Serialize)]
+pub struct Report {
     /// Version of this file format.
     format: u32,
     program: Program,
     mesh: MeshSize,
-    solver: &'a str,
-    cases: BTreeMap<&'a str, CaseReport<'a>>,
+    solver: String,
+    cases: BTreeMap<String, CaseReport>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct Program {
     name: &'static str,
     version: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct MeshSize {
     nodes: usize,
     elements: usize,
     element_type: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(untagged)]
-enum CaseReport<'a> {
+enum CaseReport {
     Steady {
         /// In K.
         temperature: Range,
         /// Net heat into the body in W.
-        heat: HeatReport<'a>,
+        heat: HeatReport,
         backward_error: f64,
     },
     Transient {
-        steps: Steps,
-        outputs: Vec<OutputReport<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        steps: Option<Steps>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        outputs: Vec<OutputReport>,
+    },
+    Failed {
+        error: String,
     },
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct Steps {
     accepted: usize,
     rejected: usize,
     factorizations: usize,
 }
 
-#[derive(Serialize)]
-struct OutputReport<'a> {
+/// Summary of one output time of a transient load case.
+#[derive(Debug, Serialize)]
+pub struct OutputReport {
     /// In s.
     time: f64,
     /// In K.
     temperature: Range,
     /// Heat into the body since time 0 in J.
-    heat: HeatReport<'a>,
+    heat: HeatReport,
     /// Increase of the heat in the body since time 0 in J, from the temperatures.
     stored: f64,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct Range {
     minimum: f64,
     maximum: f64,
 }
 
-#[derive(Serialize)]
-struct HeatReport<'a> {
-    temperature: &'a BTreeMap<String, f64>,
-    convection: &'a BTreeMap<String, f64>,
-    flux: &'a BTreeMap<String, f64>,
-    source: &'a BTreeMap<String, f64>,
+#[derive(Debug, Serialize)]
+struct HeatReport {
+    temperature: BTreeMap<String, f64>,
+    convection: BTreeMap<String, f64>,
+    flux: BTreeMap<String, f64>,
+    source: BTreeMap<String, f64>,
     /// Heat that entered but is not stored.
     imbalance: f64,
 }
 
-impl<'a> HeatReport<'a> {
-    fn new(heat: &'a HeatBalance, stored: f64) -> Self {
+impl HeatReport {
+    fn new(heat: &HeatBalance, stored: f64) -> Self {
         Self {
-            temperature: &heat.prescribed,
-            convection: &heat.convection,
-            flux: &heat.fluxes,
-            source: &heat.sources,
+            temperature: heat.prescribed.clone(),
+            convection: heat.convection.clone(),
+            flux: heat.fluxes.clone(),
+            source: heat.sources.clone(),
             imbalance: heat.imbalance() - stored,
         }
     }
@@ -112,58 +113,70 @@ impl Range {
     }
 }
 
-/// Writes `report.json`: size of the mesh, name of the linear solver and, for each load case, the range of temperatures in K,
-/// the heat into the body by surface and region under the keys of the problem file, and the accuracy of the solution. Heat is in W
-/// for a steady state, and in J since time 0 for each output time of a transient problem.
-pub fn write_report(
-    path: impl AsRef<Path>,
-    mesh: &Mesh,
-    solver: &str,
-    cases: &[(String, CaseResult)],
-) -> std::io::Result<()> {
-    let cases = cases.iter().map(|(name, result)| {
+impl OutputReport {
+    /// Summary of the state at one output time.
+    pub fn new(state: &TransientTemperature) -> Self {
+        Self {
+            time: state.time,
+            temperature: Range::new(&state.values),
+            heat: HeatReport::new(&state.heat, state.stored),
+            stored: state.stored,
+        }
+    }
+}
+
+impl Report {
+    /// Report without load cases.
+    pub fn new(mesh: &Mesh, solver: &str) -> Self {
+        Self {
+            format: 1,
+            program: Program { name: "thermo-fem", version: env!("CARGO_PKG_VERSION") },
+            mesh: MeshSize {
+                nodes: mesh.nodes().len(),
+                elements: mesh.elements().len(),
+                element_type: match mesh.elements() {
+                    Elements::Tet4(_) => "Tet4",
+                    Elements::Tet10(_) => "Tet10",
+                },
+            },
+            solver: solver.into(),
+            cases: BTreeMap::new(),
+        }
+    }
+
+    /// Adds a steady load case, or the reason why it has no result.
+    pub fn add_steady(&mut self, case: &str, result: Result<&SteadyTemperature, String>) {
         let report = match result {
-            CaseResult::Steady(result) => CaseReport::Steady {
+            Ok(result) => CaseReport::Steady {
                 temperature: Range::new(&result.values),
                 heat: HeatReport::new(&result.heat, 0.0),
                 backward_error: result.backward_error,
             },
-            CaseResult::Transient(outputs, StepStatistics { accepted, rejected, factorizations }) => {
-                CaseReport::Transient {
-                    steps: Steps {
-                        accepted: *accepted,
-                        rejected: *rejected,
-                        factorizations: *factorizations,
-                    },
-                    outputs: outputs
-                        .iter()
-                        .map(|state| OutputReport {
-                            time: state.time,
-                            temperature: Range::new(&state.values),
-                            heat: HeatReport::new(&state.heat, state.stored),
-                            stored: state.stored,
-                        })
-                        .collect(),
-                }
-            }
+            Err(error) => CaseReport::Failed { error },
         };
-        (name.as_str(), report)
-    });
-    let report = Report {
-        format: 1,
-        program: Program { name: "thermo-fem", version: env!("CARGO_PKG_VERSION") },
-        mesh: MeshSize {
-            nodes: mesh.nodes().len(),
-            elements: mesh.elements().len(),
-            element_type: match mesh.elements() {
-                Elements::Tet4(_) => "Tet4",
-                Elements::Tet10(_) => "Tet10",
-            },
-        },
-        solver,
-        cases: cases.collect(),
-    };
-    let mut text = serde_json::to_string_pretty(&report)?;
-    text.push('\n');
-    std::fs::write(path, text)
+        self.cases.insert(case.into(), report);
+    }
+
+    /// Adds a transient load case: the outputs that were reached, and the effort or the reason why it stopped.
+    pub fn add_transient(
+        &mut self,
+        case: &str,
+        outputs: Vec<OutputReport>,
+        result: Result<StepStatistics, String>,
+    ) {
+        let (steps, error) = match result {
+            Ok(StepStatistics { accepted, rejected, factorizations }) => {
+                (Some(Steps { accepted, rejected, factorizations }), None)
+            }
+            Err(error) => (None, Some(error)),
+        };
+        self.cases.insert(case.into(), CaseReport::Transient { steps, error, outputs });
+    }
+
+    /// Writes the report as JSON.
+    pub fn write(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        let mut text = serde_json::to_string_pretty(self)?;
+        text.push('\n');
+        std::fs::write(path, text)
+    }
 }

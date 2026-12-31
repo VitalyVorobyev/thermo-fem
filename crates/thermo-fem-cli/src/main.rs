@@ -10,8 +10,8 @@ use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::mesh::Mesh;
 use thermo_fem::thermal::{SteadyConduction, TransientConduction, Value};
 use thermo_fem_io::{
-    CaseResult, Field, FieldValues, MshError, NodalRecord, Problem, ProblemError, read_msh, read_problem,
-    write_collection, write_nodal, write_report, write_vtu,
+    Field, FieldValues, MshError, NodalRecord, NodalWriter, OutputReport, Problem, ProblemError, Report,
+    read_msh, read_problem, write_collection, write_vtu,
 };
 
 const USAGE: &str = "\
@@ -25,7 +25,8 @@ Solves steady or transient heat conduction for every load case of a problem file
 
 Results: report.json and, for each load case, <case>.vtu if the problem is steady. If it is transient,
 <case>-0001.vtu and so on for each output time, and <case>.pvd to open them together in ParaView.
-Files of the same name are replaced.";
+Files of the same name are replaced. If a load case fails, the results it reached and the other cases
+are still written.";
 
 fn main() -> ExitCode {
     // Paths need not be valid UTF-8, options are.
@@ -86,108 +87,119 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         _ => format!("{}: {error}", problem.mesh.display()),
     })?;
     problem.check_names(&mesh).map_err(|error| format!("{}: {error}", path.display()))?;
-    let results = calculate(&mesh, &problem)?;
-    write(&output, &mesh, &results, csv)
-        .map_err(|error| format!("cannot write to {}: {error}", output.display()).into())
+    calculate(&mesh, &problem, &output, csv)
 }
 
-/// Solves all load cases.
-fn calculate(mesh: &Mesh, problem: &Problem) -> Result<Vec<(String, CaseResult)>, Box<dyn Error>> {
-    let mut results = Vec::new();
-    let failed = |name: &str, error| format!("load case `{name}`: {error}");
+/// Solves all load cases and writes every result as soon as it is known. A case that fails keeps the results it has, and does not
+/// stop the others.
+fn calculate(mesh: &Mesh, problem: &Problem, output: &Path, csv: bool) -> Result<(), Box<dyn Error>> {
+    let no_access = |error: Box<dyn Error>| format!("cannot write to {}: {error}", output.display());
+    let open = || Results::create(output, mesh, csv).map_err(no_access);
+    let mut errors = Vec::new();
+    let mut results;
     match &problem.transient {
         None => {
             let conduction = SteadyConduction::new(mesh, &problem.model, &SparseCholesky)?;
+            results = open()?;
             for (name, case) in &problem.cases {
-                let result = conduction.solve(&case.loads()).map_err(|error| failed(name, error))?;
-                results.push((name.clone(), CaseResult::Steady(result)));
+                let result = conduction.solve(&case.loads()).map_err(|error| error.to_string());
+                if let Ok(state) = &result {
+                    results.write(name, None, &state.values).map_err(no_access)?;
+                }
+                results.report.add_steady(name, result.as_ref().map_err(String::clone));
+                errors.extend(result.err().map(|error| format!("load case `{name}`: {error}")));
+                results.write_report().map_err(no_access)?;
             }
         }
         Some(transient) => {
             let conduction =
                 TransientConduction::new(mesh, &problem.model, &transient.capacities, &SparseCholesky)?;
+            results = open()?;
             for (name, case) in &problem.cases {
-                let mut outputs = Vec::new();
                 let initial = Value::Uniform(transient.initial);
                 let loads = case.loads();
                 let ends = loads.interval_ends(&transient.output_times);
-                // The ends of intervals are met exactly.
-                let statistics = conduction
-                    .solve_adaptive(initial, &loads, &ends, transient.tolerance, |state| {
-                        if transient.output_times.contains(&state.time) {
-                            outputs.push(state.clone());
+                let (mut files, mut outputs) = (Vec::new(), Vec::new());
+                let mut written = Ok(());
+                let result =
+                    conduction.solve_adaptive(initial, &loads, &ends, transient.tolerance, |state| {
+                        // The ends of intervals are met exactly.
+                        if written.is_ok() && transient.output_times.contains(&state.time) {
+                            let output = Some((files.len() + 1, state.time));
+                            written = results.write(name, output, &state.values).map(|file| {
+                                files.push((state.time, file));
+                                outputs.push(OutputReport::new(state));
+                            });
                         }
-                    })
-                    .map_err(|error| failed(name, error))?;
-                results.push((name.clone(), CaseResult::Transient(outputs, statistics)));
+                    });
+                written.map_err(no_access)?;
+                write_collection(output.join(format!("{name}.pvd")), &files)
+                    .map_err(|error| no_access(error.into()))?;
+                let result = result.map_err(|error| error.to_string());
+                errors.extend(result.as_ref().err().map(|error| format!("load case `{name}`: {error}")));
+                results.report.add_transient(name, outputs, result);
+                results.write_report().map_err(no_access)?;
             }
         }
     }
-    Ok(results)
-}
-
-/// Time in s and temperatures in K of every output. A steady state has the time 0.
-fn states(result: &CaseResult) -> Vec<(f64, &[f64])> {
-    match result {
-        CaseResult::Steady(result) => vec![(0.0, &result.values)],
-        CaseResult::Transient(outputs, _) => {
-            outputs.iter().map(|state| (state.time, &state.values[..])).collect()
-        }
-    }
-}
-
-fn write(
-    output: &Path,
-    mesh: &Mesh,
-    results: &[(String, CaseResult)],
-    csv: bool,
-) -> Result<(), Box<dyn Error>> {
-    std::fs::create_dir_all(output)?;
-    for (name, result) in results {
-        let mut files = Vec::new();
-        for (index, (time, values)) in states(result).into_iter().enumerate() {
-            let file = match result {
-                CaseResult::Steady(_) => format!("{name}.vtu"),
-                CaseResult::Transient(..) => format!("{name}-{:04}.vtu", index + 1),
-            };
-            let temperature = Field { name: "T", values: FieldValues::Scalar(values) };
-            write_vtu(output.join(&file), mesh, &[temperature], &[])?;
-            files.push((time, file));
-        }
-        if let CaseResult::Transient(..) = result {
-            write_collection(output.join(format!("{name}.pvd")), &files)?;
-        }
-    }
-    if csv {
-        let mut records = Vec::new();
-        for (name, result) in results {
-            for (time, values) in states(result) {
-                let nodes = mesh.node_tags().iter().zip(mesh.nodes()).zip(values);
-                records.extend(nodes.map(|((&node, &position), &temperature)| NodalRecord {
-                    time,
-                    node,
-                    position,
-                    temperature: Some(temperature),
-                    displacement: None,
-                    case: Some(name.clone()),
-                    region: None,
-                }));
-            }
-        }
-        write_nodal(output.join("nodal.csv"), &records)?;
-    }
-    write_report(output.join("report.json"), mesh, "sparse Cholesky", results)?;
     // Last, so that all files exist whatever happens to the messages.
-    for (name, result) in results {
-        for (time, values) in states(result) {
-            let [low, high] =
-                [f64::min, f64::max].map(|f| values.iter().copied().reduce(f).unwrap_or(f64::NAN));
-            let at = match result {
-                CaseResult::Steady(_) => String::new(),
-                CaseResult::Transient(..) => format!(" at {time} s"),
-            };
-            print(&format!("{name}{at}: {low:.3} to {high:.3} K"))?;
-        }
+    for message in &results.messages {
+        print(message)?;
     }
-    print(&format!("results written to {}", output.display()))
+    print(&format!("results written to {}", output.display()))?;
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n").into()) }
+}
+
+/// Files with the results.
+struct Results<'a> {
+    directory: &'a Path,
+    mesh: &'a Mesh,
+    nodal: Option<NodalWriter>,
+    report: Report,
+    messages: Vec<String>,
+}
+
+impl<'a> Results<'a> {
+    fn create(directory: &'a Path, mesh: &'a Mesh, csv: bool) -> Result<Self, Box<dyn Error>> {
+        std::fs::create_dir_all(directory)?;
+        let nodal = csv.then(|| NodalWriter::create(directory.join("nodal.csv"))).transpose()?;
+        let report = Report::new(mesh, "sparse Cholesky");
+        Ok(Self { directory, mesh, nodal, report, messages: Vec::new() })
+    }
+
+    /// Writes temperatures in K. `output` is the number and the time in s of an output, and `None` for a steady state, which has
+    /// the time 0 in `nodal.csv`. Returns the name of the VTU file.
+    fn write(
+        &mut self,
+        case: &str,
+        output: Option<(usize, f64)>,
+        values: &[f64],
+    ) -> Result<String, Box<dyn Error>> {
+        let (file, time, at) = match output {
+            None => (format!("{case}.vtu"), 0.0, String::new()),
+            Some((number, time)) => (format!("{case}-{number:04}.vtu"), time, format!(" at {time} s")),
+        };
+        let temperature = Field { name: "T", values: FieldValues::Scalar(values) };
+        write_vtu(self.directory.join(&file), self.mesh, &[temperature], &[])?;
+        if let Some(nodal) = &mut self.nodal {
+            let nodes = self.mesh.node_tags().iter().zip(self.mesh.nodes()).zip(values);
+            nodal.write(nodes.map(|((&node, &position), &temperature)| NodalRecord {
+                time,
+                node,
+                position,
+                temperature: Some(temperature),
+                displacement: None,
+                case: Some(case.to_owned()),
+                region: None,
+            }))?;
+        }
+        let [low, high] = [f64::min, f64::max].map(|f| values.iter().copied().reduce(f).unwrap_or(f64::NAN));
+        self.messages.push(format!("{case}{at}: {low:.3} to {high:.3} K"));
+        Ok(file)
+    }
+
+    /// Writes the report on the cases so far.
+    fn write_report(&self) -> Result<(), Box<dyn Error>> {
+        Ok(self.report.write(self.directory.join("report.json"))?)
+    }
 }

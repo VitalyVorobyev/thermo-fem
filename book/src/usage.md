@@ -96,3 +96,4 @@ Two pairs with the same time make a jump. In the example, the power rises for 30
 Heat is in W for a steady problem. For a transient one it is the heat in J since time 0, and `stored` is the part that remained in the body.
 
 Existing files of the same name are replaced. If anything goes wrong, the program prints the reason and ends with exit code 1.
+Results are written as soon as they are known. A load case that fails keeps the output times it has reached, `report.json` gives the reason under `error`, and the other cases are still solved.
