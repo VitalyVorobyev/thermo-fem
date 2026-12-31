@@ -7,7 +7,7 @@ mod transient;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub use transient::{Interval, TimeMethod, TransientConduction, TransientTemperature};
+pub use transient::{Interval, StepStatistics, TimeMethod, TransientConduction, TransientTemperature};
 
 use crate::assembly::SymmetricMatrix;
 use crate::constraint::Elimination;
@@ -41,8 +41,9 @@ pub enum Value<'a> {
     /// the first one ends the past, the second one starts the future.
     Table(&'a [(f64, f64)]),
     /// Function of the global coordinates and the time. At the ends of intervals it may jump. The values on both sides
-    /// are extrapolated from about 1e-6 of a step away. Its value at exactly this time does not matter, but the jump must
-    /// not be further from the end of the interval than that.
+    /// are extrapolated from about 1e-6 of a step away, and with automatic steps from 1e-12 of an interval after its start.
+    /// Its value at exactly this time does not matter, but the jump must not be further from the end of the interval than
+    /// that.
     History(&'a (dyn Fn([f64; 3], f64) -> f64 + Sync)),
 }
 
@@ -57,6 +58,99 @@ pub struct ThermalLoads<'a> {
     pub fluxes: BTreeMap<String, Value<'a>>,
     /// Heat source in W/m³ in regions.
     pub sources: BTreeMap<String, Value<'a>>,
+}
+
+impl<'a> ThermalLoads<'a> {
+    /// Ends of the intervals of time in which no table jumps, for
+    /// [`solve_adaptive`](TransientConduction::solve_adaptive): the given output times after 0, and the times of all jumps
+    /// before the last one. `outputs` must be in ascending order. Jumps that differ from one of the ends only by rounding are not
+    /// repeated.
+    pub fn interval_ends(&self, outputs: &[f64]) -> Vec<f64> {
+        let last = outputs.last().copied().unwrap_or(0.0);
+        let mut ends: Vec<f64> = outputs.iter().copied().filter(|&time| time > 0.0).collect();
+        for (_, _, value) in self.all() {
+            let Value::Table(pairs) = value else { continue };
+            for pair in pairs.windows(2) {
+                let [time, after] = [pair[0].0, pair[1].0];
+                let is_jump = is_same_time(time, after) && pair[0].1 != pair[1].1;
+                let is_end = ends.iter().any(|&end| is_same_time(end, time) || is_same_time(end, after));
+                if is_jump && !is_end && time > 0.0 && time < last {
+                    ends.push(time);
+                }
+            }
+        }
+        ends.sort_by(f64::total_cmp);
+        ends
+    }
+
+    /// All loads with the quantity and the name that they belong to.
+    fn all(&self) -> impl Iterator<Item = (&'static str, &String, &Value<'a>)> {
+        [
+            ("temperature", &self.temperatures),
+            ("ambient temperature", &self.ambient),
+            ("heat flux", &self.fluxes),
+            ("heat source", &self.sources),
+        ]
+        .into_iter()
+        .flat_map(|(quantity, values)| values.iter().map(move |(name, value)| (quantity, name, value)))
+    }
+
+    /// Copies of all tables in the order of [`all`](Self::all), see [`move_to_ends`].
+    fn tables_with_ends(&self, ends: &[f64]) -> Vec<Vec<(f64, f64)>> {
+        let tables = self.all().filter_map(|(_, _, value)| match value {
+            Value::Table(pairs) => Some(move_to_ends(pairs, ends)),
+            _ => None,
+        });
+        tables.collect()
+    }
+
+    /// The same loads with other tables, in the order of [`all`](Self::all).
+    fn with_tables(&self, tables: &'a [Vec<(f64, f64)>]) -> Self {
+        let mut tables = tables.iter();
+        let mut replace = |values: &BTreeMap<String, Value<'a>>| {
+            let value = |value: &Value<'a>| match value {
+                Value::Table(pairs) => Value::Table(tables.next().map_or(pairs, |table| table)),
+                other => *other,
+            };
+            let mut value = value;
+            values.iter().map(|(name, old)| (name.clone(), value(old))).collect()
+        };
+        Self {
+            temperatures: replace(&self.temperatures),
+            ambient: replace(&self.ambient),
+            fluxes: replace(&self.fluxes),
+            sources: replace(&self.sources),
+        }
+    }
+}
+
+/// Table without rounding in its times: consecutive times that differ only by rounding become equal, and equal to the end of
+/// an interval if one of them differs from it only by rounding. After this, times can be compared exactly, and both sides
+/// of a jump are where the integration reads them. Of several pairs with the same time, the first and the last one remain.
+fn move_to_ends(pairs: &[(f64, f64)], ends: &[f64]) -> Vec<(f64, f64)> {
+    let end_at = |time: f64| {
+        let next = ends.partition_point(|&end| end < time);
+        ends[next.saturating_sub(1)..].iter().take(2).copied().find(|&end| is_same_time(end, time))
+    };
+    let mut moved: Vec<(f64, f64)> = Vec::with_capacity(pairs.len());
+    let mut rest = pairs;
+    while let Some(&(first, _)) = rest.first() {
+        // All of them are close to the first one. A chain of close neighbours could be a whole table.
+        let count = rest.iter().take_while(|pair| is_same_time(first, pair.0)).count().max(1);
+        let (group, later) = rest.split_at(count);
+        let time = group.iter().find_map(|pair| end_at(pair.0)).unwrap_or(first);
+        for &(_, value) in group {
+            if let [.., before, last] = &mut moved[..]
+                && before.0 == time
+            {
+                *last = (time, value);
+            } else {
+                moved.push((time, value));
+            }
+        }
+        rest = later;
+    }
+    moved
 }
 
 /// Assembled and factorized conduction problem, ready for any number of load cases.
@@ -206,8 +300,19 @@ pub enum ThermalError {
     #[error("the heat capacity of region `{0}` must be given, positive and finite")]
     Capacity(String),
     /// The intervals do not divide the time axis. Counted from 0.
-    #[error("interval {0} must end later than it starts and have at least one step")]
+    #[error("interval {0} must end clearly later than it starts and have at least one step")]
     Interval(usize),
+    /// The tolerance for automatic steps is not positive and finite.
+    #[error("the tolerance must be positive and finite, not {0} K")]
+    Tolerance(f64),
+    /// Automatic steps became too small to continue.
+    #[error(
+        "no step from {time} s on meets the tolerance, not even the shortest that the time can resolve; does a load change abruptly there?"
+    )]
+    StepTooSmall {
+        /// Start of the step in s.
+        time: f64,
+    },
     /// A table is empty, not finite, or not in ascending order of time, or has more than two pairs with the same
     /// time.
     #[error("the table for {quantity} of `{name}` must have finite values in ascending order of time")]
@@ -217,7 +322,8 @@ pub enum ThermalError {
         /// Name concerned.
         name: String,
     },
-    /// A table jumps inside an interval. Jumps at time 0 and outside the intervals are allowed.
+    /// A table jumps inside an interval, or a prescribed temperature given as a function. The latter is checked only for
+    /// automatic steps. Jumps at time 0 and outside the intervals are allowed.
     #[error("{quantity} of `{name}` jumps at {time} s, which is not the end of an interval")]
     Jump {
         /// Quantity in the load case.
@@ -372,6 +478,34 @@ impl<'a> System<'a> {
     fn check_names(&self, loads: &ThermalLoads<'_>) -> Result<(), ThermalError> {
         check_names("temperature", self.prescribed.keys(), &loads.temperatures)?;
         check_names("ambient temperature", self.films.keys(), &loads.ambient)
+    }
+
+    /// Checks that no prescribed temperature given as a function jumps by more than `tolerance` in K between two times.
+    /// Tables are checked beforehand.
+    fn check_continuous(
+        &self,
+        loads: &ThermalLoads<'_>,
+        [start, end]: [f64; 2],
+        tolerance: f64,
+    ) -> Result<(), ThermalError> {
+        for (name, nodes) in &self.prescribed {
+            let Value::History(function) = &loads.temperatures[name] else { continue };
+            for &node in nodes {
+                let value = |time| function(self.mesh.nodes()[node], time);
+                if let Some(time) = find_jump(value, start, end, tolerance) {
+                    // A jump to an invalid value is reported as such.
+                    let position = self.mesh.nodes()[node];
+                    loads.temperatures[name].temperature_at(
+                        "temperature",
+                        name,
+                        position,
+                        Instant::At(time),
+                    )?;
+                    return Err(ThermalError::Jump { quantity: "temperature", name: name.clone(), time });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Zero for every name that has a heat flow.
@@ -547,7 +681,43 @@ fn beside_jump(value: impl Fn(f64) -> f64, distance: f64) -> f64 {
     }
 }
 
-/// Value of a table, NaN if it is empty.
+/// Time between `start` and `end` at which a function jumps by more than `tolerance`, found by bisection.
+///
+/// Of the two halves, the one that is less straight is searched further. A smooth function becomes straight and its change
+/// goes to zero, while a jump keeps its size. Two jumps that cancel, and small ones in a strongly curved course, can escape.
+fn find_jump(value: impl Fn(f64) -> f64, mut start: f64, mut end: f64, tolerance: f64) -> Option<f64> {
+    let [mut first, mut middle, mut last] = [start, start + (end - start) / 2.0, end].map(&value);
+    if (middle - first).abs() <= tolerance && (last - middle).abs() <= tolerance {
+        return None;
+    }
+    loop {
+        let centre = start + (end - start) / 2.0;
+        if centre <= start || centre >= end {
+            return ((last - first).abs() > tolerance).then_some(end);
+        }
+        let [left, right] = [(start, centre), (centre, end)].map(|(a, b)| value(a + (b - a) / 2.0));
+        let [bend_left, bend_right] =
+            [(first, left, middle), (middle, right, last)].map(|(a, m, b)| (m - (a + b) / 2.0).abs());
+        if bend_left >= bend_right {
+            (end, last, middle) = (centre, middle, left);
+        } else {
+            (start, first, middle) = (centre, middle, right);
+        }
+    }
+}
+
+/// Distance between the numbers next to `time`.
+fn time_resolution(time: f64) -> f64 {
+    time.next_up() - time
+}
+
+/// Whether times differ only by rounding. The shortest automatic steps are not longer than this, so they separate all other
+/// times, except close to time 0 in long intervals.
+fn is_same_time(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 64.0 * time_resolution(a.max(b))
+}
+
+/// Value of a table, NaN if it is empty. [`move_to_ends`] has removed rounding from the times of jumps.
 fn interpolate_table(pairs: &[(f64, f64)], time: Instant) -> f64 {
     // `next` is the first pair that is not yet over, so the pairs around it have different times.
     let (time, next) = match time {
