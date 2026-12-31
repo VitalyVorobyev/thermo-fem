@@ -7,7 +7,7 @@ use validation::meshes::{Degree, ball, block};
 
 #[track_caller]
 fn assert_close(actual: f64, expected: f64, scale: f64) {
-    assert!((actual - expected).abs() <= 1e-10 * scale, "{actual:e} is not {expected:e}");
+    assert!((actual - expected).abs() <= 1e-12 * scale, "{actual:e} is not {expected:e}");
 }
 
 /// Distortion moves nodes inside the block and its faces only, so volume, areas and normals are exact.
@@ -23,7 +23,7 @@ fn distorted_block_has_exact_volume_areas_and_outward_normals() {
             for (name, sign) in names.into_iter().zip([-1.0, 1.0]) {
                 let surface = mesh.surface(name).expect("surface");
                 assert_close(mesh.area(surface), area, area);
-                for (d, component) in mesh.area_vector(surface).into_iter().enumerate() {
+                for (d, component) in mesh.area_vector(surface).expect("one side").into_iter().enumerate() {
                     assert_close(component, if d == axis { sign * area } else { 0.0 }, area);
                 }
             }
@@ -55,7 +55,7 @@ fn ball_volume_and_area_converge() {
                 let mesh = Mesh::new(ball(degree, level)).expect("valid mesh");
                 let surface = mesh.surface("sphere").expect("surface");
                 // The normals of a closed surface cancel.
-                for component in mesh.area_vector(surface) {
+                for component in mesh.area_vector(surface).expect("one side") {
                     assert_close(component, 0.0, 4.0 * PI);
                 }
                 let volume = mesh.volume(mesh.region("ball").expect("region"));

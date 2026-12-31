@@ -49,7 +49,7 @@ pub enum MeshError {
         /// Node tag.
         node: u64,
     },
-    /// An element is flat, inverted or has misplaced nodes.
+    /// An element is flat, inverted or folded at one of its nodes or quadrature points.
     #[error("element {element} in region `{region}`: {source}")]
     BadElement {
         /// Element tag.
@@ -69,11 +69,20 @@ pub enum MeshError {
         /// What is wrong at the node.
         reason: &'static str,
     },
-    /// Three or more elements share one face.
-    #[error("elements {elements:?} share one face, so at least two of them overlap")]
+    /// Two elements lie on the same side of a common face.
+    #[error("elements {} and {} overlap: they lie on the same side of a common face", .elements[0], .elements[1])]
     OverlappingElements {
-        /// Tags of three elements at the face.
-        elements: [u64; 3],
+        /// Tags of the two elements.
+        elements: [u64; 2],
+    },
+    /// Two parts touch without being connected, which would act as an insulating crack.
+    #[error(
+        "nodes {} and {} are at the same place but not connected; merge the parts in the mesher, for \
+         example with BooleanFragments in Gmsh", .nodes[0], .nodes[1]
+    )]
+    CoincidentNodes {
+        /// Tags of the two nodes.
+        nodes: [u64; 2],
     },
     /// A group has no name.
     #[error("a {kind} has an empty name")]

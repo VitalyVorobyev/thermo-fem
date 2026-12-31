@@ -1,11 +1,17 @@
 //! Tetrahedral mesh with named regions, surfaces and node sets.
 //!
-//! A [`Mesh`] is checked when it is built, so later stages can rely on it: elements are conforming
-//! and not inverted, every element has exactly one region, and every surface triangle is a face of
-//! an element. Indices are zero-based; the tags of the mesh file are kept for output.
+//! A [`Mesh`] is checked when it is built, so later stages can rely on it: elements are not inverted,
+//! neighbours share all nodes of their common face, every element has exactly one region, and every
+//! surface triangle is a face of an element. Indices are zero-based; the tags of the mesh file are
+//! kept for output.
+//!
+//! Parts are connected only through shared nodes. Coincident nodes that are not shared are an error, but
+//! parts that touch without any coincident nodes are not recognized and stay separate.
 
 mod error;
 mod validate;
+
+use std::collections::HashSet;
 
 pub use error::{GroupKind, MeshError};
 
@@ -109,7 +115,8 @@ pub struct Face {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Facet {
     /// The face whose outward normal is the normal of the facet. On an internal surface this is
-    /// the side of the region listed first in the mesh, then of the lower element index.
+    /// the side of the region listed first in the mesh. Within one region the choice is arbitrary
+    /// and may change from facet to facet.
     pub face: Face,
     /// The face on the other side, if the surface lies inside the body.
     pub opposite: Option<Face>,
@@ -232,16 +239,14 @@ impl Mesh {
     /// # Panics
     /// If `face` does not belong to this mesh.
     pub fn face_nodes(&self, face: Face) -> impl ExactSizeIterator<Item = usize> + '_ {
-        let local: &[usize] = match self.elements {
-            Elements::Tet4(_) => &TET4_FACES[face.local],
-            Elements::Tet10(_) => &TET10_FACES[face.local],
-        };
-        let nodes = self.elements.nodes(face.element);
-        local.iter().map(|&n| nodes[n])
+        face_nodes(&self.elements, face)
     }
 
     /// Volume of a region in m³. The rule is exact for curved elements, whose Jacobian determinant is
     /// a cubic polynomial.
+    ///
+    /// # Panics
+    /// If `region` belongs to a larger mesh.
     pub fn volume(&self, region: &Region) -> f64 {
         fn sum<E: ReferenceElement<3, N>, const N: usize>(
             mesh: &Mesh,
@@ -268,15 +273,26 @@ impl Mesh {
         }
     }
 
-    /// Area of a surface in m².
+    /// Area of a surface in m², by the 7-point rule: exact for flat triangles, an approximation that
+    /// improves with refinement for curved ones.
+    ///
+    /// # Panics
+    /// If `surface` belongs to a larger mesh.
     pub fn area(&self, surface: &Surface) -> f64 {
         self.sum_area(surface, |a| [(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()])[0]
     }
 
-    /// Integral of the unit normal over a surface in m²: area times outward normal if it is flat,
-    /// zero if it encloses a volume.
-    pub fn area_vector(&self, surface: &Surface) -> [f64; 3] {
-        self.sum_area(surface, |a| a)
+    /// Integral of the unit normal over a surface in m²: area times normal if it is flat, zero if it
+    /// encloses a volume. `None` if the normals have no common direction because a region lies on both
+    /// sides of the surface.
+    ///
+    /// # Panics
+    /// If `surface` belongs to a larger mesh.
+    pub fn area_vector(&self, surface: &Surface) -> Option<[f64; 3]> {
+        let region = |face: Face| self.element_regions[face.element];
+        let front: HashSet<usize> = surface.facets.iter().map(|f| region(f.face)).collect();
+        let mut back = surface.facets.iter().filter_map(|f| f.opposite).map(region);
+        (!back.any(|r| front.contains(&r))).then(|| self.sum_area(surface, |a| a))
     }
 
     fn sum_area<const M: usize>(&self, surface: &Surface, value: impl Fn([f64; 3]) -> [f64; M]) -> [f64; M] {
@@ -303,4 +319,13 @@ impl Mesh {
         }
         x
     }
+}
+
+fn face_nodes(elements: &Elements, face: Face) -> impl ExactSizeIterator<Item = usize> + '_ {
+    let local: &[usize] = match elements {
+        Elements::Tet4(_) => &TET4_FACES[face.local],
+        Elements::Tet10(_) => &TET10_FACES[face.local],
+    };
+    let nodes = elements.nodes(face.element);
+    local.iter().map(|&n| nodes[n])
 }

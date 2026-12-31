@@ -65,7 +65,7 @@ fn groups_and_measures_of_a_valid_mesh() {
         // The normal comes from the element, not from the node order of the triangle.
         let bottom = mesh.surface("bottom").expect("surface");
         assert_eq!(bottom.facets()[0].opposite, None);
-        assert_eq!(mesh.area_vector(bottom), [0.0, 0.0, -0.5]);
+        assert_eq!(mesh.area_vector(bottom), Some([0.0, 0.0, -0.5]));
         assert_eq!(mesh.face_nodes(bottom.facets()[0].face).take(3).collect::<Vec<_>>(), [0, 2, 1]);
     }
 }
@@ -82,8 +82,20 @@ fn internal_surface_has_two_sides_ordered_by_region() {
         let mesh = Mesh::new(data).expect("valid mesh");
         let joint = mesh.surface("joint").expect("surface");
         assert_eq!((joint.facets()[0].face, joint.facets()[0].opposite), (first, Some(second)));
-        assert_eq!(mesh.area_vector(joint), [0.5 * sign; 3]);
+        assert_eq!(mesh.area_vector(joint), Some([0.5 * sign; 3]));
     }
+}
+
+/// Inside one region nothing distinguishes the two sides, so there is no normal to integrate.
+#[test]
+fn internal_surface_within_one_region_has_no_direction() {
+    let mut data = linear();
+    data.regions = vec![("all".into(), vec![0, 1])];
+    let mesh = Mesh::new(data).expect("valid mesh");
+    let joint = mesh.surface("joint").expect("surface");
+    assert_eq!(mesh.area_vector(joint), None);
+    // Half the length of (-1, 1, 0) x (-1, 0, 1) = (1, 1, 1).
+    assert!((mesh.area(joint) - 0.75_f64.sqrt()).abs() < 1e-12);
 }
 
 #[test]
@@ -130,7 +142,40 @@ fn invalid_data_is_reported_with_tags_and_names() {
                 d.element_tags.push(103);
                 d.regions[1].1.push(2);
             },
-            MeshError::OverlappingElements { elements: [101, 102, 103] },
+            MeshError::OverlappingElements { elements: [102, 103] },
+        ),
+        (
+            // Two elements at one face, but both on the same side of it.
+            linear(),
+            |d| {
+                d.nodes.push([0.3, 0.3, 0.5]);
+                d.node_tags.push(60);
+                tet4(d).push([0, 1, 2, 5]);
+                d.element_tags.push(103);
+                d.regions[1].1.push(2);
+            },
+            MeshError::OverlappingElements { elements: [101, 103] },
+        ),
+        (
+            // One element listed twice.
+            quadratic(),
+            |d| {
+                let first = tet10(d)[0];
+                tet10(d).push(first);
+                d.element_tags.push(103);
+                d.regions[0].1.push(2);
+            },
+            MeshError::OverlappingElements { elements: [101, 103] },
+        ),
+        (
+            // The second element has its own copy of node 40, so the joint is open.
+            linear(),
+            |d| {
+                d.nodes.push(d.nodes[3].map(|x| x + 1e-9));
+                d.node_tags.push(60);
+                tet4(d)[1][2] = 5;
+            },
+            MeshError::CoincidentNodes { nodes: [40, 60] },
         ),
         (linear(), |d| d.regions[0].0.clear(), MeshError::EmptyName { kind: GroupKind::Region }),
         (
@@ -210,23 +255,49 @@ fn quadratic_neighbours_must_share_mid_edge_nodes() {
         tet10(d)[1][4] = 14;
     });
     assert_eq!(doubled, 200);
-    // A third element, apart from the others, whose corner is the middle of edge 40-50.
-    let hanging = node_of(|d| {
-        let corner = d.nodes[13];
-        let corners = [corner, [1.5, 0.5, 2.0], [0.5, 1.5, 2.0], [0.5, 0.5, 3.0]];
-        let first = d.nodes.len();
-        d.nodes.extend(&corners[1..]);
-        for (a, b) in [(0, 1), (1, 2), (0, 2), (0, 3), (1, 3), (2, 3)] {
-            d.nodes.push(std::array::from_fn(|k| 0.5 * (corners[a][k] + corners[b][k])));
-        }
-        d.node_tags.extend(300..309);
-        let mut element = std::array::from_fn(|i| first + i - usize::from(i > 0));
-        element[0] = 13;
-        tet10(d).push(element);
-        d.element_tags.push(103);
-        d.regions[1].1.push(2);
-    });
+    // A third element whose corner, or the middle of its first edge, is the middle of edge 40-50 at
+    // (0.5, 0.5, 1).
+    let hanging =
+        node_of(|d| attach(d, [[0.5, 0.5, 1.0], [1.5, 0.5, 2.0], [0.5, 1.5, 2.0], [0.5, 0.5, 3.0]], 0));
     assert_eq!(hanging, 140);
+    let crossing =
+        node_of(|d| attach(d, [[-1.0, 0.5, 1.0], [2.0, 0.5, 1.0], [0.5, 3.0, 1.5], [0.5, 1.0, 3.0]], 4));
+    assert_eq!(crossing, 140);
+}
+
+/// Adds element 103 with its own nodes, except that local node `shared` is node 13.
+fn attach(d: &mut MeshData, corners: [[f64; 3]; 4], shared: usize) {
+    let edges = [(0, 0), (1, 1), (2, 2), (3, 3), (0, 1), (1, 2), (0, 2), (0, 3), (1, 3), (2, 3)];
+    let element = std::array::from_fn(|i| {
+        if i == shared {
+            return 13;
+        }
+        let (a, b) = edges[i];
+        d.nodes.push(std::array::from_fn(|k| 0.5 * (corners[a][k] + corners[b][k])));
+        d.node_tags.push(300 + i as u64);
+        d.nodes.len() - 1
+    });
+    tet10(d).push(element);
+    d.element_tags.push(103);
+    d.regions[1].1.push(2);
+}
+
+/// Moving the middle of edge 0-1 by δ along the edge gives det J = 1 + 4 δ (L0 - L1). For δ = 0.3 this is
+/// positive at every quadrature point, but -0.2 at node 1, where the element folds.
+#[test]
+fn folds_at_a_node_are_rejected() {
+    let mut data = quadratic();
+    data.nodes[5][0] += 0.3;
+    match Mesh::new(data) {
+        Err(MeshError::BadElement {
+            element: 101,
+            source: GeometryError::NonPositiveJacobian { determinant },
+            ..
+        }) => {
+            assert!((determinant + 0.2).abs() < 1e-12);
+        }
+        other => panic!("fold not found: {other:?}"),
+    }
 }
 
 /// Mid-edge nodes read in the wrong order give elements that fold over.
