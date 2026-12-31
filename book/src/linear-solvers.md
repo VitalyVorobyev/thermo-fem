@@ -66,7 +66,21 @@ For thin parts, simple preconditioning is not enough. With 3×3 block-diagonal p
 to reach a relative residual of $10^{-10}$. The plate was still at 0.17 after 2112 iterations.
 
 **When to stop.** A residual should be judged relative to the size of matrix, solution and right-hand side, that is, as a
-backward error {{#cite arioli1992stopping}}. Even then, a small residual does not guarantee a small error. The error in the energy norm can
+backward error {{#cite arioli1992stopping}}:
+
+$$ \eta = \frac{\lVert \mathbf f - \mathbf K \mathbf x \rVert}{\lVert \mathbf K \rVert \lVert \mathbf x \rVert + \lVert \mathbf f \rVert} . $$
+
+Comparing the residual with $\mathbf f$ alone would reject correct results. Errors in the last digit of the solution,
+$\varepsilon \approx 10^{-16}$, already leave a residual of the order $\varepsilon \lVert \mathbf K \rVert \lVert \mathbf x \rVert$,
+which can be far larger than $\varepsilon \lVert \mathbf f \rVert$. Take a copper bar with a uniform temperature of 293.15 K, divided into 25 600 cells of
+0.1 mm and cooled at one end with 10 W/(m² K). Errors in the last digit of the temperatures give $\lVert \mathbf f - \mathbf K \mathbf x \rVert / \lVert \mathbf f \rVert \approx 2 \cdot 10^{-8}$,
+but $\eta = 10^{-16}$. The library accepts a direct solution if $\eta \le 10^{-14}$ in the maximum norm, which detects a broken factorization.
+
+A body that nothing holds needs a separate check. Rounding can leave a tiny positive last pivot, and the huge solution that follows has a small $\eta$.
+The library therefore rejects a pivot below $10^{-11}$ of its diagonal entry. In exact arithmetic this ratio is at least the inverse condition number
+of the matrix scaled to a unit diagonal, so rounding would affect the fifth digit of such a solution.
+
+Even then, a small residual does not guarantee a small error, which can be larger than $\eta$ by about twice the condition number. The error in the energy norm can
 be estimated from quantities the iteration computes anyway {{#cite meurant2021accurate}}.
 
 ## Multigrid

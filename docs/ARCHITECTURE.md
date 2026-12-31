@@ -73,19 +73,23 @@ Region and surface names are the only link between mesh and problem. An unknown 
    element (B-bar) is unstable in 3D; do not use it (`book/src/incompressibility.md`). One Cholesky or CG path
    then serves all physics.
 3. **Physics never names a solver.** `linsolve` offers a trait with separate analyse, factorize and solve steps, so
-   time stepping and Newton iterations reuse work. The solver receives a problem description, not a bare matrix: the
-   matrix, a map from each unknown to (entity, component), entity coordinates, near-nullspace vectors (rigid-body modes) and
-   the parents of mid-edge nodes. Orderings and multigrid need these; adding them later would break the API. A block size
+   time stepping and Newton iterations reuse work. A factorization owns its matrix, so that every solve can check the
+   true residual; copies of a matrix share its pattern. The solver receives a problem description, not a bare matrix: the
+   matrix, a map from each unknown to (entity, component) and entity coordinates. Multigrid will also need near-nullspace
+   vectors (rigid-body modes) and the parents of mid-edge nodes; `Structure` can take these without breaking callers. A block size
    alone is not enough, because a roller support removes one component of a node. Entities are nodes or faces: the nearly
-   incompressible element has unknowns on faces. Every solve returns a report with the
-   true residual; not converging is an error.
+   incompressible element has unknowns on faces. Every solve returns the
+   backward error and the relative residual; not converging is an error.
 4. **Thermal strain uses the full quadratic temperature at the four stiffness points** of Tet10. Interpolating linearly from
    the corners looks more consistent but costs one order of displacement accuracy and biases expansion. Report stress at
    those points or extrapolated linearly from them, never evaluated directly at nodes. CalculiX `C3D10` does the same;
    its `C3D10T` uses the linear variant, so never compare with `C3D10T`.
 5. **Supports are checked** geometrically for each connected part (joined by faces; a common edge is a hinge) before factorizing. Free rigid-body modes are reported by
    name ("free rotation about x"); a failed factorization is not a reliable test, since rounding can hide a zero pivot. Supports of a free assembly are 3-2-1 so that they add no stress.
+   For conduction, every connected part needs a prescribed temperature, convection or another link to one that has it.
+   As a second line of defence, the solver rejects pivots at rounding level.
 6. **Assembly is parallel and deterministic**: the same input gives bitwise equal matrices for any thread count.
+   Solutions may differ in the last digits, because faer's parallel kernels sum in a different order.
 7. **Invalid input gives a typed error** naming the region, surface or element.
 
 ## Linear solvers
@@ -107,14 +111,14 @@ Measured with faer 0.24 on Tet10 elasticity, 8 threads of an Apple M4 Pro:
   nodes, then expand to unknowns. Compare with `feral-metis` (pure Rust, MIT) on irregular assemblies before settling.
 - **Decide by predicted factor size**, which the symbolic step gives before numeric work, not by the number of unknowns.
 - **faer details**: supernodes are factorized one after another (only dense kernels are parallel), pivot indices in errors refer
-  to the permuted matrix, and its built-in CG has no iteration limit by default.
+  to the permuted matrix (counted from one for simplicial, from zero for supernodal factors), and its built-in CG has no iteration limit by default.
 - **CG with block-Jacobi is not a general fallback.** It needed 1200 iterations on the cube and did not converge on the
   plate within 2100 (relative residual 0.17). Thin bending parts are the main use case, so large elasticity problems
   need multigrid with rigid-body modes. For conduction, simple preconditioners remain reasonable.
 
 ## Dependencies
 
-Pure Rust and permissive licences, enforced by `deny.toml`. `faer` for sparse Cholesky
+Pure Rust and permissive licences, enforced by `deny.toml` for everything compiled on the listed targets. `faer` for sparse Cholesky
 (without default features, with `std`, `rayon` and `sparse-linalg`: the default `npy` feature pulls in a C compiler), `rayon` for parallelism, `serde`
 for manifests, `thiserror` for error types. Gmsh and CalculiX (both GPL) are separate programs used only to produce reference data.
 

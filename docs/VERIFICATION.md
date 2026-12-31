@@ -20,7 +20,7 @@ Pointwise relative error is never used: it is meaningless near zero.
 | Observed convergence order | within 0.15 of theory | Pre-asymptotic effects on affordable meshes |
 | CalculiX parity, T and u | 1e-4 | Same mesh and element; quadrature and solver differences only |
 | NAFEMS targets | Per case in the roadmap; against the exact value where the book gives one | Published targets have only 3 digits |
-| Solver residual | 1e-10 relative | Checked after every direct solve |
+| Solver backward error, `‖f − Kx‖ / (‖K‖ ‖x‖ + ‖f‖)`, maximum norm | 1e-14 | Checked after every direct solve to detect a broken factorization; about 1e-15 is normal. Not a statement about accuracy. Not relative to `‖f‖`: errors in the last digit of the temperatures alone can exceed 1e-8 when convection is weak (`book/src/linear-solvers.md`) |
 | Reference reproducibility | 1e-6 | Single-precision output: about 1.5e-5 K near 300 K |
 
 ## Tiers

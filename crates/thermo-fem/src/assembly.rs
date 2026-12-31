@@ -1,5 +1,7 @@
 //! Global sparse matrices, assembled in parallel with results that do not depend on the thread count.
 
+use std::sync::Arc;
+
 use rayon::prelude::*;
 
 /// Groups whose local matrices are held in memory at a time: enough work to spread over the threads, and
@@ -13,9 +15,15 @@ const MAX_BLOCKS: usize = 64;
 /// Sparse symmetric matrix with both triangles stored, by rows with ascending column indices.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SymmetricMatrix {
+    pattern: Arc<Pattern>,
+    values: Vec<f64>,
+}
+
+/// Positions of the entries, shared by copies of a matrix and by factorizations.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Pattern {
     row_starts: Vec<usize>,
     columns: Vec<usize>,
-    values: Vec<f64>,
 }
 
 impl SymmetricMatrix {
@@ -42,22 +50,54 @@ impl SymmetricMatrix {
             columns.extend(row);
             row_starts.push(columns.len());
         }
-        Self { row_starts, values: vec![0.0; columns.len()], columns }
+        let values = vec![0.0; columns.len()];
+        Self { pattern: Arc::new(Pattern { row_starts, columns }), values }
+    }
+
+    /// Rows and columns `kept`, which must ascend, renumbered by their positions there.
+    pub(crate) fn submatrix(&self, kept: &[usize]) -> Self {
+        let mut position = vec![None; self.size()];
+        for (new, &old) in kept.iter().enumerate() {
+            position[old] = Some(new);
+        }
+        let (mut row_starts, mut columns, mut values) = (vec![0], Vec::new(), Vec::new());
+        for &row in kept {
+            for (column, value) in self.row(row) {
+                if let Some(column) = position[column] {
+                    columns.push(column);
+                    values.push(value);
+                }
+            }
+            row_starts.push(columns.len());
+        }
+        Self { pattern: Arc::new(Pattern { row_starts, columns }), values }
+    }
+
+    /// Positions of the entries.
+    pub(crate) fn pattern(&self) -> &Arc<Pattern> {
+        &self.pattern
+    }
+
+    /// Column indices and values of a row.
+    pub(crate) fn row(&self, row: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        let Pattern { row_starts, columns } = &*self.pattern;
+        let range = row_starts[row]..row_starts[row + 1];
+        columns[range.clone()].iter().copied().zip(self.values[range].iter().copied())
     }
 
     /// Number of rows.
     pub fn size(&self) -> usize {
-        self.row_starts.len() - 1
+        self.pattern.row_starts.len() - 1
     }
 
     /// Start of each row in [`columns`](Self::columns) and [`values`](Self::values), then their length.
     pub fn row_starts(&self) -> &[usize] {
-        &self.row_starts
+        &self.pattern.row_starts
     }
 
     /// Column indices of all rows.
     pub fn columns(&self) -> &[usize] {
-        &self.columns
+        &self.pattern.columns
     }
 
     /// Values of all rows.
@@ -82,7 +122,7 @@ impl SymmetricMatrix {
         groups: &[[usize; N]],
         local: impl Fn(usize) -> Result<[[f64; N]; N], E> + Sync,
     ) -> Result<(), E> {
-        let (row_starts, columns) = (&self.row_starts, &self.columns);
+        let Pattern { row_starts, columns } = &*self.pattern;
         // One slice of values per block of rows, so that threads never write to the same entry.
         let size = row_starts.len() - 1;
         let block_rows = size.div_ceil(MAX_BLOCKS).max(MIN_ROWS);
@@ -126,10 +166,7 @@ impl SymmetricMatrix {
     /// If the length of `x` is not the size of the matrix.
     pub fn multiply(&self, x: &[f64]) -> Vec<f64> {
         assert_eq!(x.len(), self.size(), "vector length");
-        let row = |bounds: &[usize]| {
-            let range = bounds[0]..bounds[1];
-            self.columns[range.clone()].iter().zip(&self.values[range]).map(|(&c, v)| v * x[c]).sum()
-        };
-        self.row_starts.par_windows(2).map(row).collect()
+        let row = |row| self.row(row).map(|(column, value)| value * x[column]).sum();
+        (0..self.size()).into_par_iter().map(row).collect()
     }
 }

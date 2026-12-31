@@ -4,6 +4,8 @@
 //! All quantities are in SI units and temperatures are absolute (kelvin).
 
 pub mod assembly;
+pub mod constraint;
 pub mod element;
+pub mod linsolve;
 pub mod material;
 pub mod mesh;
