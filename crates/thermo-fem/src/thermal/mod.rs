@@ -60,6 +60,88 @@ pub struct ThermalLoads<'a> {
     pub sources: BTreeMap<String, Value<'a>>,
 }
 
+impl<'a> ThermalLoads<'a> {
+    /// Ends of the intervals of time in which no table jumps, for
+    /// [`solve_adaptive`](TransientConduction::solve_adaptive): the given output times after 0, and the times of all jumps
+    /// before the last one. `outputs` must be in ascending order. Jumps that differ from one of the ends only by rounding are not
+    /// repeated.
+    pub fn interval_ends(&self, outputs: &[f64]) -> Vec<f64> {
+        let last = outputs.last().copied().unwrap_or(0.0);
+        let mut ends: Vec<f64> = outputs.iter().copied().filter(|&time| time > 0.0).collect();
+        for (_, _, value) in self.all() {
+            let Value::Table(pairs) = value else { continue };
+            for pair in pairs.windows(2) {
+                let time = pair[0].0;
+                let is_jump = is_same_time(time, pair[1].0) && pair[0].1 != pair[1].1;
+                if is_jump && time > 0.0 && time < last && !ends.iter().any(|&end| is_same_time(end, time)) {
+                    ends.push(time);
+                }
+            }
+        }
+        ends.sort_by(f64::total_cmp);
+        ends
+    }
+
+    /// All loads with the quantity and the name that they belong to.
+    fn all(&self) -> impl Iterator<Item = (&'static str, &String, &Value<'a>)> {
+        [
+            ("temperature", &self.temperatures),
+            ("ambient temperature", &self.ambient),
+            ("heat flux", &self.fluxes),
+            ("heat source", &self.sources),
+        ]
+        .into_iter()
+        .flat_map(|(quantity, values)| values.iter().map(move |(name, value)| (quantity, name, value)))
+    }
+
+    /// Copies of all tables in the order of [`all`](Self::all), see [`move_to_ends`].
+    fn tables_with_ends(&self, ends: &[f64]) -> Vec<Vec<(f64, f64)>> {
+        let tables = self.all().filter_map(|(_, _, value)| match value {
+            Value::Table(pairs) => Some(move_to_ends(pairs, ends)),
+            _ => None,
+        });
+        tables.collect()
+    }
+
+    /// The same loads with other tables, in the order of [`all`](Self::all).
+    fn with_tables(&self, tables: &'a [Vec<(f64, f64)>]) -> Self {
+        let mut tables = tables.iter();
+        let mut replace = |values: &BTreeMap<String, Value<'a>>| {
+            let value = |value: &Value<'a>| match value {
+                Value::Table(pairs) => Value::Table(tables.next().map_or(pairs, |table| table)),
+                other => *other,
+            };
+            let mut value = value;
+            values.iter().map(|(name, old)| (name.clone(), value(old))).collect()
+        };
+        Self {
+            temperatures: replace(&self.temperatures),
+            ambient: replace(&self.ambient),
+            fluxes: replace(&self.fluxes),
+            sources: replace(&self.sources),
+        }
+    }
+}
+
+/// Table in which the times that differ from an end of an interval, or from the pair before, only by rounding are equal to
+/// it. After this, times can be compared exactly, and both sides of a jump are where the integration reads them.
+fn move_to_ends(pairs: &[(f64, f64)], ends: &[f64]) -> Vec<(f64, f64)> {
+    let mut before = f64::NEG_INFINITY;
+    let moved = pairs.iter().map(|&(time, value)| {
+        let next = ends.partition_point(|&end| end < time);
+        let beside = [next.checked_sub(1), Some(next)].into_iter().flatten().filter_map(|i| ends.get(i));
+        let closest = beside.copied().min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs()));
+        let time = match closest {
+            Some(end) if is_same_time(end, time) => end,
+            _ if is_same_time(before, time) => before,
+            _ => time,
+        };
+        before = time;
+        (time, value)
+    });
+    moved.collect()
+}
+
 /// Assembled and factorized conduction problem, ready for any number of load cases.
 pub struct SteadyConduction<'a> {
     system: System<'a>,
@@ -207,7 +289,7 @@ pub enum ThermalError {
     #[error("the heat capacity of region `{0}` must be given, positive and finite")]
     Capacity(String),
     /// The intervals do not divide the time axis. Counted from 0.
-    #[error("interval {0} must end later than it starts and have at least one step")]
+    #[error("interval {0} must end clearly later than it starts and have at least one step")]
     Interval(usize),
     /// The tolerance for automatic steps is not positive and finite.
     #[error("the tolerance must be positive and finite, not {0} K")]
@@ -618,26 +700,24 @@ fn time_resolution(time: f64) -> f64 {
     time.next_up() - time
 }
 
-/// Whether times differ only by rounding. The shortest steps are not longer than this, so they separate all other times.
+/// Whether times differ only by rounding. The shortest automatic steps are not longer than this, so they separate all other
+/// times, except close to time 0 in long intervals.
 fn is_same_time(a: f64, b: f64) -> bool {
     (a - b).abs() <= 64.0 * time_resolution(a.max(b))
 }
 
-/// Value of a table, NaN if it is empty. Beside a jump, pairs whose time is the same apart from rounding count as this side of it.
+/// Value of a table, NaN if it is empty. [`move_to_ends`] has removed rounding from the times of jumps.
 fn interpolate_table(pairs: &[(f64, f64)], time: Instant) -> f64 {
     // `next` is the first pair that is not yet over, so the pairs around it have different times.
     let (time, next) = match time {
         Instant::Steady => return f64::NAN,
-        Instant::At(time) => (time, pairs.partition_point(|pair| pair.0 < time)),
-        Instant::Before { time, .. } => {
-            (time, pairs.partition_point(|pair| pair.0 < time && !is_same_time(pair.0, time)))
+        Instant::At(time) | Instant::Before { time, .. } => {
+            (time, pairs.partition_point(|pair| pair.0 < time))
         }
-        Instant::After { time, .. } => {
-            (time, pairs.partition_point(|pair| pair.0 <= time || is_same_time(pair.0, time)))
-        }
+        Instant::After { time, .. } => (time, pairs.partition_point(|pair| pair.0 <= time)),
     };
     match (next.checked_sub(1).map(|last| pairs[last]), pairs.get(next)) {
-        (Some((t0, v0)), Some(&(t1, v1))) => v0 + (v1 - v0) * ((time - t0) / (t1 - t0)).clamp(0.0, 1.0),
+        (Some((t0, v0)), Some(&(t1, v1))) => v0 + (v1 - v0) * ((time - t0) / (t1 - t0)),
         (Some((_, value)), None) | (None, Some(&(_, value))) => value,
         (None, None) => f64::NAN,
     }

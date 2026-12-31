@@ -197,6 +197,8 @@ impl<'a> TransientConduction<'a> {
             .zip(intervals)
             .map(|(start, interval)| (interval.end - start) / interval.steps as f64)
             .collect();
+        let tables = loads.tables_with_ends(&ends);
+        let loads = &loads.with_tables(&tables);
         let (case, initial, mut state) = self.start(&initial, loads, &ends)?;
         let mut output = |state: &TransientTemperature| output(&absolute(state, case.reference));
 
@@ -259,7 +261,8 @@ impl<'a> TransientConduction<'a> {
     /// while, give the start and the end of this change as `ends`, or use a table; otherwise it can remain unnoticed, also
     /// with a smaller tolerance. More `ends` limit the size of steps.
     ///
-    /// Functions that jump at an end must do so within 1e-12 of the length of the next interval, or within rounding.
+    /// Functions that jump at an end must do so within rounding, or if steps are longer than that, within 1e-12 of the length
+    /// of the next interval. [`ThermalLoads::interval_ends`] finds the jumps of tables.
     /// A flux, source or ambient temperature given as a function may also jump inside an interval; small steps resolve this.
     /// A prescribed temperature must not.
     ///
@@ -280,6 +283,8 @@ impl<'a> TransientConduction<'a> {
             return Err(ThermalError::Tolerance(tolerance));
         }
         let method = TR_BDF2;
+        let tables = loads.tables_with_ends(ends);
+        let loads = &loads.with_tables(&tables);
         let (case, initial, mut state) = self.start(&initial, loads, ends)?;
         let mut output = |state: &TransientTemperature| output(&absolute(state, case.reference));
         if ends.is_empty() {
@@ -329,11 +334,10 @@ impl<'a> TransientConduction<'a> {
                 }
                 // The capacity matrix passes a jump on to other nodes at once, whatever the step size, so that the error
                 // estimate goes to zero with the step although the solution is wrong.
-                let first = state.time.max(start + distance);
+                let first = if position == 0 { start + distance } else { state.time };
                 let last = if time == end { end - jump_distance(end, step) } else { time };
-                if first < last {
-                    self.system.check_continuous(loads, [first, last], tolerance)?;
-                }
+                // The first step can end before the time at which its start was read.
+                self.system.check_continuous(loads, [first.min(last), first.max(last)], tolerance)?;
                 let matrix = match matrices.iter().position(|matrix| is_same_step(step, matrix.step)) {
                     Some(known) => matrices.remove(known),
                     None => {
@@ -389,7 +393,7 @@ impl<'a> TransientConduction<'a> {
         self.system.check_names(loads)?;
         let mut start = 0.0;
         for (index, &end) in ends.iter().enumerate() {
-            if !(end > start && end.is_finite()) {
+            if !(end > start && end.is_finite() && !is_same_time(start, end)) {
                 return Err(ThermalError::Interval(index));
             }
             start = end;
@@ -586,40 +590,25 @@ fn check_table(quantity: &'static str, name: &str, value: &Value<'_>) -> Result<
     }
 }
 
-/// All loads with the quantity and the name that they belong to.
-fn all_loads<'l, 'v>(
-    loads: &'l ThermalLoads<'v>,
-) -> impl Iterator<Item = (&'static str, &'l String, &'l Value<'v>)> {
-    [
-        ("temperature", &loads.temperatures),
-        ("ambient temperature", &loads.ambient),
-        ("heat flux", &loads.fluxes),
-        ("heat source", &loads.sources),
-    ]
-    .into_iter()
-    .flat_map(|(quantity, values)| values.iter().map(move |(name, value)| (quantity, name, value)))
-}
-
 /// Whether a table has more than one time between `start` and `end`, apart from these and from rounding.
 fn has_kinks(loads: &ThermalLoads<'_>, start: f64, end: f64) -> bool {
     let (start, end) = (start + 8.0 * time_resolution(start), end - 8.0 * time_resolution(end));
-    all_loads(loads).any(|(_, _, value)| {
+    loads.all().any(|(_, _, value)| {
         let Value::Table(pairs) = value else { return false };
         let first = pairs.partition_point(|&(time, _)| time <= start);
         let last = pairs.partition_point(|&(time, _)| time < end);
-        last > first + 1 && !is_same_time(pairs[first].0, pairs[last - 1].0)
+        last > first + 1 && pairs[first].0 < pairs[last - 1].0
     })
 }
 
 /// Checks that tables are complete and jump only at the ends of intervals.
 fn check_tables(loads: &ThermalLoads<'_>, ends: &[f64]) -> Result<(), ThermalError> {
     let last = ends.last().copied().unwrap_or(0.0);
-    for (quantity, name, value) in all_loads(loads) {
+    for (quantity, name, value) in loads.all() {
         check_table(quantity, name, value)?;
         let Value::Table(pairs) = value else { continue };
-        let is_jump = |pair: &&[(f64, f64)]| is_same_time(pair[0].0, pair[1].0) && pair[0].1 != pair[1].1;
-        let is_inside =
-            |time: f64| time > 0.0 && time < last && !ends.iter().any(|&end| is_same_time(time, end));
+        let is_jump = |pair: &&[(f64, f64)]| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1;
+        let is_inside = |time: f64| time > 0.0 && time < last && !ends.contains(&time);
         if let Some(jump) = pairs.windows(2).filter(is_jump).find(|pair| is_inside(pair[0].0)) {
             return Err(ThermalError::Jump { quantity, name: name.clone(), time: jump[0].0 });
         }

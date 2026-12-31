@@ -1166,3 +1166,114 @@ fn a_continuous_function_is_no_jump_in_the_shortest_steps() {
     result.expect("solvable");
     assert_close(last, 500.0, 0.02, "final temperature");
 }
+
+/// Number of spacings of floating-point numbers after 0.3.
+fn after(spacings: u32) -> f64 {
+    0.3 + f64::from(spacings) * (0.3_f64.next_up() - 0.3)
+}
+
+/// Whatever rounding does to the times of a jump, it is at the end of the interval or an error. The bottom jumps by 100 K,
+/// so node 3 must not leave the range between the old and the new temperature: a jump inside an interval would move it by
+/// 150 K at once, see `a_hidden_jump_of_a_prescribed_temperature_is_an_error`.
+#[test]
+fn rounded_jumps_of_prescribed_temperatures_stay_at_the_end() {
+    let mesh = one_element();
+    // The rate 2·10¹³ 1/s needs steps as short as the time resolves.
+    for capacity in [120.0, 1.2e-11] {
+        let (model, _) = one_free_node();
+        let problem = TransientConduction::new(&mesh, &model, &named([("body", capacity)]), &SparseCholesky)
+            .expect("valid model");
+        for times in [[0, 0], [0, 1], [1, 1], [0, 50], [50, 50], [30, 60]] {
+            let [first, second] = times.map(after);
+            let table = [(first, 300.0), (second, 400.0)];
+            let loads = ThermalLoads {
+                temperatures: named([("bottom", Value::Table(&table))]),
+                ambient: named([("front", Value::Table(&table))]),
+                ..Default::default()
+            };
+            let mut outputs = Vec::new();
+            let result = problem.solve_adaptive(Value::Uniform(300.0), &loads, &[0.3, 1.0], 1e-2, |o| {
+                collect(&mut outputs, o);
+            });
+            let coldest = outputs.iter().map(|output| output.values[3]).fold(f64::MAX, f64::min);
+            assert!(coldest >= 300.0 - 1e-2, "{capacity}, {times:?}: {coldest} K, {result:?}");
+            if capacity > 1.0 {
+                result.unwrap_or_else(|error| panic!("{times:?}: {error}"));
+            }
+        }
+    }
+}
+
+/// The same with fixed steps.
+#[test]
+fn rounded_jumps_stay_at_the_end_with_fixed_steps() {
+    let mesh = one_element();
+    let (model, capacities) = one_free_node();
+    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let run = |times: [u32; 2]| {
+        let [first, second] = times.map(after);
+        let table = [(first, 300.0), (second, 400.0)];
+        let loads = ThermalLoads {
+            temperatures: named([("bottom", Value::Table(&table))]),
+            ambient: named([("front", Value::Table(&table))]),
+            ..Default::default()
+        };
+        let intervals = [Interval { end: 0.3, steps: 3 }, Interval { end: 1.0, steps: 20 }];
+        let mut outputs = Vec::new();
+        problem
+            .solve(Value::Uniform(300.0), &loads, &intervals, TimeMethod::TrBdf2, |o| {
+                outputs.push(o.values[3])
+            })
+            .expect("valid loads");
+        outputs
+    };
+    let exact = run([0, 0]);
+    for times in [[0, 1], [1, 1], [0, 50], [50, 50]] {
+        assert_eq!(run(times), exact, "{times:?}");
+    }
+}
+
+/// An interval needs a length that the time can resolve.
+#[test]
+fn ends_that_differ_only_by_rounding_are_refused() {
+    let result = insulated(Value::Uniform(0.0), &[0.3, after(1), 1.0], 1e-3, |_| ());
+    assert_eq!(result, Err(ThermalError::Interval(1)));
+}
+
+/// A jump of a function that lies after the end of an interval, but before the time at which its start is read, is reported if
+/// steps are short enough to see it. The jump at 2·10⁻⁵ s would otherwise be applied at time 0, undone and applied again.
+#[test]
+fn a_function_that_jumps_just_after_the_start_is_an_error_for_short_steps() {
+    let mesh = one_element();
+    let (model, _) = one_free_node();
+    let capacities = named([("body", 1.2e-5)]);
+    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let history = |_: [f64; 3], t: f64| if t < 2e-5 { 300.0 } else { 400.0 };
+    let loads = ThermalLoads {
+        temperatures: named([("bottom", Value::History(&history))]),
+        ambient: named([("front", Value::Uniform(400.0))]),
+        ..Default::default()
+    };
+    match problem.solve_adaptive(Value::Uniform(300.0), &loads, &[3e7], 1e-2, |_| ()) {
+        Err(ThermalError::Jump { quantity: "temperature", time, .. }) => {
+            assert!((time / 2e-5 - 1.0).abs() < 1e-9, "{time} s");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Output times and the jumps of all tables, without those that differ only by rounding.
+#[test]
+fn jumps_of_tables_become_ends_of_intervals() {
+    let ambient = [(0.0, 300.0), (0.0, 310.0), (10.0, 320.0), (10.0, 330.0), (70.0, 330.0), (70.0, 340.0)];
+    let source =
+        [(after(1), 0.0), (after(1), 1.0), (5.0, 2.0), (5.0, 2.0), (after(1) + 9.7, 3.0), (10.0, 4.0)];
+    let loads = ThermalLoads {
+        ambient: named([("front", Value::Table(&ambient))]),
+        sources: named([("body", Value::Table(&source))]),
+        ..Default::default()
+    };
+    assert_eq!(loads.interval_ends(&[0.0, 0.3, 60.0]), [0.3, 10.0, 60.0]);
+    assert_eq!(loads.interval_ends(&[60.0]), [after(1), 10.0, 60.0]);
+    assert!(loads.interval_ends(&[]).is_empty());
+}
