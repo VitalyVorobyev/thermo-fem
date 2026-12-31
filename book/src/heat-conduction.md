@@ -10,7 +10,8 @@ K_{ij} = \int_\Omega \nabla N_i \cdot \mathbf k \nabla N_j \,dV + \int_{\Gamma_h
 
 $\mathbf C$ is positive definite. $\mathbf K$ is positive definite once every connected body is linked to a known temperature,
 through a prescribed value, convection, radiation or an interface to such a body. Without that link a steady temperature is
-undetermined, and the problem is rejected.
+undetermined, and the problem is rejected. Bodies that share only an edge or a node do not count as linked: such a contact has no area,
+and the heat through it would depend on the mesh.
 
 Orthotropic conductivity is given in material axes and rotated to global axes, $\mathbf k = \mathbf R\, \mathbf k_m \mathbf R^T$. Circuit
 boards need this: they conduct far better in their plane than through their thickness.

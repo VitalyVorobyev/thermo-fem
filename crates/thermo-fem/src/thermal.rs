@@ -1,0 +1,606 @@
+//! Steady heat conduction (book chapters "Governing equations" and "Heat conduction").
+//!
+//! Heat flow is positive into the body, temperatures are absolute, and boundaries without a condition are insulated.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::assembly::SymmetricMatrix;
+use crate::constraint::Elimination;
+use crate::element::quadrature::{QuadratureRule, TET_1, TET_4, TET_14, TRI_7};
+use crate::element::{ReferenceElement, TET4_FACES, Tet4, Tet10, Tri3, Tri6, map_surface, map_volume};
+use crate::linsolve::{Factorization, LinearSolver, SolveError, Structure, Unknown};
+use crate::material::Conductivity;
+use crate::mesh::{Elements, Face, Mesh, Region, Surface};
+
+/// Everything that determines the matrix, and that all load cases share. Keys are names in the mesh.
+#[derive(Debug, Clone, Default)]
+pub struct ConductionModel {
+    /// Conductivity of every region.
+    pub conductivities: BTreeMap<String, Conductivity>,
+    /// Film coefficient `h` in W/(m² K) of surfaces with convection, `q = h (T_ambient - T)`. Where surfaces
+    /// overlap, their heat flows add.
+    pub film_coefficients: BTreeMap<String, f64>,
+    /// Surfaces and node sets with a prescribed temperature.
+    pub prescribed: BTreeSet<String>,
+}
+
+/// Value that may depend on the position in m.
+#[derive(Clone, Copy)]
+pub enum Value<'a> {
+    /// The same everywhere.
+    Uniform(f64),
+    /// Function of the global coordinates.
+    Function(&'a (dyn Fn([f64; 3]) -> f64 + Sync)),
+}
+
+/// Loads and prescribed values of one case. Keys are names in the mesh.
+#[derive(Debug, Clone, Default)]
+pub struct ThermalLoads<'a> {
+    /// Temperature in K for exactly the names in [`ConductionModel::prescribed`].
+    pub temperatures: BTreeMap<String, Value<'a>>,
+    /// Ambient temperature in K for exactly the surfaces in [`ConductionModel::film_coefficients`].
+    pub ambient: BTreeMap<String, Value<'a>>,
+    /// Heat flux in W/m² into the body through surfaces. On an internal surface it is the heat released there.
+    pub fluxes: BTreeMap<String, Value<'a>>,
+    /// Heat source in W/m³ in regions.
+    pub sources: BTreeMap<String, Value<'a>>,
+}
+
+/// Assembled and factorized conduction problem, ready for any number of load cases.
+pub struct SteadyConduction<'a> {
+    mesh: &'a Mesh,
+    /// Surfaces with convection and their film coefficients.
+    films: BTreeMap<String, (&'a Surface, f64)>,
+    /// Nodes with a prescribed temperature by name; a node can have several names.
+    prescribed: BTreeMap<String, Vec<usize>>,
+    /// Matrix of all nodes, before elimination.
+    matrix: SymmetricMatrix,
+    elimination: Elimination,
+    factorization: Box<dyn Factorization>,
+}
+
+/// Temperature field of one load case.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SteadyTemperature {
+    /// Temperature in K at every node of the mesh.
+    pub values: Vec<f64>,
+    /// Where the heat comes from and where it goes.
+    pub heat: HeatBalance,
+    /// See [`crate::linsolve::Solution::backward_error`].
+    pub backward_error: f64,
+}
+
+/// Net heat in W that enters the body, negative where it leaves. Keys are names in the mesh.
+///
+/// The flows of a discrete solution always balance up to rounding. A larger imbalance reveals a failed solution, but
+/// a small one says nothing about the mesh or the input.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HeatBalance {
+    /// Through surfaces and nodes with a prescribed temperature. A node with several names counts for the first
+    /// one in alphabetical order, so the division between adjacent surfaces is accurate only to the size of the
+    /// elements at their common edge. Their sum is not affected.
+    pub prescribed: BTreeMap<String, f64>,
+    /// Through surfaces with convection.
+    pub convection: BTreeMap<String, f64>,
+    /// Through surfaces with a given flux.
+    pub fluxes: BTreeMap<String, f64>,
+    /// From sources in regions.
+    pub sources: BTreeMap<String, f64>,
+}
+
+/// A conduction problem is not valid or could not be solved.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ThermalError {
+    /// The mesh has no region, surface or node set of this name.
+    #[error("the mesh has no {kind} `{name}`")]
+    UnknownName {
+        /// Kind of group that was looked up.
+        kind: &'static str,
+        /// Name given.
+        name: String,
+    },
+    /// The mesh has both a surface and a node set of this name.
+    #[error("`{0}` is the name of a surface and of a node set")]
+    AmbiguousName(String),
+    /// A region has no conductivity.
+    #[error("region `{0}` has no conductivity")]
+    MissingConductivity(String),
+    /// The names in a load case are not those of the model.
+    #[error("{quantity} for `{name}`: {problem}")]
+    Mismatch {
+        /// Quantity in the load case.
+        quantity: &'static str,
+        /// Name concerned.
+        name: String,
+        /// `missing in the load case` or `not part of the model`.
+        problem: &'static str,
+    },
+    /// Film coefficient that is not positive and finite.
+    #[error("the film coefficient of `{name}` must be positive and finite, not {value}")]
+    FilmCoefficient {
+        /// Surface.
+        name: String,
+        /// Value given.
+        value: f64,
+    },
+    /// Convection on a surface that has material on both sides, at least in part.
+    #[error("surface `{0}` lies inside the body and cannot have convection")]
+    InternalSurface(String),
+    /// A value is not finite, or a temperature not positive.
+    #[error("{quantity} of `{name}` is {value} at ({}, {}, {})", at[0], at[1], at[2])]
+    InvalidValue {
+        /// Quantity in the load case.
+        quantity: &'static str,
+        /// Name concerned.
+        name: String,
+        /// Value found.
+        value: f64,
+        /// Position in m.
+        at: [f64; 3],
+    },
+    /// Two names prescribe temperatures at a node that differ by more than 1e-9 of their value.
+    #[error("`{first}` and `{second}` prescribe different temperatures at node {node}")]
+    ConflictingTemperatures {
+        /// First name.
+        first: String,
+        /// Second name.
+        second: String,
+        /// Tag of the node.
+        node: u64,
+    },
+    /// Nothing determines the temperature of a part of the mesh, that is, of elements joined by faces. A common
+    /// edge or node does not join parts, and a surface holds only parts with a face on it. Names the region of one
+    /// of its elements.
+    #[error("the part with region `{0}` has neither a prescribed temperature nor convection")]
+    Floating(String),
+    /// The linear system could not be solved.
+    #[error(transparent)]
+    Solve(#[from] SolveError),
+}
+
+impl std::fmt::Debug for Value<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Uniform(value) => write!(f, "Uniform({value})"),
+            Self::Function(_) => f.write_str("Function"),
+        }
+    }
+}
+
+impl HeatBalance {
+    /// Sum of all heat flows in W: zero up to rounding, which grows with the stiffness of the conductors. For
+    /// metals cooled by weak convection it can exceed 1e-9 of the heat flow.
+    pub fn imbalance(&self) -> f64 {
+        self.flows().sum()
+    }
+
+    /// Sum in W of the net flows that enter the body. Heat that enters and leaves under the same name cancels, so
+    /// the sum can be close to zero although heat flows.
+    pub fn total_inflow(&self) -> f64 {
+        self.flows().filter(|&flow| flow > 0.0).sum()
+    }
+
+    fn flows(&self) -> impl Iterator<Item = f64> + '_ {
+        [&self.prescribed, &self.convection, &self.fluxes, &self.sources]
+            .into_iter()
+            .flat_map(|m| m.values())
+            .copied()
+    }
+}
+
+impl<'a> SteadyConduction<'a> {
+    /// Checks the model, assembles the matrix and factorizes it.
+    pub fn new(
+        mesh: &'a Mesh,
+        model: &ConductionModel,
+        solver: &dyn LinearSolver,
+    ) -> Result<Self, ThermalError> {
+        for name in model.conductivities.keys() {
+            find_region(mesh, name)?;
+        }
+        let conductivity = |region: &Region| match model.conductivities.get(region.name()) {
+            Some(conductivity) => Ok(conductivity.tensor()),
+            None => Err(ThermalError::MissingConductivity(region.name().into())),
+        };
+        let conductivities = mesh.regions().iter().map(conductivity).collect::<Result<Vec<_>, _>>()?;
+
+        let mut films = BTreeMap::new();
+        for (name, &value) in &model.film_coefficients {
+            let surface = find_surface(mesh, name)?;
+            if !(value > 0.0 && value.is_finite()) {
+                return Err(ThermalError::FilmCoefficient { name: name.clone(), value });
+            }
+            if surface.facets().iter().any(|facet| facet.opposite.is_some()) {
+                return Err(ThermalError::InternalSurface(name.clone()));
+            }
+            films.insert(name.clone(), (surface, value));
+        }
+        let mut prescribed = BTreeMap::new();
+        for name in &model.prescribed {
+            prescribed.insert(name.clone(), named_nodes(mesh, name)?);
+        }
+        check_connected(mesh, &films, &model.prescribed)?;
+
+        let matrix = match mesh.elements() {
+            Elements::Tet4(elements) => {
+                assemble::<Tet4, Tri3, 4, 3>(mesh, elements, &TET_1, &conductivities, &films)
+            }
+            Elements::Tet10(elements) => {
+                assemble::<Tet10, Tri6, 10, 6>(mesh, elements, &TET_4, &conductivities, &films)
+            }
+        };
+        let all: Vec<_> = prescribed.values().flatten().copied().collect();
+        let elimination = Elimination::new(matrix.size(), &all);
+        let reduced = elimination.reduce_matrix(&matrix);
+        let unknowns: Vec<_> =
+            elimination.free().iter().map(|&entity| Unknown { entity, component: 0 }).collect();
+        let analysis = solver.analyse(&reduced, &Structure::new(&unknowns, mesh.nodes()))?;
+        let factorization = analysis.factorize(reduced)?;
+        Ok(Self { mesh, films, prescribed, matrix, elimination, factorization })
+    }
+
+    /// Solves one load case.
+    pub fn solve(&self, loads: &ThermalLoads<'_>) -> Result<SteadyTemperature, ThermalError> {
+        check_names("temperature", self.prescribed.keys(), &loads.temperatures)?;
+        check_names("ambient temperature", self.films.keys(), &loads.ambient)?;
+        let mut heat = HeatBalance::default();
+        let mut load = vec![0.0; self.mesh.nodes().len()];
+
+        for (name, value) in &loads.sources {
+            let region = find_region(self.mesh, name)?;
+            let mut total = 0.0;
+            integrate_region(self.mesh, region, |point| {
+                let source = value.at("heat source", name, point.position)? * point.measure;
+                total += source;
+                point.add_to(&mut load, source);
+                Ok(())
+            })?;
+            heat.sources.insert(name.clone(), total);
+        }
+        for (name, value) in &loads.fluxes {
+            let surface = find_surface(self.mesh, name)?;
+            let mut total = 0.0;
+            integrate_surface(self.mesh, surface, |point| {
+                let flow = value.at("heat flux", name, point.position)? * point.measure;
+                total += flow;
+                point.add_to(&mut load, flow);
+                Ok(())
+            })?;
+            heat.fluxes.insert(name.clone(), total);
+        }
+        for (name, value) in &loads.ambient {
+            let (surface, film) = self.films[name];
+            integrate_surface(self.mesh, surface, |point| {
+                let ambient = value.temperature_at("ambient temperature", name, point.position)?;
+                point.add_to(&mut load, film * ambient * point.measure);
+                Ok(())
+            })?;
+        }
+
+        let (values, owners) = self.prescribed_values(loads)?;
+        let reduced = self.elimination.reduce_load(&self.matrix, &load, &values);
+        let solution = self.factorization.solve(&reduced)?;
+        let temperature = self.elimination.expand(&solution.values, &values);
+
+        heat.prescribed = self.prescribed.keys().map(|name| (name.clone(), 0.0)).collect();
+        let reactions = self.elimination.reactions(&self.matrix, &load, &temperature);
+        for (owner, reaction) in owners.iter().zip(reactions) {
+            if let Some(flow) = owner.and_then(|name| heat.prescribed.get_mut(name)) {
+                *flow += reaction;
+            }
+        }
+        for (name, value) in &loads.ambient {
+            let (surface, film) = self.films[name];
+            let mut total = 0.0;
+            integrate_surface(self.mesh, surface, |point| {
+                let ambient = value.at("ambient temperature", name, point.position)?;
+                total += film * (ambient - point.interpolate(&temperature)) * point.measure;
+                Ok(())
+            })?;
+            heat.convection.insert(name.clone(), total);
+        }
+        Ok(SteadyTemperature { values: temperature, heat, backward_error: solution.backward_error })
+    }
+
+    /// Prescribed temperature of every node, zero for free ones, and the name that prescribes it.
+    fn prescribed_values(
+        &self,
+        loads: &ThermalLoads<'_>,
+    ) -> Result<(Vec<f64>, Vec<Option<&str>>), ThermalError> {
+        let mut values = vec![0.0; self.mesh.nodes().len()];
+        let mut owners: Vec<Option<&str>> = vec![None; values.len()];
+        for (name, nodes) in &self.prescribed {
+            for &node in nodes {
+                let position = self.mesh.nodes()[node];
+                let value = loads.temperatures[name].temperature_at("temperature", name, position)?;
+                match owners[node] {
+                    None => (values[node], owners[node]) = (value, Some(name.as_str())),
+                    // Functions may differ in the last digits where they should agree.
+                    Some(first) if (values[node] - value).abs() > 1e-9 * value => {
+                        let node = self.mesh.node_tags()[node];
+                        let (first, second) = (first.into(), name.clone());
+                        return Err(ThermalError::ConflictingTemperatures { first, second, node });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok((values, owners))
+    }
+}
+
+impl Value<'_> {
+    fn at(&self, quantity: &'static str, name: &str, at: [f64; 3]) -> Result<f64, ThermalError> {
+        self.checked(quantity, name, at, f64::is_finite)
+    }
+
+    /// Absolute temperatures are positive; zero or less suggests a value in °C.
+    fn temperature_at(&self, quantity: &'static str, name: &str, at: [f64; 3]) -> Result<f64, ThermalError> {
+        self.checked(quantity, name, at, |value| value > 0.0 && value.is_finite())
+    }
+
+    fn checked(
+        &self,
+        quantity: &'static str,
+        name: &str,
+        at: [f64; 3],
+        is_valid: impl Fn(f64) -> bool,
+    ) -> Result<f64, ThermalError> {
+        let value = match self {
+            Self::Uniform(value) => *value,
+            Self::Function(function) => function(at),
+        };
+        if is_valid(value) {
+            Ok(value)
+        } else {
+            Err(ThermalError::InvalidValue { quantity, name: name.into(), value, at })
+        }
+    }
+}
+
+fn find_region<'m>(mesh: &'m Mesh, name: &str) -> Result<&'m Region, ThermalError> {
+    mesh.region(name).ok_or_else(|| ThermalError::UnknownName { kind: "region", name: name.into() })
+}
+
+fn find_surface<'m>(mesh: &'m Mesh, name: &str) -> Result<&'m Surface, ThermalError> {
+    mesh.surface(name).ok_or_else(|| ThermalError::UnknownName { kind: "surface", name: name.into() })
+}
+
+/// Nodes of a surface or node set, each once.
+fn named_nodes(mesh: &Mesh, name: &str) -> Result<Vec<usize>, ThermalError> {
+    match (mesh.surface(name), mesh.node_set(name)) {
+        (Some(_), Some(_)) => Err(ThermalError::AmbiguousName(name.into())),
+        (Some(surface), None) => {
+            let nodes: BTreeSet<_> =
+                surface.facets().iter().flat_map(|facet| mesh.face_nodes(facet.face)).collect();
+            Ok(nodes.into_iter().collect())
+        }
+        (None, Some(set)) => Ok(set.nodes().to_vec()),
+        (None, None) => Err(ThermalError::UnknownName { kind: "surface or node set", name: name.into() }),
+    }
+}
+
+/// Checks that a load case has values for exactly the names of the model.
+fn check_names<'n>(
+    quantity: &'static str,
+    model: impl Iterator<Item = &'n String>,
+    case: &BTreeMap<String, Value<'_>>,
+) -> Result<(), ThermalError> {
+    let model: BTreeSet<_> = model.collect();
+    let mismatch = |name: &String, problem| ThermalError::Mismatch { quantity, name: name.clone(), problem };
+    if let Some(name) = model.iter().find(|name| !case.contains_key(**name)) {
+        return Err(mismatch(name, "missing in the load case"));
+    }
+    match case.keys().find(|name| !model.contains(name)) {
+        Some(name) => Err(mismatch(name, "not part of the model")),
+        None => Ok(()),
+    }
+}
+
+/// Checks that every part of the mesh exchanges heat with a known temperature.
+///
+/// A part consists of elements joined by faces. A common edge or node has no area to conduct heat: the
+/// temperature it would give depends on the mesh. For the same reason, a surface holds only the parts that have a
+/// face on it, while a node set is an explicit choice and holds every part at its nodes.
+fn check_connected(
+    mesh: &Mesh,
+    films: &BTreeMap<String, (&Surface, f64)>,
+    prescribed: &BTreeSet<String>,
+) -> Result<(), ThermalError> {
+    let elements = mesh.elements();
+    // Each element points to another one of its part, and the representative to itself.
+    let mut parent: Vec<usize> = (0..elements.len()).collect();
+    fn representative(parent: &mut [usize], mut element: usize) -> usize {
+        while parent[element] != element {
+            parent[element] = parent[parent[element]];
+            element = parent[element];
+        }
+        element
+    }
+    let mut open_faces = HashMap::new();
+    for element in 0..elements.len() {
+        for local in 0..TET4_FACES.len() {
+            // The corners come first and identify the face.
+            let mut corners = [0; 3];
+            corners.iter_mut().zip(mesh.face_nodes(Face { element, local })).for_each(|(c, node)| *c = node);
+            corners.sort_unstable();
+            match open_faces.remove(&corners) {
+                None => {
+                    open_faces.insert(corners, element);
+                }
+                Some(neighbour) => {
+                    let [a, b] = [element, neighbour].map(|e| representative(&mut parent, e));
+                    parent[a] = b;
+                }
+            }
+        }
+    }
+    let mut is_held = vec![false; elements.len()];
+    let prescribed_surfaces = prescribed.iter().filter_map(|name| mesh.surface(name));
+    for facet in films.values().map(|film| film.0).chain(prescribed_surfaces).flat_map(|s| s.facets()) {
+        for face in [Some(facet.face), facet.opposite].into_iter().flatten() {
+            is_held[representative(&mut parent, face.element)] = true;
+        }
+    }
+    let mut has_temperature = vec![false; mesh.nodes().len()];
+    for set in prescribed.iter().filter_map(|name| mesh.node_set(name)) {
+        set.nodes().iter().for_each(|&node| has_temperature[node] = true);
+    }
+    for element in 0..elements.len() {
+        if elements.nodes(element).iter().any(|&node| has_temperature[node]) {
+            is_held[representative(&mut parent, element)] = true;
+        }
+    }
+    match (0..elements.len()).find(|&element| !is_held[representative(&mut parent, element)]) {
+        None => Ok(()),
+        Some(element) => {
+            let region = &mesh.regions()[mesh.element_regions()[element]];
+            Err(ThermalError::Floating(region.name().into()))
+        }
+    }
+}
+
+/// Assembles `∫ ∇N·k∇N dV + ∫ h N N dA` for volume elements `V` with faces `S`.
+fn assemble<V, S, const NV: usize, const NS: usize>(
+    mesh: &Mesh,
+    elements: &[[usize; NV]],
+    rule: &QuadratureRule<3>,
+    conductivities: &[[[f64; 3]; 3]],
+    films: &BTreeMap<String, (&Surface, f64)>,
+) -> SymmetricMatrix
+where
+    V: ReferenceElement<3, NV>,
+    S: ReferenceElement<2, NS>,
+{
+    let mut matrix = SymmetricMatrix::with_pattern(mesh.nodes().len(), elements.iter().map(|e| &e[..]));
+    let conduction = |element: usize| {
+        let x = elements[element].map(|node| mesh.nodes()[node]);
+        let k = conductivities[mesh.element_regions()[element]];
+        let mut local = [[0.0; NV]; NV];
+        for point in rule.points {
+            // The mesh excludes elements without a valid mapping.
+            let Ok(map) = map_volume::<V, NV>(&x, point.xi) else { return Ok([[f64::NAN; NV]; NV]) };
+            let volume = map.determinant * point.weight;
+            for (b, gradient) in map.gradients.iter().enumerate() {
+                let flux: [f64; 3] = std::array::from_fn(|i| dot(k[i], *gradient) * volume);
+                for a in 0..=b {
+                    local[a][b] += dot(map.gradients[a], flux);
+                }
+            }
+        }
+        Ok::<_, std::convert::Infallible>(local)
+    };
+    let Ok(()) = matrix.add(elements, conduction);
+    for (surface, film) in films.values() {
+        let faces: Vec<[usize; NS]> =
+            surface.facets().iter().map(|facet| face_array(mesh, facet.face)).collect();
+        let convection = |face: usize| {
+            let x = faces[face].map(|node| mesh.nodes()[node]);
+            let mut local = [[0.0; NS]; NS];
+            for point in TRI_7.points {
+                let shape = S::values(point.xi);
+                let weight = film * length(map_surface::<S, NS>(&x, point.xi).area_vector) * point.weight;
+                for b in 0..NS {
+                    for a in 0..=b {
+                        local[a][b] += weight * shape[a] * shape[b];
+                    }
+                }
+            }
+            Ok::<_, std::convert::Infallible>(local)
+        };
+        let Ok(()) = matrix.add(&faces, convection);
+    }
+    matrix
+}
+
+/// Point of a numerical integration.
+struct Point<'p> {
+    /// Nodes of the element or face, and their shape functions here.
+    nodes: &'p [usize],
+    shape: &'p [f64],
+    position: [f64; 3],
+    /// Volume in m³ or area in m² that belongs to the point.
+    measure: f64,
+}
+
+impl Point<'_> {
+    /// Distributes a heat flow over the nodes.
+    fn add_to(&self, load: &mut [f64], flow: f64) {
+        for (&node, shape) in self.nodes.iter().zip(self.shape) {
+            load[node] += shape * flow;
+        }
+    }
+
+    fn interpolate(&self, values: &[f64]) -> f64 {
+        self.nodes.iter().zip(self.shape).map(|(&node, shape)| shape * values[node]).sum()
+    }
+}
+
+fn integrate_region(
+    mesh: &Mesh,
+    region: &Region,
+    mut each: impl FnMut(Point<'_>) -> Result<(), ThermalError>,
+) -> Result<(), ThermalError> {
+    fn run<E: ReferenceElement<3, N>, const N: usize>(
+        mesh: &Mesh,
+        nodes: &[usize; N],
+        each: &mut impl FnMut(Point<'_>) -> Result<(), ThermalError>,
+    ) -> Result<(), ThermalError> {
+        let x = nodes.map(|node| mesh.nodes()[node]);
+        TET_14.points.iter().try_for_each(|point| {
+            let shape = E::values(point.xi);
+            // The mesh excludes elements without a valid mapping.
+            let determinant = map_volume::<E, N>(&x, point.xi).map_or(f64::NAN, |map| map.determinant);
+            let position = interpolate(&x, &shape);
+            each(Point { nodes, shape: &shape, position, measure: determinant * point.weight })
+        })
+    }
+    region.elements().iter().try_for_each(|&element| match mesh.elements() {
+        Elements::Tet4(all) => run::<Tet4, 4>(mesh, &all[element], &mut each),
+        Elements::Tet10(all) => run::<Tet10, 10>(mesh, &all[element], &mut each),
+    })
+}
+
+fn integrate_surface(
+    mesh: &Mesh,
+    surface: &Surface,
+    mut each: impl FnMut(Point<'_>) -> Result<(), ThermalError>,
+) -> Result<(), ThermalError> {
+    fn run<E: ReferenceElement<2, N>, const N: usize>(
+        mesh: &Mesh,
+        nodes: [usize; N],
+        each: &mut impl FnMut(Point<'_>) -> Result<(), ThermalError>,
+    ) -> Result<(), ThermalError> {
+        let x = nodes.map(|node| mesh.nodes()[node]);
+        TRI_7.points.iter().try_for_each(|point| {
+            let shape = E::values(point.xi);
+            let area = length(map_surface::<E, N>(&x, point.xi).area_vector) * point.weight;
+            each(Point { nodes: &nodes, shape: &shape, position: interpolate(&x, &shape), measure: area })
+        })
+    }
+    surface.facets().iter().try_for_each(|facet| match mesh.elements() {
+        Elements::Tet4(_) => run::<Tri3, 3>(mesh, face_array(mesh, facet.face), &mut each),
+        Elements::Tet10(_) => run::<Tri6, 6>(mesh, face_array(mesh, facet.face), &mut each),
+    })
+}
+
+fn face_array<const N: usize>(mesh: &Mesh, face: Face) -> [usize; N] {
+    let mut nodes = [0; N];
+    for (slot, node) in nodes.iter_mut().zip(mesh.face_nodes(face)) {
+        *slot = node;
+    }
+    nodes
+}
+
+fn interpolate<const N: usize>(x: &[[f64; 3]; N], shape: &[f64; N]) -> [f64; 3] {
+    std::array::from_fn(|i| x.iter().zip(shape).map(|(x, shape)| x[i] * shape).sum())
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn length(a: [f64; 3]) -> f64 {
+    dot(a, a).sqrt()
+}

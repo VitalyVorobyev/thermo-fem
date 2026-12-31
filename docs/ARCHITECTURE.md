@@ -86,7 +86,7 @@ Region and surface names are the only link between mesh and problem. An unknown 
    its `C3D10T` uses the linear variant, so never compare with `C3D10T`.
 5. **Supports are checked** geometrically for each connected part (joined by faces; a common edge is a hinge) before factorizing. Free rigid-body modes are reported by
    name ("free rotation about x"); a failed factorization is not a reliable test, since rounding can hide a zero pivot. Supports of a free assembly are 3-2-1 so that they add no stress.
-   For conduction, every connected part needs a prescribed temperature, convection or another link to one that has it.
+   For conduction, every part joined by faces needs a prescribed temperature, convection or an interface to a part that has it.
    As a second line of defence, the solver rejects pivots at rounding level.
 6. **Assembly is parallel and deterministic**: the same input gives bitwise equal matrices for any thread count.
    Solutions may differ in the last digits, because faer's parallel kernels sum in a different order.

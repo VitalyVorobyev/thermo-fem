@@ -3,7 +3,7 @@
 A Rust finite element library for **heat conduction** and **linear thermo-elasticity**, made for precision mechanical and
 optical assemblies: compute the temperature field, then the deformation it causes.
 
-> **Status:** early development. Meshes can be read and checked, but nothing is solved yet. See
+> **Status:** early development. The library solves steady heat conduction; thermo-elasticity is not available yet. See
 > [Capabilities](https://vitalyvorobyev.github.io/thermo-fem/capabilities.html) for the current state.
 
 ## Goals

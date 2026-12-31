@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use thermo_fem::element::{TET4_FACES, TET10_FACES};
 use thermo_fem::mesh::{Elements, MeshData, Triangles};
 
 /// Corners joined by the mid-edge nodes of a quadratic tetrahedron, in node order.
@@ -23,24 +24,99 @@ pub enum Degree {
 /// `distortion` moves each node by up to this fraction of the cell size, without leaving the faces and
 /// edges of the block; 0.15 is safe. Region `body`; surfaces `x0`, `x1`, `y0`, `y1`, `z0`, `z1`.
 pub fn block(degree: Degree, size: [f64; 3], cells: [usize; 3], distortion: f64) -> MeshData {
+    let mut random = 0_u64;
+    lattice(degree, cells, |grid| {
+        std::array::from_fn(|d| {
+            let on_boundary = grid[d] == 0 || grid[d] == cells[d];
+            let shift = if on_boundary { 0.0 } else { distortion * noise(&mut random) };
+            // Exact at both ends, so that coordinates identify the faces.
+            if grid[d] == cells[d] { size[d] } else { size[d] * (grid[d] as f64 + shift) / cells[d] as f64 }
+        })
+    })
+}
+
+/// Block like [`block`], whose cells lie between the planes at the ascending coordinates `planes[d]` across each axis.
+pub fn grid(degree: Degree, planes: [&[f64]; 3]) -> MeshData {
+    lattice(degree, planes.map(|p| p.len() - 1), |grid| std::array::from_fn(|d| planes[d][grid[d]]))
+}
+
+/// Coordinates from 0 to `length` of `cells` cells, each longer than the one before by the same factor. The last
+/// is `ratio` times as long as the first.
+pub fn graded(length: f64, cells: usize, ratio: f64) -> Vec<f64> {
+    let sizes: Vec<_> =
+        (0..cells).map(|i| ratio.powf(i as f64 / cells.saturating_sub(1).max(1) as f64)).collect();
+    let total: f64 = sizes.iter().sum();
+    let mut planes = vec![0.0];
+    let mut sum = 0.0;
+    for size in &sizes[..cells - 1] {
+        sum += size;
+        planes.push(length * sum / total);
+    }
+    planes.push(length);
+    planes
+}
+
+/// Splits the only region of a mesh into the regions `names`; the second gets the elements whose centroid (of the
+/// corners) `in_second` accepts. The faces between them become the surface `joint`.
+pub fn divide(
+    mut mesh: MeshData,
+    names: [&str; 2],
+    joint: &str,
+    in_second: impl Fn([f64; 3]) -> bool,
+) -> MeshData {
+    let (second, first): (Vec<_>, Vec<_>) = (0..mesh.elements.len())
+        .partition(|&e| in_second(centroid(&mesh.nodes, &mesh.elements.nodes(e)[..4])));
+    let corners = |e: usize, face: [usize; 3]| sorted(face.map(|c| mesh.elements.nodes(e)[c]));
+    let faces_of_second: std::collections::HashSet<_> =
+        second.iter().flat_map(|&e| TET4_FACES.map(|face| corners(e, face))).collect();
+    let common: Vec<_> = first
+        .iter()
+        .flat_map(|&e| (0..4).map(move |local| (e, local)))
+        .filter(|&(e, local)| faces_of_second.contains(&corners(e, TET4_FACES[local])))
+        .collect();
+    let triangles = match &mesh.elements {
+        Elements::Tet4(tets) => {
+            Triangles::Tri3(common.iter().map(|&(e, local)| TET4_FACES[local].map(|n| tets[e][n])).collect())
+        }
+        Elements::Tet10(tets) => {
+            Triangles::Tri6(common.iter().map(|&(e, local)| TET10_FACES[local].map(|n| tets[e][n])).collect())
+        }
+    };
+    mesh.surfaces.push((joint.to_owned(), triangles));
+    mesh.regions = names.into_iter().map(str::to_owned).zip([first, second]).collect();
+    mesh
+}
+
+/// Adds the surface `name`: the triangles of the surface `whole` whose centroid (of the corners) `select` accepts.
+///
+/// # Panics
+/// If there is no surface `whole`.
+pub fn add_part(mesh: &mut MeshData, whole: &str, name: &str, select: impl Fn([f64; 3]) -> bool) {
+    let (_, triangles) = mesh.surfaces.iter().find(|(name, _)| name == whole).expect("existing surface");
+    let part = match triangles {
+        Triangles::Tri3(all) => {
+            Triangles::Tri3(all.iter().filter(|t| select(centroid(&mesh.nodes, &t[..]))).copied().collect())
+        }
+        Triangles::Tri6(all) => {
+            Triangles::Tri6(all.iter().filter(|t| select(centroid(&mesh.nodes, &t[..3]))).copied().collect())
+        }
+    };
+    mesh.surfaces.push((name.to_owned(), part));
+}
+
+fn centroid(nodes: &[[f64; 3]], corners: &[usize]) -> [f64; 3] {
+    std::array::from_fn(|d| corners.iter().map(|&n| nodes[n][d]).sum::<f64>() / corners.len() as f64)
+}
+
+/// Block of `cells` with six tetrahedra each. `position` is called for the grid points in order, x first.
+fn lattice(degree: Degree, cells: [usize; 3], mut position: impl FnMut([usize; 3]) -> [f64; 3]) -> MeshData {
     let [nx, ny, nz] = cells;
     let index = |[i, j, k]: [usize; 3]| i + (nx + 1) * (j + (ny + 1) * k);
     let mut mesh = Corners::default();
-    let mut random = 0_u64;
     for k in 0..=nz {
         for j in 0..=ny {
             for i in 0..=nx {
-                let grid = [i, j, k];
-                mesh.nodes.push(std::array::from_fn(|d| {
-                    let on_boundary = grid[d] == 0 || grid[d] == cells[d];
-                    let shift = if on_boundary { 0.0 } else { distortion * noise(&mut random) };
-                    // Exact at both ends, so that coordinates identify the faces.
-                    if grid[d] == cells[d] {
-                        size[d]
-                    } else {
-                        size[d] * (grid[d] as f64 + shift) / cells[d] as f64
-                    }
-                }));
+                mesh.nodes.push(position([i, j, k]));
             }
         }
     }
@@ -68,13 +144,14 @@ pub fn block(degree: Degree, size: [f64; 3], cells: [usize; 3], distortion: f64)
             mesh.tets.push(tet);
         }
     }
+    let (low, high) = (mesh.nodes[0], mesh.nodes[mesh.nodes.len() - 1]);
     let groups = [
-        ("x0", 0, 0.0),
-        ("x1", 0, size[0]),
-        ("y0", 1, 0.0),
-        ("y1", 1, size[1]),
-        ("z0", 2, 0.0),
-        ("z1", 2, size[2]),
+        ("x0", 0, low[0]),
+        ("x1", 0, high[0]),
+        ("y0", 1, low[1]),
+        ("y1", 1, high[1]),
+        ("z0", 2, low[2]),
+        ("z1", 2, high[2]),
     ];
     let boundary = mesh.boundary();
     let surfaces = groups.map(|(name, axis, value)| {

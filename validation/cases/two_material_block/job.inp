@@ -1,0 +1,32 @@
+** Steady conduction in two bonded materials with a heat source in the board and convection
+** on three surfaces; all other surfaces are insulated. No temperature is prescribed:
+** convection alone fixes the level.
+*INCLUDE, INPUT=mesh.inp
+*MATERIAL, NAME=ALU
+*CONDUCTIVITY
+167.
+** Conductivities along the material axes 1, 2, 3.
+*MATERIAL, NAME=BOARD
+*CONDUCTIVITY, TYPE=ORTHO
+20., 5., 0.4
+** Material axis 1 is (0.8, 0.6, 0) and axis 2 is (-0.6, 0.8, 0): turned by 36.87 degrees about z.
+*ORIENTATION, NAME=WEAVE, SYSTEM=RECTANGULAR
+0.8, 0.6, 0., -0.6, 0.8, 0.
+*SOLID SECTION, ELSET=aluminium, MATERIAL=ALU
+*SOLID SECTION, ELSET=board, MATERIAL=BOARD, ORIENTATION=WEAVE
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+Nall, 293.15
+*STEP
+*HEAT TRANSFER, STEADY STATE
+1., 1.
+** Volumetric source in W/m3.
+*DFLUX
+board, BF, 6.E5
+** Ambient temperature in K, film coefficient in W/(m2 K).
+*FILM
+@FACES sink, F{n}, 288.15, 2500.
+@FACES top, F{n}, 308.15, 12.
+@FACES side, F{n}, 298.15, 40.
+*NODE OUTPUT
+NT
+*END STEP

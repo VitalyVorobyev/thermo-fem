@@ -42,6 +42,10 @@ CalculiX facts that affect comparisons:
 - `*NODE OUTPUT` and `*ELEMENT OUTPUT` are binary single precision; the `FILE` variants are 6-digit ASCII, and one of
   them switches the whole file.
 - `C3D10` uses the quadratic temperature for thermal strain, as we do. `C3D10T` ignores mid-edge temperatures: do not use it.
+- `*FILM` on C3D10 is integrated with 3 points per face, exact for the total heat flow but not for the film matrix. An exact
+  rule gives slightly different temperatures: 2.2e-5 in the parity norm for `two_material_block`, 0.8e-5 with elements of 4 mm instead of 6 mm.
+  With the 3-point rule in our code, 2.0e-7 remains. Stronger films (25 and 80 instead of 12 and 40 W/(m² K)) raise it to 6.5e-5, too close to the
+  tolerance to leave room for other differences.
 - The heat capacity of C3D10 is integrated with 4 points (rank 4 of 10). Transient results differ on coarse meshes; refine until
   the difference is below the tolerance.
 - CalculiX has no locking-free quadratic tetrahedron, so it is not a reference for nearly incompressible materials. Use exact solutions.

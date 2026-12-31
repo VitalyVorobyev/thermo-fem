@@ -71,9 +71,29 @@ $\sigma$ = 5.67·10⁻⁸ W/(m² K⁴). Its sides are insulated.
 
 **T4, convection.** A rectangle of 0.6 × 1.0 m, k = 52 W/(m K). The bottom is at 100 °C and the left side is insulated. The right and top sides lose heat to
 0 °C with h = 750 W/(m² K). Point E lies on the right side, 0.2 m above the bottom. The boundary condition jumps at the lower right corner, so the
-mesh needs grading towards it.
+mesh needs grading towards it. As a slab with one layer of cells, `thermo-fem` gives 18.257 °C with Tet10 and 18.291 °C with Tet4 on the finer of two graded meshes.
 
 T1 is not in this list: despite its letter, it is a plane-stress thermal stress problem.
+
+## Comparison with CalculiX
+
+### Two bonded materials with a heat source
+
+A block of 80 × 50 × 12 mm with one corner at the origin consists of aluminium for $x$ < 30 mm, with $k$ = 167 W/(m K), and a circuit board beyond.
+The board conducts 20, 5 and 0.4 W/(m K) along its material axes (0.8, 0.6, 0), (−0.6, 0.8, 0) and $z$, and produces 6·10⁵ W/m³, 18 W in total. Three
+surfaces exchange heat by convection and the others are insulated:
+
+| Surface | $h$ in W/(m² K) | $T_\infty$ in K | Heat removed in W |
+|---|---|---|---|
+| $x$ = 0 | 2500 | 288.15 | 16.351 |
+| $z$ = 12 mm, board only | 12 | 308.15 | 0.907 |
+| $y$ = 50 mm, both materials | 40 | 298.15 | 0.742 |
+
+No temperature is prescribed: convection alone fixes the level. On a mesh of 1630 Tet10 elements, CalculiX gives temperatures from 298.706 K at
+(0, 50, 12) mm to 375.848 K at (80, 0, 0) mm. The material axes are turned against the block, so a transposed orientation would change the result by 45 % of this range.
+
+`thermo-fem` differs by at most 2.2·10⁻⁵ of the range. This comes from the integration of convection: CalculiX uses three points per element face, which is not exact for the
+film matrix. The difference decreases with refinement.
 
 ## Mechanical NAFEMS cases
 
