@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 use std::f64::consts::SQRT_2;
 
+use super::radiation::Equations;
 use super::{
     Case, ConductionModel, HeatBalance, Instant, System, ThermalError, ThermalLoads, Value, add_capacity,
-    find_region, is_same_time, time_resolution,
+    find_region, integrate_surface, is_same_time, time_resolution,
 };
 use crate::assembly::SymmetricMatrix;
+use crate::constraint::Elimination;
 use crate::element::quadrature::{TET_4, TET_14};
 use crate::element::{Tet4, Tet10};
 use crate::linsolve::{Analysis, Factorization, LinearSolver};
@@ -50,6 +52,8 @@ pub struct TransientConduction<'a> {
     capacity: SymmetricMatrix,
     /// Sums of its rows: the heat in J that raises the temperature of a node by 1 K.
     nodal_capacity: Vec<f64>,
+    /// Heat flow in W out of each node by convection for each kelvin above the ambient temperature.
+    nodal_convection: Vec<f64>,
     analysis: Box<dyn Analysis>,
 }
 
@@ -103,25 +107,53 @@ fn jump_distance(time: f64, step: f64) -> f64 {
     (1e-6 * step).max(8.0 * time_resolution(time))
 }
 
-/// `r = f - K T` at one instant, with the heat flows in W except those at prescribed temperatures.
+/// Temperatures at time 0 relative to `reference`, before prescribed ones jump.
+struct Initial {
+    values: Vec<f64>,
+    reference: f64,
+}
+
+/// `r = f - K T`, plus radiation, at one instant, with the heat flows in W except those at prescribed temperatures.
 struct Flows {
     residual: Vec<f64>,
     heat: HeatBalance,
 }
 
-/// Matrix `C + diagonal * step * K` of the free unknowns, factorized, and the same for all nodes.
+/// Matrix `C + diagonal * step * K` of all nodes, and the factorization for the free ones once it is needed. With radiation, the
+/// latter contains the tangent at the temperature of some stage before.
 struct StepMatrix {
     step: f64,
     matrix: SymmetricMatrix,
-    factorization: Box<dyn Factorization>,
+    factorization: Option<Box<dyn Factorization>>,
+    /// Number of factorizations so far.
+    factorizations: usize,
+}
+
+impl StepMatrix {
+    fn factorized(
+        &mut self,
+        elimination: &Elimination,
+        analysis: &dyn Analysis,
+    ) -> Result<&dyn Factorization, ThermalError> {
+        let factorization = match self.factorization.take() {
+            Some(known) => known,
+            None => {
+                self.factorizations += 1;
+                analysis.factorize(elimination.reduce_matrix(&self.matrix))?
+            }
+        };
+        Ok(&**self.factorization.insert(factorization))
+    }
 }
 
 /// A step that was calculated but not yet accepted.
 struct Attempt<'n> {
     /// Flows at the start of the step and at each stage.
     stages: Vec<Flows>,
-    /// Temperature at the end.
+    /// Temperature at the end, relative to the reference of `case`.
     values: Vec<f64>,
+    /// The load case. With radiation, the reference follows the temperature.
+    case: Case<'n>,
     /// Names that prescribe the temperatures of the nodes.
     owners: Vec<Option<&'n str>>,
 }
@@ -136,7 +168,7 @@ impl<'a> TransientConduction<'a> {
     /// Checks the model and assembles its matrices. `capacities` holds the heat capacity per volume `ρ c` in
     /// J/(m³ K) of every region.
     ///
-    /// Unlike a steady problem, a part may have neither a prescribed temperature nor convection.
+    /// Unlike in a steady problem, nothing has to hold the temperature of a part.
     pub fn new(
         mesh: &'a Mesh,
         model: &ConductionModel,
@@ -151,9 +183,6 @@ impl<'a> TransientConduction<'a> {
             _ => Err(ThermalError::Capacity(region.name().into())),
         };
         let by_region = mesh.regions().iter().map(by_region).collect::<Result<Vec<_>, _>>()?;
-        if let Some(name) = model.emissivities.keys().next() {
-            return Err(ThermalError::TransientRadiation(name.clone()));
-        }
         let system = System::new(mesh, model)?;
         let mut capacity = system.matrix.zeroed();
         // Products of shape functions have degree 2 and 4 in straight elements.
@@ -163,7 +192,14 @@ impl<'a> TransientConduction<'a> {
         }
         let nodal_capacity = capacity.multiply(&vec![1.0; mesh.nodes().len()]);
         let analysis = system.analyse(&system.elimination.reduce_matrix(&capacity), solver)?;
-        Ok(Self { system, capacity, nodal_capacity, analysis })
+        let mut nodal_convection = vec![0.0; mesh.nodes().len()];
+        for &(surface, film) in system.films.values() {
+            integrate_surface(mesh, surface, |point| {
+                point.add_to(&mut nodal_convection, film * point.measure);
+                Ok(())
+            })?;
+        }
+        Ok(Self { system, capacity, nodal_capacity, nodal_convection, analysis })
     }
 
     /// Integrates one load case from the temperature `initial` in K, and calls `output` at time 0 and at the end
@@ -203,14 +239,15 @@ impl<'a> TransientConduction<'a> {
         let tables = loads.tables_with_ends(&ends);
         let given = loads;
         let loads = &given.with_tables(&tables);
-        let (case, initial, mut state) = self.start(&initial, given, loads, &ends)?;
-        let mut output = |state: &TransientTemperature| output(&absolute(state, case.reference));
+        let (mut case, initial, mut state) = self.start(&initial, given, loads, &ends)?;
+        let mut output =
+            |state: &TransientTemperature, case: Case<'_>| output(&absolute(state, case.reference));
 
         // Without intervals, any step size shows the state after a jump at time 0.
         let first_step = step_sizes.first().copied().unwrap_or(1.0);
         let mut flows = self.begin_interval(&mut state, case, jump_distance(0.0, first_step))?;
-        state.stored = self.stored(&state.values, &initial);
-        output(&state);
+        state.stored = self.stored(&state.values, case, &initial);
+        output(&state, case);
 
         let mut matrices: Vec<StepMatrix> = Vec::new();
         for (index, interval) in intervals.iter().enumerate() {
@@ -227,7 +264,7 @@ impl<'a> TransientConduction<'a> {
             let known = match known {
                 Some(known) => known,
                 None => {
-                    matrices.push(self.step_matrix(step, &method)?);
+                    matrices.push(self.step_matrix(step, &method));
                     matrices.len() - 1
                 }
             };
@@ -241,10 +278,11 @@ impl<'a> TransientConduction<'a> {
                     let time = start + (interval.end - start) * fraction;
                     (time, Instant::At(time))
                 };
-                let attempt = self.attempt(&state, flows, case, end, &method, &matrices[known])?;
-                flows = self.accept(&mut state, attempt, time, step, &method);
-                state.stored = self.stored(&state.values, &initial);
-                output(&state);
+                let attempt = self.attempt(&state, flows, case, end, &method, &mut matrices[known])?;
+                flows = self.accept(&mut state, &mut case, attempt, time, step, &method);
+                self.system.check_result(&state.values, case.reference, &state.heat)?;
+                state.stored = self.stored(&state.values, case, &initial);
+                output(&state, case);
             }
         }
         Ok(())
@@ -309,12 +347,13 @@ impl<'a> TransientConduction<'a> {
         let tables = loads.tables_with_ends(ends);
         let given = loads;
         let loads = &given.with_tables(&tables);
-        let (case, initial, mut state) = self.start(&initial, given, loads, ends)?;
-        let mut output = |state: &TransientTemperature| output(&absolute(state, case.reference));
+        let (mut case, initial, mut state) = self.start(&initial, given, loads, ends)?;
+        let mut output =
+            |state: &TransientTemperature, case: Case<'_>| output(&absolute(state, case.reference));
         if ends.is_empty() {
             self.begin_interval(&mut state, case, jump_distance(0.0, 1.0))?;
-            state.stored = self.stored(&state.values, &initial);
-            output(&state)?;
+            state.stored = self.stored(&state.values, case, &initial);
+            output(&state, case)?;
         }
 
         let mut statistics = StepStatistics::default();
@@ -328,14 +367,15 @@ impl<'a> TransientConduction<'a> {
             // The first step can be shorter than the interval by many orders of magnitude, and its size is not known yet.
             let distance = jump_distance(end, 1e-6 * length);
             let mut current = self.begin_interval(&mut state, case, distance)?;
-            wanted_step = wanted_step.min(self.first_step(flows.as_ref(), &current, tolerance));
+            wanted_step =
+                wanted_step.min(self.first_step(flows.as_ref(), &current, tolerance, &state.values, case));
             // Steps are `length / 2^level`, and `position` of them are done.
             let finest = f64::from(finest_level(length, start));
             let mut level = (length / wanted_step).log2().ceil().clamp(0.0, finest) as u32;
             let mut position = 0_u64;
             if start == 0.0 {
-                state.stored = self.stored(&state.values, &initial);
-                output(&state)?;
+                state.stored = self.stored(&state.values, case, &initial);
+                output(&state, case)?;
             }
             while position < 1 << level {
                 let count = (1_u64 << level) as f64;
@@ -368,20 +408,27 @@ impl<'a> TransientConduction<'a> {
                         // A factorization can take most of the memory. Keep one more, because steps often return to the
                         // size before.
                         matrices.truncate(1);
-                        statistics.factorizations += 1;
-                        self.step_matrix(step, &method)?
+                        self.step_matrix(step, &method)
                     }
                 };
                 matrices.insert(0, matrix);
-                let attempt = self.attempt(&state, current, case, instant, &method, &matrices[0])?;
-                let error = self.error(&attempt, &method, &matrices[0])?;
+                let done = matrices[0].factorizations;
+                let attempt = self.attempt(&state, current, case, instant, &method, &mut matrices[0])?;
+                statistics.factorizations += matrices[0].factorizations - done;
+                let error = self.error(&attempt, &method, &mut matrices[0])?;
                 // The error of a step grows with the third power of its size. Aim at half the tolerance.
                 let doublings = (tolerance / 2.0 / error).log2() / 3.0;
-                if error <= tolerance {
+                // An allowed error can lead below absolute zero, where a shorter step stays above it. Temperatures further below are not
+                // due to the size of the step.
+                let lowest =
+                    attempt.values.iter().copied().fold(f64::INFINITY, f64::min) + attempt.case.reference;
+                let is_too_cold = lowest <= 0.0 && lowest >= -tolerance && level < finest;
+                if error <= tolerance && !is_too_cold {
                     statistics.accepted += 1;
-                    current = self.accept(&mut state, attempt, time, step, &method);
-                    state.stored = self.stored(&state.values, &initial);
-                    output(&state)?;
+                    current = self.accept(&mut state, &mut case, attempt, time, step, &method);
+                    self.system.check_result(&state.values, case.reference, &state.heat)?;
+                    state.stored = self.stored(&state.values, case, &initial);
+                    output(&state, case)?;
                     position += 1;
                     let mut growth = doublings.floor().clamp(0.0, 3.0) as u32;
                     let allowed = step * f64::from(1 << growth);
@@ -414,7 +461,7 @@ impl<'a> TransientConduction<'a> {
         given: &ThermalLoads<'_>,
         loads: &'l ThermalLoads<'l>,
         ends: &[f64],
-    ) -> Result<(Case<'l>, Vec<f64>, TransientTemperature), ThermalError> {
+    ) -> Result<(Case<'l>, Initial, TransientTemperature), ThermalError> {
         self.system.check_names(loads)?;
         let mut start = 0.0;
         for (index, &end) in ends.iter().enumerate() {
@@ -438,10 +485,10 @@ impl<'a> TransientConduction<'a> {
         // body ends at the mean weighted with the heat capacity.
         let weighted: f64 = initial.iter().zip(&self.nodal_capacity).map(|(value, c)| value * c).sum();
         let reference = weighted / self.nodal_capacity.iter().sum::<f64>();
-        let initial: Vec<f64> = initial.iter().map(|value| value - reference).collect();
+        let values: Vec<f64> = initial.iter().map(|value| value - reference).collect();
         let heat = self.system.no_heat(loads);
-        let state = TransientTemperature { time: 0.0, values: initial.clone(), heat, stored: 0.0 };
-        Ok((Case { loads, reference, is_change: false }, initial, state))
+        let state = TransientTemperature { time: 0.0, values: values.clone(), heat, stored: 0.0 };
+        Ok((Case { loads, reference, is_change: false }, Initial { values, reference }, state))
     }
 
     /// Step size whose error meets the tolerance after the flows have jumped from `before` to `after`, infinite if they
@@ -450,11 +497,20 @@ impl<'a> TransientConduction<'a> {
     /// Each node is treated as a body of its own with the rate `λ = K_ii / C_ii`, whose temperature starts to change by
     /// `s = Δr_i / C_ii`. The leading term of the error estimate of TR-BDF2 is then `γ (1 - γ) / 6 s λ² Δt³`. If the node
     /// changes by less than the tolerance, `s / λ`, its own reaction needs no small steps.
-    fn first_step(&self, before: Option<&Flows>, after: &Flows, tolerance: f64) -> f64 {
+    /// With radiation, `K` contains its tangent at the present `temperature`.
+    fn first_step(
+        &self,
+        before: Option<&Flows>,
+        after: &Flows,
+        tolerance: f64,
+        temperature: &[f64],
+        case: Case<'_>,
+    ) -> f64 {
+        let conductance = self.system.tangent(&self.system.matrix, 1.0, temperature, case.reference);
         let mut step = f64::INFINITY;
         for &node in self.system.elimination.free() {
             let change = (after.residual[node] - before.map_or(0.0, |flows| flows.residual[node])).abs();
-            let [capacity, conductance] = [&self.capacity, &self.system.matrix].map(|m| m.diagonal(node));
+            let [capacity, conductance] = [&self.capacity, &conductance].map(|m| m.diagonal(node));
             if change > tolerance * conductance {
                 let error =
                     GAMMA * (1.0 - GAMMA) / 6.0 * change / capacity * (conductance / capacity).powi(2);
@@ -494,40 +550,67 @@ impl<'a> TransientConduction<'a> {
     ) -> Result<Flows, ThermalError> {
         self.system.add_exchange(case, time, temperature, &mut heat)?;
         let conducted = self.system.matrix.multiply(temperature);
-        Ok(Flows { residual: load.iter().zip(conducted).map(|(f, k)| f - k).collect(), heat })
+        let mut residual: Vec<f64> = load.iter().zip(conducted).map(|(f, k)| f - k).collect();
+        self.system.add_radiation(case, time, temperature, &mut residual, &mut heat.radiation)?;
+        Ok(Flows { residual, heat })
     }
 
-    fn step_matrix(&self, step: f64, method: &Method) -> Result<StepMatrix, ThermalError> {
+    fn step_matrix(&self, step: f64, method: &Method) -> StepMatrix {
         let matrix = self.capacity.plus_scaled(method.diagonal * step, &self.system.matrix);
-        let factorization = self.analysis.factorize(self.system.elimination.reduce_matrix(&matrix))?;
-        Ok(StepMatrix { step, matrix, factorization })
+        StepMatrix { step, matrix, factorization: None, factorizations: 0 }
     }
 
     /// Calculates one step from `state`, where the flows are `start`, to the time `end`.
-    fn attempt(
-        &self,
+    fn attempt<'s>(
+        &'s self,
         state: &TransientTemperature,
         start: Flows,
-        case: Case<'_>,
+        case: Case<'s>,
         end: Instant,
         method: &Method,
-        StepMatrix { step, matrix, factorization }: &StepMatrix,
-    ) -> Result<Attempt<'_>, ThermalError> {
+        matrix: &mut StepMatrix,
+    ) -> Result<Attempt<'s>, ThermalError> {
         let elimination = &self.system.elimination;
+        let step = matrix.step;
         let before = self.capacity.multiply(&state.values);
-        let mut attempt = Attempt { stages: vec![start], values: Vec::new(), owners: Vec::new() };
+        let mut attempt =
+            Attempt { stages: vec![start], values: state.values.clone(), case, owners: Vec::new() };
         for &(fraction, weights) in method.stages {
             let time = if fraction < 1.0 { Instant::At(state.time + fraction * step) } else { end };
             let (load, heat) = self.system.load(case, time)?;
-            let mut right = attempt.weighted_residuals(weights, *step);
+            let mut right = attempt.weighted_residuals(weights, step);
             for ((sum, before), f) in right.iter_mut().zip(&before).zip(&load) {
                 *sum += before + step * method.diagonal * f;
             }
             let (values, owners) = self.system.prescribed_values(case, time)?;
-            let solution = factorization.solve(&elimination.reduce_load(matrix, &right, &values))?;
-            attempt.values = elimination.expand(&solution.values, &values);
+            let load = if self.system.radiators.is_empty() {
+                let reduced = elimination.reduce_load(&matrix.matrix, &right, &values);
+                let solution = matrix.factorized(elimination, self.analysis.as_ref())?.solve(&reduced)?;
+                attempt.values = elimination.expand(&solution.values, &values);
+                load
+            } else {
+                // Start from the stage before, whose reference can be another one.
+                let shift = attempt.case.reference - case.reference;
+                let start: Vec<_> =
+                    elimination.free().iter().map(|&node| attempt.values[node] + shift).collect();
+                attempt.values = elimination.expand(&start, &values);
+                let weight = step * method.diagonal;
+                let uniform = self.nodal_capacity.iter().zip(&self.nodal_convection);
+                let uniform: Vec<_> = uniform.map(|(capacity, film)| capacity + weight * film).collect();
+                let mut stage = Equations { case, time, matrix: &matrix.matrix, load: right.into(), weight };
+                matrix.factorizations += self.system.solve_stage(
+                    &mut stage,
+                    &uniform,
+                    &mut attempt.values,
+                    &mut matrix.factorization,
+                    self.analysis.as_ref(),
+                )?;
+                attempt.case = stage.case;
+                let shift = stage.case.reference - case.reference;
+                load.iter().zip(&self.nodal_convection).map(|(load, film)| load - shift * film).collect()
+            };
             attempt.owners = owners;
-            attempt.stages.push(self.flows(case, time, &attempt.values, &load, heat)?);
+            attempt.stages.push(self.flows(attempt.case, time, &attempt.values, &load, heat)?);
         }
         Ok(attempt)
     }
@@ -540,21 +623,22 @@ impl<'a> TransientConduction<'a> {
         &self,
         attempt: &Attempt<'_>,
         method: &Method,
-        StepMatrix { step, factorization, .. }: &StepMatrix,
+        matrix: &mut StepMatrix,
     ) -> Result<f64, ThermalError> {
         let Some(weights) = method.error else { return Ok(f64::INFINITY) };
-        let difference = attempt.weighted_residuals(weights, *step);
+        let difference = attempt.weighted_residuals(weights, matrix.step);
         // Prescribed temperatures have no error.
         let free: Vec<f64> = self.system.elimination.free().iter().map(|&node| difference[node]).collect();
-        let error = factorization.solve(&free)?;
+        let error = matrix.factorized(&self.system.elimination, self.analysis.as_ref())?.solve(&free)?;
         Ok(error.values.iter().fold(0.0, |largest, error| error.abs().max(largest)))
     }
 
     /// Moves `state` to the end of a step at `time` and returns the flows there.
-    fn accept(
+    fn accept<'c>(
         &self,
         state: &mut TransientTemperature,
-        mut attempt: Attempt<'_>,
+        case: &mut Case<'c>,
+        mut attempt: Attempt<'c>,
         time: f64,
         step: f64,
         method: &Method,
@@ -563,8 +647,9 @@ impl<'a> TransientConduction<'a> {
         // with a prescribed temperature is the heat supplied there.
         let last = method.stages.last().map_or(&[][..], |stage| stage.1);
         let weights: Vec<f64> = last.iter().copied().chain([method.diagonal]).collect();
+        let shift = attempt.case.reference - case.reference;
         let change: Vec<f64> =
-            attempt.values.iter().zip(&state.values).map(|(now, before)| now - before).collect();
+            attempt.values.iter().zip(&state.values).map(|(now, before)| now - before + shift).collect();
         let explained = attempt.weighted_residuals(&weights, step);
         let warmed = self.capacity.multiply(&change);
         let supplied: Vec<f64> = warmed.iter().zip(explained).map(|(warmed, sum)| warmed - sum).collect();
@@ -574,11 +659,13 @@ impl<'a> TransientConduction<'a> {
         }
         state.time = time;
         state.values = attempt.values;
+        *case = attempt.case;
         attempt.stages.swap_remove(attempt.stages.len() - 1)
     }
 
-    fn stored(&self, temperature: &[f64], initial: &[f64]) -> f64 {
-        let change = temperature.iter().zip(initial).map(|(now, before)| now - before);
+    fn stored(&self, temperature: &[f64], case: Case<'_>, initial: &Initial) -> f64 {
+        let shift = case.reference - initial.reference;
+        let change = temperature.iter().zip(&initial.values).map(|(now, before)| now - before + shift);
         self.nodal_capacity.iter().zip(change).map(|(capacity, change)| capacity * change).sum()
     }
 }

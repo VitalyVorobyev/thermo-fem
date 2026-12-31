@@ -199,6 +199,86 @@ fn warmup_assembly() {
     }
 }
 
+/// Ceramic module with a source on a panel of aluminium that passes from sun to shadow: the surroundings of the panel warm up from 280 K to 400 K within
+/// 300 s, stay there until 1000 s, and jump to 80 K. The top of the module radiates to a room and has convection.
+///
+/// Largest deviations from CalculiX at the output times, relative to the range of the temperature at the same time, for the given steps in the five intervals.
+///
+/// CalculiX uses backward Euler, loads at the end of an increment, 4 points for the heat capacity and 3 points for each radiating face. A separate program with these rules and the
+/// same increments and extrapolation agrees with the reference to 5.1e-6, the rounding of the output. It gives the influence of each difference:
+/// - The error in time that remains in the reference is at most 5.1e-5. Backward Euler with twice the increments alone would leave 9.4e-3.
+/// - The 4 points for the capacity make 1.2e-4 after 60 s, 7e-5 after 300 s, and less later. With 2741 instead of 1619 nodes, 5.7e-5 remain at 60 s.
+/// - The 3 points for radiation and convection make 1.6e-6, because each radiating face has a nearly uniform temperature.
+///
+/// An emissivity that is wrong by 1 % changes the temperature by 2.3e-4 of the range after 60 s and by 5.5e-3 to 5.3e-2 later.
+fn orbiting_module(steps: [usize; 5]) -> [f64; 5] {
+    const CASE: &str = "orbiting_module";
+    const ENDS: [f64; 5] = [60.0, 300.0, 1000.0, 1060.0, 2000.0];
+    let mesh = read_msh(reference_path(CASE, "mesh.msh")).expect("mesh");
+    let model = ConductionModel {
+        conductivities: [("panel", 167.0), ("module", 4.0)]
+            .map(|(name, k)| (name.into(), Conductivity::isotropic(k).expect("positive")))
+            .into(),
+        film_coefficients: [("top".into(), 12.0)].into(),
+        emissivities: [("sky".into(), 0.85), ("top".into(), 0.9)].into(),
+        ..Default::default()
+    };
+    let capacities = [("panel".into(), 2700.0 * 900.0), ("module".into(), 4000.0 * 1000.0)].into();
+    let sky = [(0.0, 280.0), (300.0, 400.0), (1000.0, 400.0), (1000.0, 80.0)];
+    let loads = ThermalLoads {
+        ambient: [("top".into(), Value::Uniform(298.15))].into(),
+        surroundings: [("sky".into(), Value::Table(&sky)), ("top".into(), Value::Uniform(280.0))].into(),
+        sources: [("module".into(), Value::Uniform(1.5e6))].into(),
+        ..Default::default()
+    };
+    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let intervals: Vec<_> = ENDS.into_iter().zip(steps).map(|(end, steps)| Interval { end, steps }).collect();
+    let mut states = Vec::new();
+    problem
+        .solve(Value::Uniform(293.15), &loads, &intervals, TimeMethod::TrBdf2, |state| {
+            if ENDS.contains(&state.time) {
+                states.push(state.clone());
+            }
+        })
+        .expect("solvable");
+    assert_eq!(states.len(), ENDS.len(), "every end is met exactly");
+
+    let records = read_nodal(CASE).expect("reference");
+    assert_eq!(records.len(), ENDS.len() * mesh.nodes().len());
+    let reference: HashMap<_, _> = records
+        .iter()
+        .map(|record| ((record.time.to_bits(), record.node), record.temperature.expect("a temperature")))
+        .collect();
+    std::array::from_fn(|i| {
+        let state = &states[i];
+        let tags = mesh.node_tags().iter();
+        let expected: Vec<_> = tags.map(|&tag| reference[&(ENDS[i].to_bits(), tag)]).collect();
+        // The module fills 20 x 16 x 10 mm³. More heat passes through the panel than stays.
+        let supplied = 4.8 * ENDS[i];
+        assert!((state.heat.sources["module"] / supplied - 1.0).abs() <= 1e-10, "{:?}", state.heat);
+        assert!((state.heat.imbalance() - state.stored).abs() <= 1e-9 * supplied, "{:?}", state.heat);
+        largest_difference(&state.values, &expected) / range(&expected)
+    })
+}
+
+/// A few steps in each interval. The error of the steps is at most 4e-4 of the range here, from the changes between runs with more steps, so the limit for
+/// changing temperatures applies.
+#[test]
+fn orbiting_module_with_few_steps() {
+    let deviations = orbiting_module([10, 15, 30, 15, 15]);
+    assert!(deviations.iter().all(|&d| d <= 1e-3), "{deviations:?}");
+}
+
+/// With steps that leave an error in time of at most 2.5e-5, the sum of the differences above is 2e-4 after 60 s and 1e-4 later. In the separate program, exact integrals
+/// and the same steps give 1.6e-4, 5.9e-5, 7.0e-5, 7.9e-5 and 3.4e-5.
+#[test]
+#[ignore = "slow: 340 nonlinear steps"]
+fn orbiting_module_with_many_steps() {
+    const TOLERANCES: [f64; 5] = [2e-4, 1e-4, 1e-4, 1e-4, 1e-4];
+    let deviations = orbiting_module([40, 60, 120, 60, 60]);
+    assert!(deviations.iter().zip(TOLERANCES).all(|(&d, limit)| d <= limit), "{deviations:?}");
+}
+
 /// The mesh of `pressed_module`, and the meshes derived from it.
 struct PressedModule {
     mesh: Mesh,

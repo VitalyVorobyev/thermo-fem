@@ -254,6 +254,52 @@ fn a_radiating_problem_is_solved_and_written() {
     assert!(corrections.len() >= 3 && corrections.last().is_some_and(|&last| last < 1e-6), "{case}");
 }
 
+/// A radiating assembly that passes from sun to shadow, against CalculiX. Limits as in the parity test with many steps in `validation`.
+#[test]
+fn a_transient_problem_with_radiation_is_solved_and_written() {
+    let output = directory("orbit");
+    let problem = format!("{VALIDATION}/cases/orbiting_module/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+
+    let read = |path: &Path| thermo_fem_io::read_nodal(path).expect("nodal values");
+    let expected = read(&Path::new(VALIDATION).join("reference/orbiting_module/nodal.csv"));
+    let found: HashMap<_, _> = read(&output.join("nodal.csv"))
+        .iter()
+        .map(|r| ((r.time.to_bits(), r.node), r.temperature.expect("a temperature")))
+        .collect();
+    assert_eq!(found.len(), expected.len());
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let outputs = report["cases"]["orbit"]["outputs"].as_array().expect("outputs");
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+
+    let times = [60.0, 300.0, 1000.0, 1060.0, 2000.0];
+    assert_eq!(outputs.len(), times.len());
+    for (time, report) in times.into_iter().zip(outputs) {
+        let expected: Vec<_> = expected
+            .iter()
+            .filter(|r| r.time == time)
+            .map(|r| (r.node, r.temperature.expect("a temperature")))
+            .collect();
+        let values = expected.iter().map(|&(_, t)| t);
+        let range = values.clone().fold(f64::MIN, f64::max) - values.fold(f64::MAX, f64::min);
+        let differences = expected.iter().map(|(node, t)| (found[&(time.to_bits(), *node)] - t).abs());
+        let deviation = differences.fold(0.0, f64::max) / range;
+        println!("{time} s: {deviation:.2e} of {range:.1} K");
+        assert!(deviation <= if time == 60.0 { 2e-4 } else { 1e-4 }, "{time} s: {deviation:e}");
+
+        // The module releases 1.5e6 W/m³ in 20 x 16 x 10 mm³.
+        let heat = &report["heat"];
+        let source = 4.8 * time;
+        assert!((number(&heat["source"]["module"]) / source - 1.0).abs() < 1e-9, "{heat}");
+        let left = number(&heat["radiation"]["sky"])
+            + number(&heat["radiation"]["top"])
+            + number(&heat["convection"]["top"]);
+        assert!((source + left - number(&report["stored"])).abs() < 1e-9 * source, "{report}");
+    }
+}
+
 /// Two parts with a conductance between them, against CalculiX with a thin layer. Limit as in the parity test in `validation`.
 #[test]
 fn a_joint_with_a_conductance_is_solved_and_written() {

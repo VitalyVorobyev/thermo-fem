@@ -1,0 +1,35 @@
+# The same problem as job.inp, for `thermo-fem solve`.
+format = 1
+mesh = "../../reference/orbiting_module/mesh.msh"
+
+[materials.aluminium]
+conductivity = 167.0
+density = 2700.0
+specific_heat = 900.0
+[materials.ceramic]
+conductivity = 4.0
+density = 4000.0
+specific_heat = 1000.0
+
+[regions]
+panel = { material = "aluminium" }
+module = { material = "ceramic" }
+
+[convection]
+top = 12.0
+
+[radiation]
+sky = 0.85
+top = 0.9
+
+[transient]
+initial = "20 °C"
+output_times = [60.0, 300.0, 1000.0, 1060.0, 2000.0]
+# For each step. The errors of several hundred steps add up, and their sum must be small compared with 1e-4 of the range of 9 K.
+tolerance = 1e-5
+
+[cases.orbit]
+ambient = { top = "25 °C" }
+# The surroundings of the panel warm up, stay hot, and become cold at once.
+surroundings = { sky = [[0.0, 280.0], [300.0, 400.0], [1000.0, 400.0], [1000.0, 80.0]], top = 280.0 }
+source = { module = 1.5e6 }

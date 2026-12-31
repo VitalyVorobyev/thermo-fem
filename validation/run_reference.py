@@ -13,8 +13,8 @@ Each case directory holds `mesh.geo` and `job.inp`. In `job.inp`:
 CalculiX integrates heat conduction with backward Euler, whose error is proportional to the
 increment. A case with @INCREMENTS is therefore solved twice, with n and 2n increments in every
 step, and the reference is the extrapolation 2 T(2n) - T(n), which removes this error to first
-order. This requires that the solution depends linearly on the loads and that they change
-abruptly only between steps.
+order. This requires that the loads are smooth within steps and change abruptly only between
+them.
 
 Without --update, CalculiX solves on the committed mesh and the result is compared with
 the committed values. With it, the case is meshed again and the reference (mesh.msh and
