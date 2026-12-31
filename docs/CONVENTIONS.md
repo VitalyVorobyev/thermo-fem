@@ -46,7 +46,8 @@ dedicated test. Gmsh `.inp` export already uses CalculiX order.
 - Voigt order **xx, yy, zz, yz, xz, xy** with **engineering** shear strain `γ = 2ε`. CalculiX `.frd` and VTK list shear as
   xy, yz, xz: reorder at the boundary.
 - Orthotropic data are given in material axes. The orientation matrix `R` has the material axes as **columns** in
-  global coordinates: `v_global = R v_material`.
+  global coordinates: `v_global = R v_material`. Entries may be rounded to six decimals; larger deviations from a
+  rotation are rejected.
 - Poisson ratio `ν_ij` is contraction along `j` under stress along `i`, so `ν_ij / E_i = ν_ji / E_j`.
 
 ## Degrees of freedom
