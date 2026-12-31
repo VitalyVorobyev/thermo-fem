@@ -1,0 +1,22 @@
+# The same problem as job.inp, for thermo-fem.
+format = 1
+mesh = "../../reference/two_material_block/mesh.msh"
+
+[materials.aluminium]
+conductivity = 167.0
+
+[materials.board]
+conductivity = [20.0, 5.0, 0.4]
+
+[regions]
+aluminium = { material = "aluminium" }
+board = { material = "board", axes = [[0.8, 0.6, 0.0], [-0.6, 0.8, 0.0], [0.0, 0.0, 1.0]] }
+
+[convection]
+sink = 2500.0
+top = 12.0
+side = 40.0
+
+[cases.operation]
+ambient = { sink = "15 °C", top = "35 °C", side = "25 °C" }
+source = { board = 6e5 }

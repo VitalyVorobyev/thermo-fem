@@ -17,3 +17,10 @@ workspace = true
 name = "thermo-fem"
 path = "src/main.rs"
 doc = false # same name as the library, whose documentation it would overwrite
+
+[dependencies]
+thermo-fem.workspace = true
+thermo-fem-io.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
