@@ -1,7 +1,8 @@
 //! Command-line interface for `thermo-fem`.
 
 use std::error::Error;
-use std::io::Write;
+use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -25,12 +26,12 @@ Solves steady heat conduction for every load case of a problem file.
 Results: <case>.vtu for each load case and report.json. Files of the same name are replaced.";
 
 fn main() -> ExitCode {
-    let arguments: Vec<_> = std::env::args().skip(1).collect();
-    let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
-    let result = match arguments[..] {
-        ["--help" | "-h", ..] => print(USAGE),
-        ["--version" | "-V", ..] => print(concat!("thermo-fem ", env!("CARGO_PKG_VERSION"))),
-        ["solve", problem, ref options @ ..] if !problem.starts_with("--") => solve(problem, options),
+    // Paths need not be valid UTF-8, options are.
+    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let result = match arguments.first().and_then(|first| first.to_str()) {
+        Some("--help" | "-h") => print(USAGE),
+        Some("--version" | "-V") => print(concat!("thermo-fem ", env!("CARGO_PKG_VERSION"))),
+        Some("solve") => solve(&arguments[1..]),
         _ => Err(USAGE.into()),
     };
     match result {
@@ -42,41 +43,47 @@ fn main() -> ExitCode {
     }
 }
 
-/// Prints a line. Unlike `println!`, it does not panic if the reader of a pipe has gone.
+/// Prints a line. A reader who does not want the rest, such as `head`, is no error.
 fn print(line: &str) -> Result<(), Box<dyn Error>> {
-    Ok(writeln!(std::io::stdout(), "{line}")?)
+    match writeln!(std::io::stdout(), "{line}") {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
-fn solve(problem: &str, mut options: &[&str]) -> Result<(), Box<dyn Error>> {
+fn is_option(argument: &OsStr) -> bool {
+    argument.as_encoded_bytes().starts_with(b"--")
+}
+
+fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
+    let mut arguments = arguments.iter();
+    let path = match arguments.next() {
+        Some(path) if !is_option(path) => Path::new(path),
+        _ => return Err(USAGE.into()),
+    };
     let mut output = PathBuf::from("results");
     let mut csv = false;
-    loop {
-        options = match options {
-            [] => break,
-            ["--csv", rest @ ..] => {
-                csv = true;
-                rest
-            }
-            ["--output", directory, rest @ ..] => {
-                output = directory.into();
-                rest
-            }
-            ["--output"] => return Err("--output needs a directory".into()),
-            [other, ..] => return Err(format!("unknown option {other}\n\n{USAGE}").into()),
-        };
+    while let Some(option) = arguments.next() {
+        match option.to_str() {
+            Some("--csv") => csv = true,
+            Some("--output") => match arguments.next() {
+                Some(directory) if !is_option(directory) => output = directory.into(),
+                _ => return Err("--output needs a directory".into()),
+            },
+            _ => return Err(format!("unknown option {}\n\n{USAGE}", option.display()).into()),
+        }
     }
 
-    let path = problem;
     let problem = read_problem(path).map_err(|error| match error {
         // This one names the file itself.
         ProblemError::Io { .. } => error.to_string(),
-        _ => format!("{path}: {error}"),
+        _ => format!("{}: {error}", path.display()),
     })?;
     let mesh = read_msh(&problem.mesh).map_err(|error| match error {
         MshError::Io { .. } => error.to_string(),
         _ => format!("{}: {error}", problem.mesh.display()),
     })?;
-    problem.check_names(&mesh).map_err(|error| format!("{path}: {error}"))?;
+    problem.check_names(&mesh).map_err(|error| format!("{}: {error}", path.display()))?;
     let conduction = SteadyConduction::new(&mesh, &problem.model, &SparseCholesky)?;
     let mut results = Vec::new();
     for (name, loads) in &problem.cases {
@@ -97,9 +104,6 @@ fn write(
     for (name, result) in results {
         let temperature = Field { name: "T", values: FieldValues::Scalar(&result.values) };
         write_vtu(output.join(format!("{name}.vtu")), mesh, &[temperature], &[])?;
-        let [low, high] =
-            [f64::min, f64::max].map(|f| result.values.iter().copied().reduce(f).unwrap_or(f64::NAN));
-        print(&format!("{name}: {low:.3} to {high:.3} K"))?;
     }
     if csv {
         let records = results.iter().flat_map(|(name, result)| {
@@ -117,5 +121,11 @@ fn write(
         write_nodal(output.join("nodal.csv"), &records.collect::<Vec<_>>())?;
     }
     write_report(output.join("report.json"), mesh, "sparse Cholesky", results)?;
+    // Last, so that all files exist whatever happens to the messages.
+    for (name, result) in results {
+        let [low, high] =
+            [f64::min, f64::max].map(|f| result.values.iter().copied().reduce(f).unwrap_or(f64::NAN));
+        print(&format!("{name}: {low:.3} to {high:.3} K"))?;
+    }
     print(&format!("results written to {}", output.display()))
 }

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const VALIDATION: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../validation");
 
@@ -57,6 +57,39 @@ fn a_problem_is_solved_and_written() {
     assert!(number(&case["backward_error"]) < 1e-14);
 }
 
+/// Reading only the first lines of the messages, as `head` does, must not cost any results.
+#[test]
+fn results_do_not_depend_on_a_reader_of_the_messages() {
+    let output = directory("pipe");
+    let problem = format!("{VALIDATION}/cases/two_material_block/problem.toml");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thermo-fem"))
+        .args(["solve", &problem, "--csv", "--output"])
+        .arg(&output)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the program starts");
+    drop(child.stdout.take());
+    assert!(child.wait().expect("the program ends").success());
+    for file in ["operation.vtu", "nodal.csv", "report.json"] {
+        assert!(output.join(file).exists(), "{file}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn file_names_need_not_be_utf_8() {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.toml");
+    let result = Command::new(env!("CARGO_BIN_EXE_thermo-fem"))
+        .arg("solve")
+        .arg(name)
+        .output()
+        .expect("the program starts");
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{message}");
+    assert!(message.starts_with("cannot read caf"), "{message}");
+}
+
 #[test]
 fn errors_are_reported_without_a_result() {
     let output = directory("errors");
@@ -68,7 +101,8 @@ fn errors_are_reported_without_a_result() {
         (&["solve"], "usage"),
         (&["melt", &valid], "usage"),
         (&["solve", &valid, "--fast"], "--fast"),
-        (&["solve", &valid, "--output"], "--output"),
+        (&["solve", &valid, "--output"], "--output needs a directory"),
+        (&["solve", &valid, "--output", "--csv"], "--output needs a directory"),
         (&["solve", &missing, "--output", output_text], "missing.toml"),
     ] {
         let result = run(arguments);

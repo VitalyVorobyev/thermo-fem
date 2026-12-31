@@ -108,6 +108,9 @@ fn values_that_cannot_be_used_are_located() {
         ("conductivity = 167", "conductivity = 0", "materials.metal.conductivity: "),
         ("[20.0, 5.0, 0.4]", "[20.0, nan, 0.4]", "materials.board.conductivity: "),
         ("[0.8, 0.6, 0.0]", "[0.8, 0.8, 0.0]", "regions.board.axes: "),
+        ("[0.0, 0.0, 1.0]]", "[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]", "regions.board.axes: "),
+        ("[0.8, 0.6, 0.0]", "[0.8, 0.6, 0.0, 5.0]", "regions.board.axes: "),
+        ("[0.8, 0.6, 0.0]", "[0.8, 0.6]", "regions.board.axes: "),
         ("cover = { material = \"metal\" }", "cover = { material = \"wood\" }", "regions.cover.material: "),
         ("material = \"board\"", "material = \"metal\"", "materials.board: "),
         ("sink = 2500.0", "sink = -1.0", "convection.sink: "),
@@ -135,8 +138,8 @@ fn values_that_cannot_be_used_are_located() {
     assert!(message.contains("cases"), "{message}");
 }
 
-/// One element with the region `body`, the surfaces `base` and `side`, and the node set `tip`.
-fn mesh() -> Mesh {
+/// One element with the region `body`, the surfaces `base` and `side`, and a node set.
+fn mesh(node_set: &str) -> Mesh {
     Mesh::new(MeshData {
         nodes: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         node_tags: vec![1, 2, 3, 4],
@@ -147,7 +150,7 @@ fn mesh() -> Mesh {
             ("base".into(), Triangles::Tri3(vec![[0, 1, 2]])),
             ("side".into(), Triangles::Tri3(vec![[0, 1, 3]])),
         ],
-        node_sets: vec![("tip".into(), vec![3])],
+        node_sets: vec![(node_set.into(), vec![3])],
     })
     .expect("valid mesh")
 }
@@ -161,7 +164,7 @@ fn names_are_those_of_the_mesh() {
         );
         parse_problem(&text).expect("valid")
     };
-    let check = |unused, region, load| match problem(unused, region, load).check_names(&mesh()) {
+    let check = |unused, region, load| match problem(unused, region, load).check_names(&mesh("tip")) {
         Ok(()) => String::new(),
         Err(error) => error.to_string(),
     };
@@ -180,9 +183,24 @@ fn names_are_those_of_the_mesh() {
         "unused: the mesh has no surface or node set `x`"
     );
 
+    // A flux applies to the surface only, so the node set of this name would go unnoticed.
+    let text = VALID.replace("[\"joint\"]", "[]").replace("temperature = { base = 293.15 }", "");
+    let text = &text[..text.find("[cases.cold]").expect("a case")];
+    let text = text.replace("top = -100.0", "side = -100.0").replace("sink", "base");
+    let text = text
+        .replace("housing = { material = \"metal\" }\ncover", "body")
+        .replace("source = { board = 6e5 }", "");
+    let mut flux = parse_problem(&text).expect("valid");
+    flux.model.conductivities.remove("board");
+    assert!(
+        flux.check_names(&mesh("base")).is_err_and(|e| e.to_string().contains("surface and of a node set"))
+    );
+    let message = flux.check_names(&mesh("side")).expect_err("two groups `side`").to_string();
+    assert_eq!(message, "cases.warm.flux: `side` is the name of a surface and of a node set");
+
     let mut two = problem("'side', 'tip'", "body", "base");
     two.model.conductivities.clear();
-    let message = two.check_names(&mesh()).expect_err("no material").to_string();
+    let message = two.check_names(&mesh("tip")).expect_err("no material").to_string();
     assert!(message.contains("region `body`"), "{message}");
 }
 

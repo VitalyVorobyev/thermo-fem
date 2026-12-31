@@ -86,6 +86,14 @@ pub enum ProblemError {
         /// Name in the mesh.
         name: String,
     },
+    /// A name in the problem that stands for two groups of the mesh.
+    #[error("{at}: `{name}` is the name of a surface and of a node set")]
+    AmbiguousName {
+        /// Keys leading to the name.
+        at: String,
+        /// Name in the problem.
+        name: String,
+    },
     /// A name in the problem that the mesh does not have.
     #[error("{at}: the mesh has no {kind} `{name}`")]
     UnknownName {
@@ -139,7 +147,8 @@ enum PrincipalValues {
 #[serde(deny_unknown_fields)]
 struct RegionEntry {
     material: String,
-    axes: Option<[[f64; 3]; 3]>,
+    /// Not an array, because the TOML reader would drop surplus entries without an error.
+    axes: Option<Vec<Vec<f64>>>,
 }
 
 #[derive(Deserialize)]
@@ -274,6 +283,9 @@ impl Problem {
                 let kind = if surface_only { "surface" } else { "surface or node set" };
                 return Err(unknown(&at, kind, name));
             }
+            if at != "unused" && mesh.surface(name).is_some() && mesh.node_set(name).is_some() {
+                return Err(ProblemError::AmbiguousName { at, name: name.into() });
+            }
         }
         let is_free =
             |name: &str| !used.contains_key(name) && !self.unused.iter().any(|unused| unused == name);
@@ -311,16 +323,17 @@ fn invalid(at: impl Into<String>, problem: impl Into<String>) -> ProblemError {
 }
 
 fn conductivity(name: &str, region: &RegionEntry, material: &Material) -> Result<Conductivity, ProblemError> {
-    let orientation = match region.axes {
+    let orientation = match &region.axes {
         None => Orientation::GLOBAL,
-        // The file lists the axes one after another; they are the columns of the matrix.
         Some(axes) => {
-            Orientation::from_matrix([0, 1, 2].map(|i| axes.map(|axis| axis[i]))).map_err(|_| {
-                invalid(
-                    format!("regions.{name}.axes"),
-                    "the axes must be perpendicular unit vectors, right-handed",
-                )
-            })?
+            let error = |problem| invalid(format!("regions.{name}.axes"), problem);
+            let axes: Vec<[f64; 3]> =
+                axes.iter().filter_map(|axis| axis.as_slice().try_into().ok()).collect();
+            let axes: [[f64; 3]; 3] =
+                axes.try_into().map_err(|_| error("expected three axes with three components each"))?;
+            // The file lists the axes one after another; they are the columns of the matrix.
+            Orientation::from_matrix([0, 1, 2].map(|i| axes.map(|axis| axis[i])))
+                .map_err(|_| error("the axes must be perpendicular unit vectors, right-handed"))?
         }
     };
     match material.conductivity {
