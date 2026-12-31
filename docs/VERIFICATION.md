@@ -29,7 +29,7 @@ Pointwise relative error is never used: it is meaningless near zero.
 |---|---|---|
 | `just test` | Unit, patch, small convergence and parity against committed data; under a minute | Every commit |
 | `just test-full` | Adds `#[ignore = "slow: ..."]` tests | Before a PR; CI |
-| `just parity` | Re-runs Gmsh and CalculiX, compares with committed data | When cases change; CI |
+| `just parity` | Re-runs Gmsh and CalculiX, compares with committed data; reads VTU output back with `meshio` | When cases or output change; CI |
 
 ## Reference data
 

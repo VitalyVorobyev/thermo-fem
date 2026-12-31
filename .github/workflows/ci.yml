@@ -49,6 +49,11 @@ jobs:
           locked: true
       - run: pixi run python run_reference.py
         working-directory: validation
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run -p validation --example write_vtu validation/out/vtu
+      - run: pixi run python check_vtu.py out/vtu
+        working-directory: validation
 
   book:
     runs-on: ubuntu-latest

@@ -57,8 +57,13 @@ book:
 book-serve:
     mdbook serve book --open
 
-# Re-run CalculiX and compare with the committed references (all cases by default)
-parity *cases:
+# Read VTU output back with meshio
+vtu:
+    cargo run -q -p validation --example write_vtu validation/out/vtu
+    cd validation && pixi run -q python check_vtu.py out/vtu
+
+# Re-run CalculiX and compare with the committed references (all cases by default), and check VTU output
+parity *cases: vtu
     cd validation && pixi run -q python run_reference.py {{cases}}
 
 # Regenerate committed reference data for the given cases

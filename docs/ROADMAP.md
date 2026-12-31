@@ -11,14 +11,15 @@ documentation.
 Mesh with named regions, surfaces and node sets; Tet4, Tet10, Tri3, Tri6; quadrature; `.msh` 4.1 reader (ASCII and
 binary); VTU writer; nodal result format.
 
-Design notes: check whether `mshio` handles current files before writing a parser (last released 2020, old `nom`).
-
-- [ ] Quadrature integrates every monomial up to its stated degree; all weights positive
-- [ ] Volume, surface areas and outward normals exact on a straight-sided mesh; curved Tet10 sphere volume converges
-- [ ] Shape functions: partition of unity, nodal interpolation, gradients against finite differences
-- [ ] Tet10 node order: `.msh` of `free_gradient_block` agrees with node coordinates; swapped order is caught by a test
-- [ ] VTU read back by `meshio` (in the pixi environment) with correct Tet10 geometry
-- [ ] Malformed files give errors naming the line or section, never a panic
+- [x] Quadrature integrates every monomial up to its stated degree; all weights positive. *Within 1e-14 relative; degrees 1, 2, 5*
+- [x] Volume, surface areas and outward normals exact on a straight-sided mesh; curved Tet10 sphere volume converges.
+      *Within 1e-12 relative; sphere order 3.99 (theory 4), error 4.2e-6 with 32768 elements*
+- [x] Shape functions: partition of unity, nodal interpolation, gradients against finite differences. *Within 1e-12*
+- [x] Tet10 node order: `.msh` of `free_gradient_block` agrees with node coordinates; swapped order is caught by a test.
+      *Within 1e-12 m; a swap in any single element is rejected*
+- [x] VTU read back by `meshio` (in the pixi environment) with correct Tet10 geometry. *Coordinates, connectivity and fields
+      identical; curved volume within 1e-12*
+- [x] Malformed files give errors naming the line or section, never a panic. *Every truncation and 10 values at every byte*
 
 ## 2. Steady heat conduction
 
