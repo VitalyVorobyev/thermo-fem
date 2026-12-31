@@ -16,3 +16,4 @@ workspace = true
 [[bin]]
 name = "thermo-fem"
 path = "src/main.rs"
+doc = false # same name as the library, whose documentation it would overwrite
