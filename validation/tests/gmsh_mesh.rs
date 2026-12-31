@@ -1,7 +1,7 @@
 //! Reads the committed Gmsh mesh of the freely expanding block (100 x 20 x 20 mm, Tet10).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use thermo_fem::mesh::{Elements, Mesh, MeshError};
 use thermo_fem_io::{MshError, parse_msh, read_msh};
@@ -13,6 +13,10 @@ const EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [0, 2], [0, 3], [1, 3], [2, 3]];
 
 fn mesh() -> Mesh {
     read_msh(reference_path(CASE, "mesh.msh")).expect("reference mesh")
+}
+
+fn data_path(file: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(file)
 }
 
 fn quadratic(mesh: &Mesh) -> &[[usize; 10]] {
@@ -99,12 +103,45 @@ fn swapped_mid_edge_nodes_are_rejected_in_every_element() {
     }
 }
 
+/// Two volumes in one region, two geometric surfaces in each named surface, one of them between the
+/// regions, a named curve of two pieces, and parametric coordinates in the file.
+#[test]
+fn groups_can_span_several_geometric_entities() {
+    let mesh = read_msh(data_path("two_parts.msh")).expect("valid file");
+    let close = |actual: f64, expected: f64| {
+        assert!((actual - expected).abs() <= 1e-12, "{actual:e} is not {expected:e}");
+    };
+    for (name, volume, [low, high]) in [("base", 2.0, [0.0, 1.0]), ("cover", 1.0, [1.0, 1.5])] {
+        let region = mesh.region(name).expect("region");
+        close(mesh.volume(region), volume);
+        // The volume alone would not show elements assigned to the wrong region.
+        for &n in region.elements().iter().flat_map(|&e| mesh.elements().nodes(e)) {
+            let z = mesh.nodes()[n][2];
+            assert!(z >= low - 1e-12 && z <= high + 1e-12, "{name}: node at z = {z}");
+        }
+    }
+    for (name, normal, internal) in [("bottom", -2.0, false), ("joint", 2.0, true)] {
+        let surface = mesh.surface(name).expect("surface");
+        close(mesh.area(surface), 2.0);
+        // The base comes first in the file, so the normal of the joint points up into the cover.
+        for (component, expected) in
+            mesh.area_vector(surface).expect("two sides").into_iter().zip([0.0, 0.0, normal])
+        {
+            close(component, expected);
+        }
+        assert!(surface.facets().iter().all(|f| f.opposite.is_some() == internal));
+    }
+    let on_edge = |n: &usize| mesh.nodes()[*n][1].abs() < 1e-12 && mesh.nodes()[*n][2].abs() < 1e-12;
+    let mut edge = mesh.node_set("edge").expect("node set").nodes().to_vec();
+    edge.sort_unstable();
+    assert_eq!(edge, (0..mesh.nodes().len()).filter(on_edge).collect::<Vec<_>>());
+}
+
 /// `free_gradient_block_binary.msh` is the reference mesh converted by Gmsh itself:
 /// `gmsh mesh.msh -save -bin -format msh41`.
 #[test]
 fn binary_and_ascii_files_give_the_same_mesh() {
-    let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/free_gradient_block_binary.msh");
-    let binary = read_msh(binary).expect("binary mesh");
+    let binary = read_msh(data_path("free_gradient_block_binary.msh")).expect("binary mesh");
     let ascii = mesh();
     assert_eq!(binary.node_tags(), ascii.node_tags());
     assert_eq!(binary, ascii);

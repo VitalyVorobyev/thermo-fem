@@ -75,6 +75,22 @@ pub enum MshError {
         /// Tag of the geometric volume.
         volume: i32,
     },
+    /// A volume or surface with a physical group has no elements, so part of the group is missing.
+    #[error("{kind} {tag} belongs to a physical group but has no elements; meshing it may have failed")]
+    NoElements {
+        /// "surface" or "volume".
+        kind: &'static str,
+        /// Tag of the geometric entity.
+        tag: i32,
+    },
+    /// There are elements on a geometric entity that `$Entities` does not list, so their groups are unknown.
+    #[error("the file has elements on {kind} {tag}, but does not list it")]
+    UnknownEntity {
+        /// "point", "curve", "surface" or "volume".
+        kind: &'static str,
+        /// Tag of the geometric entity.
+        tag: i32,
+    },
     /// An element uses a node that is not in the file.
     #[error("element {element} uses node {node}, which is not defined")]
     UnknownNode {
@@ -124,6 +140,15 @@ fn assemble(contents: Contents) -> Result<MeshData, MshError> {
     let (tags, coordinates) = contents.nodes.ok_or(MshError::MissingSection("Nodes"))?;
     let blocks = contents.elements.ok_or(MshError::MissingSection("Elements"))?;
 
+    let volumes: Vec<_> = blocks.iter().filter(|b| b.dim == 3 && !b.tags.is_empty()).collect();
+    if volumes.is_empty() {
+        return Err(MeshError::NoElements.into());
+    }
+    if let Some(block) = blocks.iter().find(|b| !entities.contains_key(&(b.dim, b.entity))) {
+        return Err(MshError::UnknownEntity { kind: KINDS[block.dim], tag: block.entity });
+    }
+    let meshed: HashSet<_> =
+        blocks.iter().filter(|b| !b.tags.is_empty()).map(|b| (b.dim, b.entity)).collect();
     for ((dim, entity), groups) in &entities {
         if let Some(&tag) = groups.iter().find(|&&tag| !names.iter().any(|n| (n.dim, n.tag) == (*dim, tag))) {
             return Err(MshError::UnnamedGroup { kind: KINDS[*dim], tag });
@@ -131,13 +156,16 @@ fn assemble(contents: Contents) -> Result<MeshData, MshError> {
         if *dim == 3 && groups.is_empty() {
             return Err(MshError::NoRegion { volume: *entity });
         }
+        // Curves can have no elements for a good reason: those at the poles of a sphere have no length.
+        if *dim >= 2 && !groups.is_empty() && !meshed.contains(&(*dim, *entity)) {
+            return Err(MshError::NoElements { kind: KINDS[*dim], tag: *entity });
+        }
     }
     let in_group = |block: &ElementBlock, dim: usize, tag: i32| {
         block.dim == dim && entities.get(&(dim, block.entity)).is_some_and(|groups| groups.contains(&tag))
     };
 
     // Keep the nodes of the volume elements, in file order.
-    let volumes: Vec<_> = blocks.iter().filter(|b| b.dim == 3 && !b.tags.is_empty()).collect();
     let used: HashSet<u64> = volumes.iter().flat_map(|b| &b.nodes).copied().collect();
     let kept = || tags.iter().zip(&coordinates).filter(|(tag, _)| used.contains(tag));
     let node_tags: Vec<u64> = kept().map(|(&tag, _)| tag).collect();
@@ -149,15 +177,10 @@ fn assemble(contents: Contents) -> Result<MeshData, MshError> {
         names.iter().filter(|n| n.dim == 3).map(|n| (n.name.clone(), Vec::new())).collect();
     for block in &volumes {
         let elements = element_tags.len()..element_tags.len() + block.tags.len();
-        let mut has_region = false;
         for (group, region) in names.iter().filter(|n| n.dim == 3).zip(&mut regions) {
             if in_group(block, 3, group.tag) {
                 region.1.extend(elements.clone());
-                has_region = true;
             }
-        }
-        if !has_region {
-            return Err(MshError::NoRegion { volume: block.entity });
         }
         element_tags.extend(&block.tags);
         for (&element, tags) in block.tags.iter().zip(block.nodes.chunks_exact(block.shape.node_count())) {

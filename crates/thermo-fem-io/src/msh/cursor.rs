@@ -14,6 +14,8 @@ pub(super) struct Cursor<'a> {
     position: usize,
     /// Start of the line last returned by `line`.
     line_start: usize,
+    /// Start of the number read last.
+    value_start: usize,
     pub encoding: Encoding,
     /// Current section, for error messages.
     pub section: String,
@@ -21,7 +23,14 @@ pub(super) struct Cursor<'a> {
 
 impl<'a> Cursor<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0, line_start: 0, encoding: Encoding::Ascii, section: "MeshFormat".into() }
+        Self {
+            bytes,
+            position: 0,
+            line_start: 0,
+            value_start: 0,
+            encoding: Encoding::Ascii,
+            section: "MeshFormat".into(),
+        }
     }
 
     /// Error at the current position.
@@ -32,6 +41,11 @@ impl<'a> Cursor<'a> {
     /// Error in the line last returned by `line`.
     pub fn line_error(&self, problem: impl Into<String>) -> MshError {
         self.error_at(self.line_start, problem)
+    }
+
+    /// Error in the number read last.
+    pub fn value_error(&self, problem: impl Into<String>) -> MshError {
+        self.error_at(self.value_start, problem)
     }
 
     pub fn position(&self) -> usize {
@@ -116,6 +130,7 @@ impl<'a> Cursor<'a> {
         self.position += self.rest().iter().take_while(blank).count();
         let rest = self.rest();
         let length = rest.iter().take_while(|b| !b.is_ascii_whitespace()).count();
+        self.value_start = self.position;
         self.position += length;
         (length > 0).then_some(&rest[..length])
     }
@@ -133,6 +148,7 @@ impl<'a> Cursor<'a> {
         let Some(&bytes) = self.rest().first_chunk::<N>() else {
             return Err(self.error(format!("expected {what}, but the file ends")));
         };
+        self.value_start = self.position;
         self.position += N;
         Ok(bytes)
     }
@@ -169,7 +185,7 @@ impl<'a> Cursor<'a> {
         let count = self.size(what)?;
         match usize::try_from(count) {
             Ok(n) if n <= self.rest().len() => Ok(n),
-            _ => Err(self.error(format!("{what} is {count}, more than the file can hold"))),
+            _ => Err(self.value_error(format!("{what} is {count}, more than the file can hold"))),
         }
     }
 }

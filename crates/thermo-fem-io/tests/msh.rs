@@ -182,8 +182,15 @@ fn errors_name_the_line_or_the_object() {
             "volume 1 belongs to no physical volume; add it to one or delete it from the geometry",
         ),
         ("1 0 0 0 1 1 1 1 4 1 1", "1 0 0 0 1 1 1 1 7 1 1", "the physical volume with tag 7 has no name"),
+        ("2 1 2 1\n4 1 2 3", "2 7 2 1\n4 1 2 3", "the file has elements on surface 7, but does not list it"),
+        (
+            "5 5 1 5\n0 1 15 1\n1 1\n0 2 15 1\n2 9\n1 1 1 1\n3 1 2\n2 1 2 1\n4 1 2 3\n",
+            "4 4 1 5\n0 1 15 1\n1 1\n0 2 15 1\n2 9\n1 1 1 1\n3 1 2\n",
+            "surface 1 belongs to a physical group but has no elements; meshing it may have failed",
+        ),
+        ("5 5 1 5\n", "4 4 1 5\n", "line 45, section $Elements: expected $EndElements"),
         // Found by the mesh checks
-        ("2 1 2 1\n4 1 2 3", "2 7 2 1\n4 1 2 3", "surface `bottom` is empty"),
+        ("1 0 0 0 1 1 0 1 -3 1 1", "1 0 0 0 1 1 0 0 1 1", "surface `bottom` is empty"),
         (
             "5 1 2 3 4\n",
             "5 2 1 3 4\n",
@@ -213,6 +220,28 @@ fn a_volume_in_two_regions_is_rejected() {
     assert_eq!(error.to_string(), "element 5 belongs to both region `other` and region `body`");
 }
 
+/// Gmsh still writes a file if it fails to mesh a volume or if only surfaces were meshed.
+#[test]
+fn volumes_without_elements_are_reported() {
+    let two = TETRAHEDRON
+        .replace("$Entities\n2 1 1 1\n", "$Entities\n2 1 1 2\n")
+        .replace("$EndEntities", "2 1 0 0 2 1 1 1 4 0\n$EndEntities");
+    assert_eq!(
+        parse_msh(two.as_bytes()).expect_err("unmeshed volume").to_string(),
+        "volume 2 belongs to a physical group but has no elements; meshing it may have failed"
+    );
+    let surface = TETRAHEDRON.replace("5 5 1 5\n", "4 4 1 5\n").replace("3 1 4 1\n5 1 2 3 4\n", "");
+    let error = parse_msh(surface.as_bytes()).expect_err("surface mesh").to_string();
+    assert_eq!(error, "mesh has no volume elements");
+}
+
+#[test]
+fn an_entity_listed_twice_is_reported() {
+    let text = TETRAHEDRON.replace("2 5 5 5 0\n", "1 5 5 5 0\n");
+    let error = parse_msh(text.as_bytes()).expect_err("repeated point").to_string();
+    assert_eq!(error, "line 14, section $Entities: point 1 is listed twice");
+}
+
 /// Gmsh leaves the elements of a volume without a physical group out of the file, so a forgotten part
 /// shows only in the list of entities.
 #[test]
@@ -231,17 +260,27 @@ fn negative_physical_tags_find_their_name() {
     assert!(parse_msh(text.as_bytes()).expect("valid file").surface("bottom").is_some());
 }
 
+/// Both for a value that is cut off and for one that is wrong, the position is where the value starts.
 #[test]
 fn binary_errors_give_the_byte() {
     let bytes = binary(false);
     let start = bytes.windows(7).position(|w| w == b"$Nodes\n").expect("section") + 7;
-    // Four sizes of the section header, then the entity dimension.
-    let position = start + 4 * 8;
-    match parse_msh(&bytes[..position + 2]) {
-        Err(MshError::Malformed { location, section, .. }) => {
-            assert_eq!((location, section.as_str()), (Location::Byte(position), "Nodes"));
+    // Four sizes of the section header, then the dimension, tag and flag of the first block.
+    let dimension = start + 4 * 8;
+    let count = dimension + 3 * 4;
+    let mut wrong_dimension = bytes.clone();
+    wrong_dimension[dimension] = 9;
+    let mut wrong_count = bytes.clone();
+    wrong_count[count + 6] = 1;
+    for (data, position) in
+        [(&bytes[..dimension + 2], dimension), (&wrong_dimension[..], dimension), (&wrong_count[..], count)]
+    {
+        match parse_msh(data) {
+            Err(MshError::Malformed { location, section, .. }) => {
+                assert_eq!((location, section.as_str()), (Location::Byte(position), "Nodes"));
+            }
+            other => panic!("unexpected {other:?}"),
         }
-        other => panic!("unexpected {other:?}"),
     }
 }
 

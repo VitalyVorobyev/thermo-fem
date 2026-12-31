@@ -23,9 +23,15 @@ Meshes consist of linear (Tet4) or quadratic (Tet10) tetrahedra, not both, with 
 | Surface | Surface for boundary conditions, on the boundary or inside the body |
 | Curve, point | Set of nodes, for example for supports |
 
-Neighbouring parts must share their nodes, which in Gmsh takes `BooleanFragments` or `Coherence`. The mesh is checked when it is read: inverted
-or folded elements, overlapping elements, unconnected nodes at the same place, unnamed or empty groups and damaged files are reported with
-their line, tag or name. Two parts that touch without any common node positions are *not* detected and stay unconnected.
+Neighbouring parts must share their nodes, which in Gmsh takes `BooleanFragments` or `Coherence`. The mesh is checked when it is read.
+Reported with their line, tag or name are:
+
+- inverted, flat or folded elements, and neighbours that overlap at a common face;
+- unconnected nodes at the same place;
+- volumes without a physical group or without elements, and unnamed or empty groups;
+- damaged files.
+
+Two parts that touch or overlap without any common node positions are *not* detected and stay unconnected.
 
 ## Verified so far
 

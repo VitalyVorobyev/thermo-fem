@@ -155,7 +155,7 @@ fn format(c: &mut Cursor) -> Result<(), MshError> {
     match c.int("the byte order mark")?.to_le_bytes() {
         [1, 0, 0, 0] => {}
         [0, 0, 0, 1] => c.encoding = Encoding::BigEndian,
-        _ => return Err(c.error("the byte order mark is not 1")),
+        _ => return Err(c.value_error("the byte order mark is not 1")),
     }
     Ok(())
 }
@@ -213,7 +213,9 @@ fn entities(c: &mut Cursor) -> Result<Entities, MshError> {
                 }
             }
             c.end_record()?;
-            entities.insert((dim, tag), groups);
+            if entities.insert((dim, tag), groups).is_some() {
+                return Err(c.error(format!("{} {tag} is listed twice", KINDS[dim])));
+            }
         }
     }
     Ok(entities)
@@ -224,7 +226,8 @@ fn block_entity(c: &mut Cursor) -> Result<(usize, i32), MshError> {
     c.begin_record();
     let dim = c.int("an entity dimension")?;
     let dim = usize::try_from(dim).ok().filter(|&d| d < KINDS.len());
-    Ok((dim.ok_or_else(|| c.error("the entity dimension is not 0 to 3"))?, c.int("an entity tag")?))
+    let dim = dim.ok_or_else(|| c.value_error("the entity dimension is not 0 to 3"))?;
+    Ok((dim, c.int("an entity tag")?))
 }
 
 /// First record of the node and element sections.
@@ -296,7 +299,7 @@ fn elements(c: &mut Cursor) -> Result<Vec<ElementBlock>, MshError> {
             )));
         };
         if shape.dim() != dim {
-            return Err(c.error(format!("{} {entity} cannot have elements of type {code}", KINDS[dim])));
+            return Err(c.value_error(format!("{} {entity} cannot have elements of type {code}", KINDS[dim])));
         }
         let elements = c.count("the number of elements")?;
         c.end_record()?;
