@@ -700,6 +700,27 @@ fn changes_at_shared_nodes_may_differ_by_rounding() {
     assert_close(response.values[4], 1.0, 1.0, "at the third node");
 }
 
+/// With all temperatures given, no equation is left that could fail, but the radiated heat has no finite value.
+#[test]
+fn infinite_heat_flows_are_an_error() {
+    let mesh = Mesh::new(one_element()).expect("valid mesh");
+    let model = ConductionModel {
+        conductivities: named([("body", isotropic(10.0))]),
+        emissivities: named([("skin", 1.0)]),
+        prescribed: names(["coat"]),
+        ..Default::default()
+    };
+    for (body, surroundings) in [(1e90, 2e90), (1e160, 1e160)] {
+        let loads = ThermalLoads {
+            temperatures: named([("coat", Value::Uniform(body))]),
+            surroundings: named([("skin", Value::Uniform(surroundings))]),
+            ..Default::default()
+        };
+        let result = solve(&mesh, &model, &loads);
+        assert!(matches!(result, Err(ThermalError::Solve(_))), "{result:?}");
+    }
+}
+
 /// Black surroundings at 300 K supply at most σ 300⁴ = 459 W/m². If more is removed, there is no steady state, although the equations continued
 /// to negative temperatures have a solution at -164 K. The same holds for convection: 300 K - 500 / 1 is no temperature.
 #[test]

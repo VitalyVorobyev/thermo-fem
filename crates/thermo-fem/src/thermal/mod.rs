@@ -245,7 +245,7 @@ pub struct SteadyTemperature {
     /// Where the heat comes from and where it goes.
     pub heat: HeatBalance,
     /// See [`crate::linsolve::Solution::backward_error`]. With radiation, the largest net heat into a node that is not prescribed, relative to
-    /// `‖K + J‖ ‖T‖` with the tangent `J` of radiation and absolute temperatures.
+    /// `‖K + J‖ ‖T‖ + ‖f‖` with the tangent `J` of radiation and absolute temperatures.
     pub backward_error: f64,
     /// Largest change of any nodal temperature in K in each step of Newton's method. Empty without radiation. Close to the
     /// solution, each entry is proportional to the square of the one before, until rounding dominates. The last corrections, which
@@ -561,7 +561,7 @@ impl<'a> SteadyConduction<'a> {
         self.system.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         temperature.iter_mut().for_each(|value| *value += case.reference);
         if !case.is_change {
-            self.system.check_absolute(&temperature)?;
+            self.system.check_result(&temperature, &heat)?;
         }
         Ok(SteadyTemperature {
             values: temperature,
@@ -858,8 +858,11 @@ impl<'a> System<'a> {
         Ok(())
     }
 
-    /// Checks that all temperatures of a steady solution are above absolute zero.
-    fn check_absolute(&self, temperature: &[f64]) -> Result<(), ThermalError> {
+    /// Checks that all temperatures of a steady solution are above absolute zero, and that no number has overflowed.
+    fn check_result(&self, temperature: &[f64], heat: &HeatBalance) -> Result<(), ThermalError> {
+        if !temperature.iter().copied().chain(heat.flows()).all(f64::is_finite) {
+            return Err(SolveError::NotFinite("the solution").into());
+        }
         let lowest = temperature.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1));
         match lowest {
             Some((node, &temperature)) if temperature <= 0.0 => {

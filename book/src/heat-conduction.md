@@ -74,11 +74,12 @@ starts again where the weakest radiating surface alone would emit all heat. Far 
 multiplies the temperature by about 3/4. Close to it, each error is proportional to the square of the previous one. In between, a step can be too long. Let $\phi(t)$ be the minimised function along the
 step, with $0 \le t \le 1$. $\phi''$ is a convex function of $t$, and Newton's method chooses the step such that $\phi'(0) = -\phi''(0)$. The step is halved until its end $s$ satisfies
 $\phi'(s) \le \phi''(0)/2$. Convexity then gives $\phi(s) \le \phi(0) - s\,\phi''(0)/3$, so every step brings $\phi$ closer to its minimum, the solution.
-As $\phi$ only decreases, the iterates stay in a bounded region, where $\phi''$ is bounded too. So $s$ cannot become arbitrarily small, and the iteration converges. Once a step changes the temperature by less than
+As $\phi$ only decreases, the iterates stay in a bounded region, where $\phi''$ is bounded too. As long as the tangent also stays away from a singular matrix, $s$ cannot become arbitrarily small, and the iteration converges. A part
+held by radiation alone must therefore not come close to 0 K. Once a step changes the temperature by less than
 10⁻⁴ of its value, it is not checked, because Newton's method then converges by itself and rounding could decide the check.
 
 Weak radiation may be all that fixes the temperature of a part. Then rounding errors matter, and they follow the distance of the temperatures from the value that counts as zero. This value is therefore the
-middle of the current iterate. It cannot suit separate parts with very different temperatures: of two copper strips 0.02 mm thick with $\varepsilon = 0.02$ at one end only, at 301.5 K and 3000 K, the colder one is wrong by about 0.1 K, depending on the mesh. With a
+middle of the current iterate. It cannot suit separate parts with very different temperatures: of two copper strips 0.02 mm thick with $\varepsilon = 0.02$ at one end only, at 301.5 K and 3000 K, the colder one is wrong by up to about 0.1 K, depending on the mesh. With a
 thickness of 1 mm, it is less than 10⁻⁴ K. Solve such parts separately.
 
 If more heat is removed than the surroundings can supply, there is no steady state. The equations, continued to negative temperatures with $|T|\,T^3$ in place of $T^4$, still have a solution, which

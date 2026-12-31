@@ -447,7 +447,7 @@ fn thin_strip_held_by_weak_radiation() {
 
 /// Foils of copper whose only link to the surroundings is weak radiation at a narrow edge. Heat enters at the opposite edge.
 ///
-/// The film `h = 4 ε σ T³` at the edge conducts 1e-11 to 1e-12 times as much as a cell through its thickness, `k a² / t`. Rounding relative to
+/// The film `h = 4 ε σ T³` at the edge conducts 1e-11 to 4e-11 times as much as a cell through its thickness, `k a² / t`. Rounding relative to
 /// a temperature `D` K away from the solution changes the level by some units of `ε D` times the inverse, which can be more than 1e-4 of `T`. Newton's
 /// method then never comes to rest if it counts from the given temperature. Counting from the solution, `D` is the range of the solution, at most 0.25 mK.
 /// A start at the uniform temperature that emits the heat is exact up to this range, so few steps must do.
@@ -487,22 +487,25 @@ fn foils_held_by_weak_radiation() {
 }
 
 /// A thin heated strip next to a large cold panel, both radiating to 4 K and separated by a joint. The strip receives all heat and needs its
-/// 20 µW to leave through 4 mm² with ε = 0.002, at 459 K. The panel emits 4e5 times as well, so a uniform temperature at which both
-/// together would emit the heat is 18 K. There the film of the strip is 2e4 times weaker, and its matrix cannot be told from a singular one.
+/// 20 µW to leave through 4 mm² with ε = 0.002, at 458 K. The panel emits 7.5e5 times as well, so a uniform temperature at which both
+/// together would emit the heat is 15.6 K. There the film of the strip is 2.5e4 times weaker, and its matrix cannot be told from a singular one.
 /// Without conduction through the joint, the strip has the temperature that it would have alone. With a weak one, it stays below that.
 ///
 /// The parts differ by 450 K, so no reference temperature is close to both. Rounding of `ε T` in the conduction through the thickness of the strip,
 /// `k a² / t` = 200 W/K for cells of 10 x 10 x 0.2 mm, then hides up to 16 ε T k a² / t = 3e-10 W, 1.6e-5 of the heat. Quadratic elements have a node at half the thickness, with an
 /// entry of 16/3 k a² / t.
+///
+/// Temperatures of the panel near 16 K change by more than 1e-4 of their value through rounding alone. Whether the iteration ends must not depend on
+/// luck, so the flux takes many values that differ by 1e-5 of it.
 #[test]
 fn heated_strip_beside_a_cold_panel() {
     const K: f64 = 400.0;
     const EMISSIVITY: f64 = 0.002;
     const SECTION: f64 = 0.02 * 2e-4;
-    const FLUX: f64 = 5.0;
     const SURROUNDINGS: f64 = 4.0;
     let strip: Vec<f64> = (0..=10).map(|i| f64::from(i) * 0.01).collect();
     let x = [&strip[..], &[0.15, 0.2, 0.25]].concat();
+    let mut steps = 0;
     for degree in DEGREES {
         let mut data = distorted_grid(degree, [&x, &[0.0, 0.01, 0.02], &[0.0, 2e-4]], 0.0, &[]);
         // Only the panel's faces across z.
@@ -510,7 +513,8 @@ fn heated_strip_beside_a_cold_panel() {
         add_part(&mut data, "z1", "above", |c| c[0] > 0.1);
         let data = divide(data, ["strip", "panel"], "joint", |c| c[0] > 0.1);
         let mesh = Mesh::new(data).expect("valid mesh").split(&["joint"]).expect("internal surface");
-        for conductance in [0.0, 1e-6] {
+        for (conductance, i) in [0.0, 1e-6].iter().flat_map(|&h| (0..40).map(move |i| (h, i))) {
+            let flux = 5.0 * (1.0 + 1e-5 * f64::from(i));
             let model = ConductionModel {
                 conductivities: named([("strip", isotropic(K)), ("panel", isotropic(K))]),
                 emissivities: named([("x0", EMISSIVITY), ("below", 1.0), ("above", 1.0)]),
@@ -520,27 +524,24 @@ fn heated_strip_beside_a_cold_panel() {
             let all = ["x0", "below", "above"].map(|name| (name, Value::Uniform(SURROUNDINGS)));
             let loads = ThermalLoads {
                 surroundings: named(all),
-                sources: named([("strip", Value::Uniform(FLUX / 0.1))]),
+                sources: named([("strip", Value::Uniform(flux / 0.1))]),
                 ..Default::default()
             };
-            let case = format!("{degree:?}, {conductance} W/(m² K)");
+            let case = format!("{degree:?}, {conductance} W/(m² K), {flux} W/m²");
             let found = solve(&mesh, &model, &loads, &case);
-            let end = (SURROUNDINGS.powi(4) + FLUX / (EMISSIVITY * STEFAN_BOLTZMANN)).sqrt().sqrt();
+            let end = (SURROUNDINGS.powi(4) + flux / (EMISSIVITY * STEFAN_BOLTZMANN)).sqrt().sqrt();
             let radiated = -found.heat.radiation["x0"] / SECTION;
             let through = found.heat.interfaces["joint"].abs() / SECTION;
-            println!(
-                "{case}: {radiated} W/m² radiated, {through:.3e} through, {}",
-                short(&found.corrections)
-            );
+            steps = steps.max(found.corrections.len());
             let across =
                 if matches!(degree, Degree::Linear) { 1.0 } else { 16.0 / 3.0 } * K * 0.01 * 0.01 / 2e-4;
             let uncertain = 16.0 * f64::EPSILON * end * across / SECTION;
             assert!(
-                (radiated + through - FLUX).abs() <= BALANCE * FLUX + uncertain,
+                (radiated + through - flux).abs() <= BALANCE * flux + uncertain,
                 "{case}: {radiated} and {through} W/m²"
             );
             // Conduction along the strip, and what the heat through the joint and rounding change at the film of its end.
-            let limit = FLUX * 0.1 / K + (conductance * end + uncertain) / film(EMISSIVITY, end);
+            let limit = flux * 0.1 / K + (conductance * end + uncertain) / film(EMISSIVITY, end);
             let strip: Vec<_> = (0..mesh.nodes().len())
                 .filter(|&n| mesh.nodes()[n][0] < 0.05)
                 .map(|n| found.values[n])
@@ -548,6 +549,9 @@ fn heated_strip_beside_a_cold_panel() {
             assert!(strip.iter().all(|t| (t - end).abs() <= limit), "{case}: {end} K, {strip:?}");
         }
     }
+    println!("at most {steps} steps");
+    // From 458 K down to 16 K with a factor of 3/4 at each step, 12 steps, and as many again to come to rest.
+    assert!(steps <= 24, "{steps} steps");
 }
 
 /// Two layers with an interface at x = 30 mm. One end is heated by `q`, the other one radiates, and the heated layer is held only

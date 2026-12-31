@@ -12,7 +12,7 @@ use super::{
 use crate::assembly::SymmetricMatrix;
 use crate::element::quadrature::TRI_7;
 use crate::element::{ReferenceElement, Tri3, Tri6, map_surface};
-use crate::linsolve::{Analysis, SolveError};
+use crate::linsolve::{Analysis, MAX_BACKWARD_ERROR, SolveError};
 use crate::mesh::{Elements, Mesh, Surface};
 
 /// Steps of Newton's method before it gives up. Far above the solution, a step reduces the temperature to about 3/4: from
@@ -149,7 +149,8 @@ impl System<'_> {
                 temperature.iter().zip(&direction).map(|(value, step)| value + factor * step).collect()
             };
             let mut factor = 1.0;
-            if change > QUADRATIC_CHANGE {
+            let is_rounding = self.is_rounding(load, temperature, net);
+            if change > QUADRATIC_CHANGE && !is_rounding {
                 // `project` is minus the slope of the convex function along the step. It decreases from a positive value. Where it is
                 // clearly negative, the step is far beyond the minimum on its line. A step that passes this test decreases the
                 // function (book chapter "Heat conduction").
@@ -166,7 +167,7 @@ impl System<'_> {
             iterate = self.centred(*case, next)?;
             let stagnates = corrections.last().is_some_and(|&last| correction >= 0.5 * last);
             corrections.push(correction);
-            if change <= CONVERGED_CHANGE || change <= QUADRATIC_CHANGE && stagnates {
+            if change <= CONVERGED_CHANGE || (change <= QUADRATIC_CHANGE || is_rounding) && stagnates {
                 break factorization;
             }
             if corrections.len() == MAX_ITERATIONS {
@@ -183,18 +184,36 @@ impl System<'_> {
         let (_, mut heat) = self.load(case, Instant::Steady)?;
         let (_, owners) = self.prescribed_values(case, Instant::Steady)?;
         let net = self.net_heat(case, &load, &temperature)?;
+        let given_load = load.clone();
         let mut total = load;
         self.add_radiation(case, &temperature, &mut total, &mut heat.radiation)?;
         heat.add_prescribed(&owners, &self.elimination.reactions(&self.matrix, &total, &temperature));
         self.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         temperature.iter_mut().for_each(|value| *value += case.reference);
-        self.check_absolute(&temperature)?;
+        self.check_result(&temperature, &heat)?;
         let largest = |values: &[f64]| free.iter().fold(0.0, |max: f64, &node| max.max(values[node].abs()));
         let backward_error = match largest(&net) {
             0.0 => 0.0,
-            missing => missing / (factorization.matrix().norm() * largest(&temperature)),
+            missing => {
+                missing / (factorization.matrix().norm() * largest(&temperature) + largest(&given_load))
+            }
         };
+        if backward_error > MAX_BACKWARD_ERROR {
+            return Err(SolveError::Inaccurate { backward_error }.into());
+        }
         Ok(SteadyTemperature { values: temperature, heat, backward_error, corrections })
+    }
+
+    /// Whether the net heat into the nodes is no more than rounding errors can cause: a sum of `n` products has an error of up to about `n ε` times the
+    /// sum of their absolute values. Then the size of a step says nothing about the distance from the solution.
+    fn is_rounding(&self, load: &[f64], temperature: &[f64], net: &[f64]) -> bool {
+        self.elimination.free().iter().all(|&node| {
+            let (count, size) =
+                self.matrix.row(node).fold((1.0, load[node].abs()), |(count, size), (column, value)| {
+                    (count + 1.0, size + (value * temperature[column]).abs())
+                });
+            net[node].abs() <= count * f64::EPSILON * size
+        })
     }
 
     /// The same temperatures relative to their own middle, with everything that follows from this reference.
