@@ -70,7 +70,7 @@ pub trait Factorization: Send + Sync {
 ///
 /// This detects a broken factorization. It says little about the error of the solution, which can be larger by
 /// about twice the condition number. The relative residual cannot serve as the criterion: with weak convection,
-/// errors in the last digit of the temperatures alone can leave one above 1e-8 (book chapter "Linear solvers").
+/// errors in the last digit of absolute temperatures alone can leave one above 1e-8 (book chapter "Linear solvers").
 pub const MAX_BACKWARD_ERROR: f64 = 1e-14;
 
 /// Solution of a linear system.

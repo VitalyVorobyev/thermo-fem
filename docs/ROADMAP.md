@@ -31,7 +31,7 @@ manifest and CLI `solve`.
 - [x] Manufactured solution with rotated orthotropic k: L2 order 2 (Tet4) and 3 (Tet10). *1.98 and 3.02*
 - [x] NAFEMS T4 as an extruded slab, graded towards the corner: within 0.5 % of the exact 18.254 °C. *0.02 % (Tet10), 0.20 % (Tet4)*
 - [x] Two-material block with source and convection: CalculiX parity 1e-4. *2.2e-5; 2.0e-7 with the 3-point film integration of CalculiX*
-- [x] Global heat balance closes to 1e-9 of the total flux. *Below 1e-12 in the verification cases; rounding reaches 3e-9 for metals with h = 5 W/(m² K)*
+- [x] Global heat balance closes to 1e-9 of the total flux. *Below 1e-12 in the verification cases; rounding reaches 4e-11 for copper with h = 5 W/(m² K), and 5e-9 with 0.05*
 - [x] Same matrix bit for bit with 1 and 8 threads
 - [x] Several load cases use one factorization; superposition of cases holds to solver precision. *1e-14 of the range*
 

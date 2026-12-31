@@ -190,6 +190,9 @@ impl Mesh {
     /// surfaces, node sets and regions keep their numbers and names; a node set contains all copies of its nodes. At an edge
     /// where a surface ends inside the body, the nodes stay shared, and the temperature cannot jump. Where several split surfaces meet, each part has its own
     /// copy.
+    ///
+    /// Give surfaces that adjoin each other in one call. One after the other gives the same mesh, but a surface that is too small to
+    /// open without its neighbour is refused.
     pub fn split(&self, surfaces: &[&str]) -> Result<Self, MeshError> {
         split::split(self, surfaces)
     }
