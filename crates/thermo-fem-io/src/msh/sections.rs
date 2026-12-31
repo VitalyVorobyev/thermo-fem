@@ -166,7 +166,7 @@ fn physical_names(c: &mut Cursor) -> Result<Vec<GroupName>, MshError> {
         Ok(count) => count,
         Err(_) => return Err(c.line_error("expected the number of names")),
     };
-    let mut names = Vec::new();
+    let mut names: Vec<GroupName> = Vec::new();
     for _ in 0..count {
         let line = c.line()?;
         // A name may contain spaces.
@@ -174,15 +174,21 @@ fn physical_names(c: &mut Cursor) -> Result<Vec<GroupName>, MshError> {
             let (numbers, rest) = line.split_once('"')?;
             let mut numbers = numbers.split_whitespace();
             let dim = numbers.next()?.parse().ok().filter(|&dim| dim < KINDS.len())?;
-            // The sign only encodes an orientation, here and in the entities.
+            // Gmsh writes a negative tag for a reversed orientation, here and in the entities.
             let tag = numbers.next()?.parse::<i32>().ok()?.saturating_abs();
             let name = rest.strip_suffix('"')?.to_owned();
             numbers.next().is_none().then_some(GroupName { dim, tag, name })
         })();
-        match entry {
-            Some(entry) => names.push(entry),
-            None => return Err(c.line_error(format!("expected `dimension tag \"name\"`, found `{line}`"))),
+        let Some(entry) = entry else {
+            return Err(c.line_error(format!("expected `dimension tag \"name\"`, found `{line}`")));
+        };
+        if let Some(other) = names.iter().find(|n| (n.dim, n.tag) == (entry.dim, entry.tag)) {
+            return Err(c.line_error(format!(
+                "the physical {} `{}` has the same tag as `{}`, apart from its sign",
+                KINDS[entry.dim], entry.name, other.name
+            )));
         }
+        names.push(entry);
     }
     Ok(names)
 }
@@ -198,6 +204,7 @@ fn entities(c: &mut Cursor) -> Result<Entities, MshError> {
     for (dim, count) in counts.into_iter().enumerate() {
         for _ in 0..count {
             c.begin_record();
+            let position = c.position();
             let tag = c.int("an entity tag")?;
             // A point has its coordinates, everything else a bounding box.
             for _ in 0..if dim == 0 { 3 } else { 6 } {
@@ -214,7 +221,7 @@ fn entities(c: &mut Cursor) -> Result<Entities, MshError> {
             }
             c.end_record()?;
             if entities.insert((dim, tag), groups).is_some() {
-                return Err(c.error(format!("{} {tag} is listed twice", KINDS[dim])));
+                return Err(c.error_at(position, format!("{} {tag} is listed twice", KINDS[dim])));
             }
         }
     }

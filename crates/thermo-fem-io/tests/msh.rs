@@ -139,6 +139,13 @@ fn errors_name_the_line_or_the_object() {
             "2 3 bottom",
             "line 8, section $PhysicalNames: expected `dimension tag \"name\"`, found `2 3 bottom`",
         ),
+        // Gmsh also writes the negative tag for reversed members of a group, so 3 and -3 cannot be told apart.
+        (
+            "4\n0 1 \"support\"",
+            "5\n2 -3 \"top\"\n0 1 \"support\"",
+            "line 9, section $PhysicalNames: the physical surface `bottom` has the same tag as `top`, apart from \
+             its sign",
+        ),
         // Numbers
         ("0 1 0 0.5 0.5", "0 1 x 0.5 0.5", "line 32, section $Nodes: expected z, found `x`"),
         ("0 1 0 0.5 0.5", "0 1", "line 32, section $Nodes: expected z, but the line ends"),
@@ -186,7 +193,8 @@ fn errors_name_the_line_or_the_object() {
         (
             "5 5 1 5\n0 1 15 1\n1 1\n0 2 15 1\n2 9\n1 1 1 1\n3 1 2\n2 1 2 1\n4 1 2 3\n",
             "4 4 1 5\n0 1 15 1\n1 1\n0 2 15 1\n2 9\n1 1 1 1\n3 1 2\n",
-            "surface 1 belongs to a physical group but has no elements; meshing it may have failed",
+            "surface 1 belongs to a physical group but has no elements: meshing it failed, or a compound merged it with a neighbour, \
+             in which case it can be removed from the group",
         ),
         ("5 5 1 5\n", "4 4 1 5\n", "line 45, section $Elements: expected $EndElements"),
         // Found by the mesh checks
@@ -228,11 +236,22 @@ fn volumes_without_elements_are_reported() {
         .replace("$EndEntities", "2 1 0 0 2 1 1 1 4 0\n$EndEntities");
     assert_eq!(
         parse_msh(two.as_bytes()).expect_err("unmeshed volume").to_string(),
-        "volume 2 belongs to a physical group but has no elements; meshing it may have failed"
+        "volume 2 belongs to a physical group but has no elements: meshing it failed, or a compound merged it with \
+         a neighbour, in which case it can be removed from the group"
     );
     let surface = TETRAHEDRON.replace("5 5 1 5\n", "4 4 1 5\n").replace("3 1 4 1\n5 1 2 3 4\n", "");
     let error = parse_msh(surface.as_bytes()).expect_err("surface mesh").to_string();
     assert_eq!(error, "mesh has no volume elements");
+}
+
+/// The curves at the poles of a sphere have no length and therefore no elements.
+#[test]
+fn curves_without_elements_are_accepted() {
+    let text = TETRAHEDRON
+        .replace("$Entities\n2 1 1 1\n", "$Entities\n2 2 1 1\n")
+        .replace("1 0 0 0 1 1 0 1 -3 1 1\n", "2 0 0 1 0 0 1 1 2 0\n1 0 0 0 1 1 0 1 -3 1 1\n");
+    let mesh = parse_msh(text.as_bytes()).expect("valid file");
+    assert_eq!(mesh, parse_msh(TETRAHEDRON.as_bytes()).expect("valid file"));
 }
 
 #[test]
@@ -240,6 +259,15 @@ fn an_entity_listed_twice_is_reported() {
     let text = TETRAHEDRON.replace("2 5 5 5 0\n", "1 5 5 5 0\n");
     let error = parse_msh(text.as_bytes()).expect_err("repeated point").to_string();
     assert_eq!(error, "line 14, section $Entities: point 1 is listed twice");
+
+    let mut bytes = binary(false);
+    let counts = bytes.windows(10).position(|w| w == b"$Entities\n").expect("section") + 10;
+    // Four counts, then the first point: tag, three coordinates, number of groups, one group.
+    let second = counts + 4 * 8 + 4 + 3 * 8 + 8 + 4;
+    assert_eq!(bytes[second], 2);
+    bytes[second] = 1;
+    let error = parse_msh(&bytes).expect_err("repeated point").to_string();
+    assert_eq!(error, format!("byte {second}, section $Entities: point 1 is listed twice"));
 }
 
 /// Gmsh leaves the elements of a volume without a physical group out of the file, so a forgotten part

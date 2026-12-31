@@ -76,7 +76,10 @@ pub enum MshError {
         volume: i32,
     },
     /// A volume or surface with a physical group has no elements, so part of the group is missing.
-    #[error("{kind} {tag} belongs to a physical group but has no elements; meshing it may have failed")]
+    #[error(
+        "{kind} {tag} belongs to a physical group but has no elements: meshing it failed, or a compound merged \
+         it with a neighbour, in which case it can be removed from the group"
+    )]
     NoElements {
         /// "surface" or "volume".
         kind: &'static str,
