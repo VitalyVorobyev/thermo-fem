@@ -38,10 +38,12 @@ Two parts that touch or overlap without any common node positions are *not* dete
 - Isotropic or orthotropic conductivity per region, orthotropic with any orientation of the material axes.
 - Prescribed temperature on surfaces and node sets, heat flux and convection on surfaces, heat sources in regions. Values may depend on position.
 - Any number of load cases that differ in their values share one factorization of the matrix.
-- Every result reports the heat flow of each named surface and region, whose sum shows how well the balance closes.
+- Every result reports the net heat flow of each surface with a condition and each region with a source. The sum is zero up to rounding, which confirms
+  the solution of the equations but not the mesh or the input. Between adjacent surfaces with prescribed temperature, the division is approximate.
 
-The system is solved directly with sparse Cholesky factorization. Conductivity does not depend on temperature, and parts that share nodes are perfectly bonded.
-A part that touches no known temperature is reported by the name of its region before anything is solved. The library is used from Rust; a
+The system is solved directly with sparse Cholesky factorization. Conductivity does not depend on temperature, and parts that share faces are perfectly bonded.
+Parts that share only an edge or a node should be separated by a gap: heat crossing such a contact depends on the mesh and is not reported.
+A hot and a cold surface cannot share an edge. A part without a prescribed temperature or convection of its own is reported by the name of its region before anything is solved. The library is used from Rust; a
 command line program does not exist yet.
 
 ## Result files

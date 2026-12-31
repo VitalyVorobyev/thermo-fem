@@ -17,7 +17,8 @@ use crate::mesh::{Elements, Face, Mesh, Region, Surface};
 pub struct ConductionModel {
     /// Conductivity of every region.
     pub conductivities: BTreeMap<String, Conductivity>,
-    /// Film coefficient `h` in W/(m² K) of surfaces with convection, `q = h (T_ambient - T)`.
+    /// Film coefficient `h` in W/(m² K) of surfaces with convection, `q = h (T_ambient - T)`. Where surfaces
+    /// overlap, their heat flows add.
     pub film_coefficients: BTreeMap<String, f64>,
     /// Surfaces and node sets with a prescribed temperature.
     pub prescribed: BTreeSet<String>,
@@ -69,11 +70,15 @@ pub struct SteadyTemperature {
     pub backward_error: f64,
 }
 
-/// Heat in W that enters the body, negative where it leaves. Keys are names in the mesh.
+/// Net heat in W that enters the body, negative where it leaves. Keys are names in the mesh.
+///
+/// The flows of a discrete solution always balance up to rounding. A larger imbalance reveals a failed solution, but
+/// a small one says nothing about the mesh or the input.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HeatBalance {
     /// Through surfaces and nodes with a prescribed temperature. A node with several names counts for the first
-    /// one in alphabetical order.
+    /// one in alphabetical order, so the division between adjacent surfaces is accurate only to the size of the
+    /// elements at their common edge. Their sum is not affected.
     pub prescribed: BTreeMap<String, f64>,
     /// Through surfaces with convection.
     pub convection: BTreeMap<String, f64>,
@@ -145,7 +150,8 @@ pub enum ThermalError {
         node: u64,
     },
     /// Nothing determines the temperature of a part of the mesh, that is, of elements joined by faces. A common
-    /// edge or node does not join parts. Names the region of one of its elements.
+    /// edge or node does not join parts, and a surface holds only parts with a face on it. Names the region of one
+    /// of its elements.
     #[error("the part with region `{0}` has neither a prescribed temperature nor convection")]
     Floating(String),
     /// The linear system could not be solved.
@@ -163,13 +169,14 @@ impl std::fmt::Debug for Value<'_> {
 }
 
 impl HeatBalance {
-    /// Sum of all heat flows in W, zero for an exact solution.
+    /// Sum of all heat flows in W: zero up to rounding, which grows with the stiffness of the conductors. For
+    /// metals cooled by weak convection it can exceed 1e-9 of the heat flow.
     pub fn imbalance(&self) -> f64 {
         self.flows().sum()
     }
 
-    /// Sum of all heat flows into the body in W, without those that leave it. Only rounding errors remain if the
-    /// temperature is uniform.
+    /// Sum in W of the net flows that enter the body. Heat that enters and leaves under the same name cancels, so
+    /// the sum can be close to zero although heat flows.
     pub fn total_inflow(&self) -> f64 {
         self.flows().filter(|&flow| flow > 0.0).sum()
     }
@@ -213,7 +220,7 @@ impl<'a> SteadyConduction<'a> {
         for name in &model.prescribed {
             prescribed.insert(name.clone(), named_nodes(mesh, name)?);
         }
-        check_connected(mesh, &films, &prescribed)?;
+        check_connected(mesh, &films, &model.prescribed)?;
 
         let matrix = match mesh.elements() {
             Elements::Tet4(elements) => {
@@ -394,11 +401,12 @@ fn check_names<'n>(
 /// Checks that every part of the mesh exchanges heat with a known temperature.
 ///
 /// A part consists of elements joined by faces. A common edge or node has no area to conduct heat: the
-/// temperature it would give depends on the mesh.
+/// temperature it would give depends on the mesh. For the same reason, a surface holds only the parts that have a
+/// face on it, while a node set is an explicit choice and holds every part at its nodes.
 fn check_connected(
     mesh: &Mesh,
     films: &BTreeMap<String, (&Surface, f64)>,
-    prescribed: &BTreeMap<String, Vec<usize>>,
+    prescribed: &BTreeSet<String>,
 ) -> Result<(), ThermalError> {
     let elements = mesh.elements();
     // Each element points to another one of its part, and the representative to itself.
@@ -428,11 +436,16 @@ fn check_connected(
             }
         }
     }
-    let mut has_temperature = vec![false; mesh.nodes().len()];
-    prescribed.values().flatten().for_each(|&node| has_temperature[node] = true);
     let mut is_held = vec![false; elements.len()];
-    for facet in films.values().flat_map(|(surface, _)| surface.facets()) {
-        is_held[representative(&mut parent, facet.face.element)] = true;
+    let prescribed_surfaces = prescribed.iter().filter_map(|name| mesh.surface(name));
+    for facet in films.values().map(|film| film.0).chain(prescribed_surfaces).flat_map(|s| s.facets()) {
+        for face in [Some(facet.face), facet.opposite].into_iter().flatten() {
+            is_held[representative(&mut parent, face.element)] = true;
+        }
+    }
+    let mut has_temperature = vec![false; mesh.nodes().len()];
+    for set in prescribed.iter().filter_map(|name| mesh.node_set(name)) {
+        set.nodes().iter().for_each(|&node| has_temperature[node] = true);
     }
     for element in 0..elements.len() {
         if elements.nodes(element).iter().any(|&node| has_temperature[node]) {

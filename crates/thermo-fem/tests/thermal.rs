@@ -411,6 +411,9 @@ fn shared_nodes_need_equal_temperatures() {
     assert!(names.contains("corner") && node == 20, "{names} at {node}");
     let (names, node) = conflict(solve(300.0, 300.0, Value::Uniform(301.0)));
     assert!(names.contains("front") && [10, 20].contains(&node), "{names} at {node}");
+    // Functions for the same field may differ by rounding, but not by more.
+    assert!(solve(300.0, 300.0 * (1.0 + 1e-12), Value::Uniform(300.0)).is_ok());
+    conflict(solve(300.0, 300.0 * (1.0 + 1e-7), Value::Uniform(300.0)));
     // Only at one end of the edge.
     let tilted = |x: [f64; 3]| 300.0 + 5.0 * (1.0 - x[0]);
     assert_eq!(conflict(solve(300.0, 300.0, Value::Function(&tilted))), ("bottom front".into(), 10));
@@ -418,7 +421,7 @@ fn shared_nodes_need_equal_temperatures() {
 
 /// Two elements in the regions `held` and `loose`, which have the nodes `common` in common. The node sets `near` and
 /// `away` hold one other node of the first and the second element. `base` is a face of the first element that has only
-/// a node in common with the second, `far` one of the second.
+/// a node in common with the second, `side` one that contains all common nodes, `far` one of the second.
 fn two_parts(common: &[usize]) -> Mesh {
     // The second element is the mirror image of the first at the z axis or at the origin.
     let (mut nodes, second) = match common {
@@ -436,6 +439,7 @@ fn two_parts(common: &[usize]) -> Mesh {
     data.regions = vec![("held".into(), vec![0]), ("loose".into(), vec![1])];
     data.surfaces = vec![
         ("base".into(), Triangles::Tri3(vec![[1, 2, 3]])),
+        ("side".into(), Triangles::Tri3(vec![[0, 2, 3]])),
         ("far".into(), Triangles::Tri3(vec![[second[1], second[2], second[3]]])),
     ];
     data.node_sets = vec![("near".into(), vec![1]), ("away".into(), vec![second[1]])];
@@ -454,13 +458,18 @@ fn a_part_that_nothing_holds_is_named() {
     let conductivities = [("held", 2.0), ("loose", 8.0)];
     for common in [&[][..], &[0], &[0, 3]] {
         let mesh = two_parts(common);
-        for model in [model(conductivities, [], ["near"]), model(conductivities, [("base", 5.0)], [])] {
+        // The temperature of a surface holds only the parts whose faces lie on it.
+        for model in [
+            model(conductivities, [], ["near"]),
+            model(conductivities, [], ["side"]),
+            model(conductivities, [("base", 5.0)], []),
+        ] {
             let error = model_error(&mesh, &model);
             assert_eq!(error, ThermalError::Floating("loose".into()), "common nodes {common:?}");
         }
         // Each part held on its own, one of them by convection.
         for held in
-            [model(conductivities, [], ["away", "near"]), model(conductivities, [("far", 5.0)], ["near"])]
+            [model(conductivities, [], ["away", "near"]), model(conductivities, [("far", 5.0)], ["side"])]
         {
             assert!(SteadyConduction::new(&mesh, &held, &SparseCholesky).is_ok(), "common nodes {common:?}");
         }
