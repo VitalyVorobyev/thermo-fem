@@ -16,7 +16,7 @@ Modules of `thermo-fem`, each depending only on those above it:
 
 ```text
 element     shape functions, quadrature, geometry mapping (Tet4, Tet10, Tri3, Tri6)
-mesh        nodes, element blocks, named regions / surfaces / node sets
+mesh        nodes, elements, named regions / surfaces / node sets
 material    conductivity, elasticity and expansion tensors with orientation
 assembly    sparsity pattern, parallel assembly, block structure
 constraint  prescribed values, supports, elimination
@@ -58,9 +58,13 @@ Region and surface names are the only link between mesh and problem. An unknown 
 
 ## Design rules
 
-1. **The mesh is conforming.** Regions share nodes, so perfect bonding needs nothing. An interface with finite
-   conductance is made by duplicating nodes along a named internal surface; by default displacement stays continuous.
-   Non-matching meshes are out of scope.
+1. **The mesh is conforming and checked once**, when it is built, so later stages need no checks. It has one
+   element type (all Tet4 or all Tet10), and every element has exactly one region. A surface triangle is stored as
+   the element face it lies on, two for an internal surface; normals come from the element, never from the file.
+   Regions share nodes, so perfect bonding needs nothing. An interface with finite conductance is made by
+   duplicating nodes along a named internal surface; by default displacement stays continuous. Coincident nodes
+   that are not shared are an error, because an unmerged assembly would act as an insulating crack. Parts that
+   touch or overlap without coincident nodes are not recognized. Non-matching meshes are out of scope.
 2. **Global matrices are symmetric positive definite.** Constraints are eliminated, never penalized or enforced with
    multipliers. Nearly incompressible regions use the 3D Crouzeix-Raviart element (quadratic plus face and cell bubbles,
    discontinuous linear pressure), with pressure and cell bubble condensed out. The simpler quadratic / constant-pressure
@@ -77,7 +81,7 @@ Region and surface names are the only link between mesh and problem. An unknown 
    the corners looks more consistent but costs one order of displacement accuracy and biases expansion. Report stress at
    those points or extrapolated linearly from them, never evaluated directly at nodes. CalculiX `C3D10` does the same;
    its `C3D10T` uses the linear variant, so never compare with `C3D10T`.
-5. **Supports are checked** geometrically for each connected part before factorizing. Free rigid-body modes are reported by
+5. **Supports are checked** geometrically for each connected part (joined by faces; a common edge is a hinge) before factorizing. Free rigid-body modes are reported by
    name ("free rotation about x"); a failed factorization is not a reliable test, since rounding can hide a zero pivot. Supports of a free assembly are 3-2-1 so that they add no stress.
 6. **Assembly is parallel and deterministic**: the same input gives bitwise equal matrices for any thread count.
 7. **Invalid input gives a typed error** naming the region, surface or element.

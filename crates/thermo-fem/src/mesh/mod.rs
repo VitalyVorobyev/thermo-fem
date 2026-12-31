@@ -1,0 +1,333 @@
+//! Tetrahedral mesh with named regions, surfaces and node sets.
+//!
+//! A [`Mesh`] is checked when it is built, so later stages can rely on it: elements are not inverted,
+//! neighbours share all nodes of their common face, every element has exactly one region, and every
+//! surface triangle is a face of an element. Indices are zero-based; the tags of the mesh file are
+//! kept for output.
+//!
+//! Parts are connected only through shared nodes. Coincident nodes that are not shared are an error; parts
+//! that are meant to be separate need a real gap. Parts that touch or overlap without any coincident
+//! nodes are not recognized and stay unconnected.
+
+mod error;
+mod validate;
+
+use std::collections::HashSet;
+
+pub use error::{GroupKind, MeshError};
+
+use crate::element::{
+    ReferenceElement, TET4_FACES, TET10_FACES, Tet4, Tet10, Tri3, Tri6, map_surface, map_volume, quadrature,
+};
+
+/// Node indices of all volume elements. One mesh has one element type, because a linear and a
+/// quadratic element cannot share an edge conformingly.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Elements {
+    /// Linear tetrahedra.
+    Tet4(Vec<[usize; 4]>),
+    /// Quadratic tetrahedra in VTK node order.
+    Tet10(Vec<[usize; 10]>),
+}
+
+impl Elements {
+    /// Number of elements.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Tet4(e) => e.len(),
+            Self::Tet10(e) => e.len(),
+        }
+    }
+
+    /// Whether there are no elements.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Nodes of element `index`: corners first.
+    ///
+    /// # Panics
+    /// If `index` is out of range.
+    pub fn nodes(&self, index: usize) -> &[usize] {
+        match self {
+            Self::Tet4(e) => &e[index],
+            Self::Tet10(e) => &e[index],
+        }
+    }
+}
+
+/// Node indices of surface triangles; their orientation has no meaning.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Triangles {
+    /// Linear triangles, faces of [`Elements::Tet4`].
+    Tri3(Vec<[usize; 3]>),
+    /// Quadratic triangles, faces of [`Elements::Tet10`].
+    Tri6(Vec<[usize; 6]>),
+}
+
+/// Unchecked input of [`Mesh::new`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshData {
+    /// Coordinates in metres.
+    pub nodes: Vec<[f64; 3]>,
+    /// Tag of each node in the mesh file.
+    pub node_tags: Vec<u64>,
+    /// Volume elements.
+    pub elements: Elements,
+    /// Tag of each element in the mesh file.
+    pub element_tags: Vec<u64>,
+    /// Region names with their element indices. Together they cover each element once.
+    pub regions: Vec<(String, Vec<usize>)>,
+    /// Surface names with their triangles. Surfaces may overlap.
+    pub surfaces: Vec<(String, Triangles)>,
+    /// Node set names with their node indices. Node sets may overlap.
+    pub node_sets: Vec<(String, Vec<usize>)>,
+}
+
+/// Elements sharing a material.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Region {
+    name: String,
+    elements: Vec<usize>,
+}
+
+impl Region {
+    /// Name from the mesh file.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Element indices.
+    pub fn elements(&self) -> &[usize] {
+        &self.elements
+    }
+}
+
+/// One face of an element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Face {
+    /// Element index.
+    pub element: usize,
+    /// Local face, an index into [`TET4_FACES`] and [`TET10_FACES`].
+    pub local: usize,
+}
+
+/// A surface triangle, given by the element faces it lies on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Facet {
+    /// The face whose outward normal is the normal of the facet. On an internal surface this is
+    /// the side of the region listed first in the mesh. Within one region the choice is arbitrary
+    /// and may change from facet to facet.
+    pub face: Face,
+    /// The face on the other side, if the surface lies inside the body.
+    pub opposite: Option<Face>,
+}
+
+/// Triangles carrying boundary conditions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Surface {
+    name: String,
+    facets: Vec<Facet>,
+}
+
+impl Surface {
+    /// Name from the mesh file.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Facets, each listed once.
+    pub fn facets(&self) -> &[Facet] {
+        &self.facets
+    }
+}
+
+/// Individually named nodes, for example support points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeSet {
+    name: String,
+    nodes: Vec<usize>,
+}
+
+impl NodeSet {
+    /// Name from the mesh file.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Node indices, each listed once.
+    pub fn nodes(&self) -> &[usize] {
+        &self.nodes
+    }
+}
+
+/// A checked, conforming tetrahedral mesh.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mesh {
+    nodes: Vec<[f64; 3]>,
+    node_tags: Vec<u64>,
+    elements: Elements,
+    element_tags: Vec<u64>,
+    element_regions: Vec<usize>,
+    regions: Vec<Region>,
+    surfaces: Vec<Surface>,
+    node_sets: Vec<NodeSet>,
+}
+
+impl Mesh {
+    /// Checks the data and builds the mesh. The checks are listed in [`MeshError`].
+    pub fn new(data: MeshData) -> Result<Self, MeshError> {
+        validate::build(data)
+    }
+
+    /// Node coordinates in metres.
+    pub fn nodes(&self) -> &[[f64; 3]] {
+        &self.nodes
+    }
+
+    /// Tag of each node in the mesh file.
+    pub fn node_tags(&self) -> &[u64] {
+        &self.node_tags
+    }
+
+    /// Volume elements.
+    pub fn elements(&self) -> &Elements {
+        &self.elements
+    }
+
+    /// Tag of each element in the mesh file.
+    pub fn element_tags(&self) -> &[u64] {
+        &self.element_tags
+    }
+
+    /// Index into [`regions`](Self::regions) for each element.
+    pub fn element_regions(&self) -> &[usize] {
+        &self.element_regions
+    }
+
+    /// All regions.
+    pub fn regions(&self) -> &[Region] {
+        &self.regions
+    }
+
+    /// All surfaces.
+    pub fn surfaces(&self) -> &[Surface] {
+        &self.surfaces
+    }
+
+    /// All node sets.
+    pub fn node_sets(&self) -> &[NodeSet] {
+        &self.node_sets
+    }
+
+    /// The region called `name`.
+    pub fn region(&self, name: &str) -> Option<&Region> {
+        self.regions.iter().find(|r| r.name == name)
+    }
+
+    /// The surface called `name`.
+    pub fn surface(&self, name: &str) -> Option<&Surface> {
+        self.surfaces.iter().find(|s| s.name == name)
+    }
+
+    /// The node set called `name`.
+    pub fn node_set(&self, name: &str) -> Option<&NodeSet> {
+        self.node_sets.iter().find(|s| s.name == name)
+    }
+
+    /// Nodes of an element face in triangle order, corners first, seen from outside the element.
+    ///
+    /// # Panics
+    /// If `face` does not belong to this mesh.
+    pub fn face_nodes(&self, face: Face) -> impl ExactSizeIterator<Item = usize> + '_ {
+        face_nodes(&self.elements, face)
+    }
+
+    /// Volume of a region in m³. The rule is exact for curved elements, whose Jacobian determinant is
+    /// a cubic polynomial.
+    ///
+    /// # Panics
+    /// If `region` belongs to a larger mesh.
+    pub fn volume(&self, region: &Region) -> f64 {
+        fn sum<E: ReferenceElement<3, N>, const N: usize>(
+            mesh: &Mesh,
+            all: &[[usize; N]],
+            of: &[usize],
+        ) -> f64 {
+            of.iter()
+                .map(|&e| {
+                    let x = all[e].map(|n| mesh.nodes[n]);
+                    let points = quadrature::TET_14.points.iter();
+                    points
+                        .map(|p| match map_volume::<E, N>(&x, p.xi) {
+                            Ok(map) => map.determinant * p.weight,
+                            // Excluded when the mesh was built.
+                            Err(_) => f64::NAN,
+                        })
+                        .sum::<f64>()
+                })
+                .sum()
+        }
+        match &self.elements {
+            Elements::Tet4(all) => sum::<Tet4, 4>(self, all, &region.elements),
+            Elements::Tet10(all) => sum::<Tet10, 10>(self, all, &region.elements),
+        }
+    }
+
+    /// Area of a surface in m², by the 7-point rule: exact for flat triangles, an approximation that
+    /// improves with refinement for curved ones.
+    ///
+    /// # Panics
+    /// If `surface` belongs to a larger mesh.
+    pub fn area(&self, surface: &Surface) -> f64 {
+        self.sum_area(surface, |a| [(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()])[0]
+    }
+
+    /// Integral of the unit normal over a surface in m²: zero if it encloses a volume, area times normal if
+    /// it is flat and lies on the boundary or between two regions. The normal points out of the body, or
+    /// out of the region listed first. `None` if one region lies on both sides, because the normals then
+    /// have no common meaning.
+    ///
+    /// # Panics
+    /// If `surface` belongs to a larger mesh.
+    pub fn area_vector(&self, surface: &Surface) -> Option<[f64; 3]> {
+        let region = |face: Face| self.element_regions[face.element];
+        let front: HashSet<usize> = surface.facets.iter().map(|f| region(f.face)).collect();
+        let mut back = surface.facets.iter().filter_map(|f| f.opposite).map(region);
+        (!back.any(|r| front.contains(&r))).then(|| self.sum_area(surface, |a| a))
+    }
+
+    fn sum_area<const M: usize>(&self, surface: &Surface, value: impl Fn([f64; 3]) -> [f64; M]) -> [f64; M] {
+        let mut sum = [0.0; M];
+        for facet in &surface.facets {
+            for p in quadrature::TRI_7.points {
+                let area_vector = match self.elements {
+                    Elements::Tet4(_) => map_surface::<Tri3, 3>(&self.face_coordinates(facet.face), p.xi),
+                    Elements::Tet10(_) => map_surface::<Tri6, 6>(&self.face_coordinates(facet.face), p.xi),
+                }
+                .area_vector;
+                for (s, v) in sum.iter_mut().zip(value(area_vector)) {
+                    *s += v * p.weight;
+                }
+            }
+        }
+        sum
+    }
+
+    fn face_coordinates<const N: usize>(&self, face: Face) -> [[f64; 3]; N] {
+        let mut x = [[0.0; 3]; N];
+        for (x, n) in x.iter_mut().zip(self.face_nodes(face)) {
+            *x = self.nodes[n];
+        }
+        x
+    }
+}
+
+fn face_nodes(elements: &Elements, face: Face) -> impl ExactSizeIterator<Item = usize> + '_ {
+    let local: &[usize] = match elements {
+        Elements::Tet4(_) => &TET4_FACES[face.local],
+        Elements::Tet10(_) => &TET10_FACES[face.local],
+    };
+    let nodes = elements.nodes(face.element);
+    local.iter().map(|&n| nodes[n])
+}

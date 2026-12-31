@@ -2,6 +2,8 @@
 //!
 //! Case inputs live in `cases/`, committed reference data in `reference/`.
 
+pub mod meshes;
+
 use std::path::{Path, PathBuf};
 
 /// Reference values at one mesh node and output time.
