@@ -177,7 +177,12 @@ impl Report {
     pub fn write(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let mut text = serde_json::to_string_pretty(self)?;
         text.push('\n');
-        let mut temporary = path.as_ref().as_os_str().to_owned();
+        // The file that a link leads to, and not the link, is replaced. Something like `/dev/stdout` cannot be.
+        let path = std::fs::canonicalize(&path).unwrap_or(path.as_ref().into());
+        if path.exists() && !path.is_file() {
+            return std::fs::write(path, text);
+        }
+        let mut temporary = path.as_os_str().to_owned();
         temporary.push(".tmp");
         let written = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path));
         if written.is_err() {

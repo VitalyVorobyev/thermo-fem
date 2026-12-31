@@ -148,8 +148,9 @@ fn a_case_that_fails_late_costs_no_other_results() {
     std::fs::create_dir_all(&output).expect("own directory");
     let problem = output.join("problem.toml");
     write_drifting_problem(&problem);
-    // The first one would be the third output of the case that fails. The others can be steady results of other problems.
-    let old = ["drift-0003.vtu", "drift-0004.vtu", "drift-2024.vtu", "steady.vtu", "other-0001.vtu"];
+    // The first one would be the third output of the case that fails, and the second one is from before the problem was transient.
+    // The others can be steady results of other problems.
+    let old = ["drift-0003.vtu", "steady.vtu", "drift-0004.vtu", "drift-2024.vtu", "other-0001.vtu"];
     for file in old {
         std::fs::write(output.join(file), "old").expect("own file");
     }
@@ -175,7 +176,7 @@ fn a_case_that_fails_late_costs_no_other_results() {
     assert_eq!(collection("drift.pvd").matches("<DataSet").count(), 2);
     assert_eq!(collection("steady.pvd").matches("<DataSet").count(), 3);
     assert!(output.join("drift-0002.vtu").exists());
-    assert_eq!(old.map(|file| output.join(file).exists()), [false, true, true, true, true]);
+    assert_eq!(old.map(|file| output.join(file).exists()), [false, false, true, true, true]);
 }
 
 /// The second output of the case `steady` cannot be written, because a directory has its name.
@@ -238,6 +239,24 @@ fn results_do_not_depend_on_a_reader_of_the_messages() {
     for file in ["operation.vtu", "nodal.csv", "report.json"] {
         assert!(output.join(file).exists(), "{file}");
     }
+}
+
+/// A problem that was transient before, in a directory whose report is a link to another place.
+#[cfg(unix)]
+#[test]
+fn a_steady_run_replaces_a_transient_one() {
+    let output = directory("mode");
+    std::fs::create_dir_all(&output).expect("own directory");
+    std::fs::write(output.join("operation.pvd"), "old").expect("own file");
+    std::fs::write(output.join("elsewhere.json"), "old").expect("own file");
+    std::os::unix::fs::symlink("elsewhere.json", output.join("report.json")).expect("own link");
+    let problem = format!("{VALIDATION}/cases/two_material_block/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8")]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(output.join("operation.vtu").exists() && !output.join("operation.pvd").exists());
+    let text = std::fs::read_to_string(output.join("elsewhere.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert!(report["cases"]["operation"].is_object(), "{report}");
 }
 
 /// The same for the messages on failed cases, which come before the results of the next case.

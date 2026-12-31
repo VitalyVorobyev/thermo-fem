@@ -226,15 +226,11 @@ impl<'a> Results<'a> {
         let report = Report::new(mesh, "sparse Cholesky");
         report.write(directory.join("report.json"))?;
         for (case, _) in &problem.cases {
-            let files = match &problem.transient {
-                None => vec![vtu_name(case, None)],
-                Some(transient) => {
-                    let outputs =
-                        (1..=transient.output_times.len()).map(|number| vtu_name(case, Some(number)));
-                    outputs.chain([format!("{case}.pvd")]).collect()
-                }
-            };
-            for path in files.iter().map(|file| directory.join(file)) {
+            let outputs = problem.transient.as_ref().map_or(0, |transient| transient.output_times.len());
+            // The first two in any case, because the problem may have been of the other kind before.
+            let files = [vtu_name(case, None), format!("{case}.pvd")];
+            let files = files.into_iter().chain((1..=outputs).map(|number| vtu_name(case, Some(number))));
+            for path in files.map(|file| directory.join(file)) {
                 match std::fs::remove_file(&path) {
                     // Writing the result will report a directory of this name.
                     Err(error) if error.kind() != ErrorKind::NotFound && !path.is_dir() => {
