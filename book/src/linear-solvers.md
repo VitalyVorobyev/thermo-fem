@@ -66,7 +66,17 @@ For thin parts, simple preconditioning is not enough. With 3×3 block-diagonal p
 to reach a relative residual of $10^{-10}$. The plate was still at 0.17 after 2112 iterations.
 
 **When to stop.** A residual should be judged relative to the size of matrix, solution and right-hand side, that is, as a
-backward error {{#cite arioli1992stopping}}. Even then, a small residual does not guarantee a small error. The error in the energy norm can
+backward error {{#cite arioli1992stopping}}:
+
+$$ \eta = \frac{\lVert \mathbf f - \mathbf K \mathbf x \rVert}{\lVert \mathbf K \rVert \lVert \mathbf x \rVert + \lVert \mathbf f \rVert} . $$
+
+Comparing the residual with $\mathbf f$ alone would reject correct results. Rounding the exact solution to double precision,
+$\varepsilon \approx 10^{-16}$, already leaves a residual of the order $\varepsilon \lVert \mathbf K \rVert \lVert \mathbf x \rVert$,
+which can be far larger than $\varepsilon \lVert \mathbf f \rVert$. Take a copper bar with a uniform temperature of 293.15 K, divided into 2560 cells of
+1 mm and cooled at one end with 10 W/(m² K). Errors in the last digit of the temperatures give $\lVert \mathbf f - \mathbf K \mathbf x \rVert / \lVert \mathbf f \rVert = 5 \cdot 10^{-10}$,
+but $\eta = 10^{-16}$. The library accepts a solution if $\eta \le 10^{-12}$ in the maximum norm.
+
+Even then, a small residual does not guarantee a small error, which can be larger than $\eta$ by about twice the condition number. The error in the energy norm can
 be estimated from quantities the iteration computes anyway {{#cite meurant2021accurate}}.
 
 ## Multigrid

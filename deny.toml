@@ -1,8 +1,20 @@
 [graph]
 all-features = true
+# Check what is compiled for real targets. Without this list, dependencies behind test-only settings such as
+# `cfg(loom)` count as well, although no build contains them.
+targets = [
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+]
 
 [advisories]
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, not vulnerable; a macro used by faer at build time" },
+]
 
 [licenses]
 # Permissive licences only: the library must stay embeddable in closed products.
