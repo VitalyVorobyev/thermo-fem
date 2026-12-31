@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::SQRT_2;
 
 use super::{
-    ConductionModel, HeatBalance, Instant, System, ThermalError, ThermalLoads, Value, add_capacity,
+    Case, ConductionModel, HeatBalance, Instant, System, ThermalError, ThermalLoads, Value, add_capacity,
     find_region,
 };
 use crate::assembly::SymmetricMatrix;
@@ -52,7 +52,8 @@ pub struct TransientTemperature {
     /// Heat in J that entered the body since time 0, negative where it left. The sum is the heat stored. A jump
     /// of a prescribed temperature brings its heat at once, also at time 0.
     pub heat: HeatBalance,
-    /// Increase of the heat stored in the body since time 0 in J, `∫ ρ c (T - T_initial) dV`, where
+    /// Increase of the heat stored in the body since time 0 in J, computed from the temperatures alone. Its difference
+    /// from the sum of [`heat`](Self::heat) shows how much rounding has changed the solution. It is `∫ ρ c (T - T_initial) dV`, where
     /// `T_initial` is the field before prescribed temperatures took effect.
     pub stored: f64,
 }
@@ -74,6 +75,10 @@ const TR_BDF2: Method = Method {
     diagonal: GAMMA / 2.0,
     stages: &[(GAMMA, &[GAMMA / 2.0]), (1.0, &[SQRT_2 / 4.0, SQRT_2 / 4.0])],
 };
+
+/// Distance from a jump at which functions of time are read, as a fraction of the step. It must be far above the rounding
+/// of times, also after a conversion to a clock, and far below any change of a load that the step resolves.
+const JUMP_DISTANCE: f64 = 1e-6;
 
 /// `r = f - K T` at one instant, with the heat flows in W except those at prescribed temperatures.
 struct Flows {
@@ -128,9 +133,8 @@ impl<'a> TransientConduction<'a> {
     /// Integrates one load case from the temperature `initial` in K, and calls `output` at time 0 and at the end
     /// of every step. A value of `initial` that depends on time is taken at time 0.
     ///
-    /// Loads may jump only at the ends of intervals. There, a step uses the values that its own interval gives: a
-    /// function of time is evaluated at the end of an interval for the step before, and just after it for the
-    /// step that follows. Prescribed temperatures take effect at once, also at time 0, where they replace
+    /// Loads may jump only at the ends of intervals. There, a step uses the values that its own interval gives.
+    /// Prescribed temperatures take effect at once, also at time 0, where they replace
     /// `initial`. Other nodes do not jump. The output at the end of an interval shows the state before a jump there.
     ///
     /// Each call factorizes once for each step size; sizes that differ only by rounding count as the same.
@@ -157,32 +161,46 @@ impl<'a> TransientConduction<'a> {
             }
             start = interval.end;
         }
+        check_table("initial temperature", "all nodes", &initial)?;
         check_tables(loads, intervals)?;
-
-        let nodes = self.system.mesh.nodes().iter();
-        let initial = nodes
-            .map(|&at| initial.temperature_at("initial temperature", "all nodes", at, Instant::At(0.0)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut state = TransientTemperature {
-            time: 0.0,
-            values: initial.clone(),
-            heat: self.system.load(loads, Instant::After(0.0))?.1,
-            stored: 0.0,
-        };
-        state.heat = zeroed(&state.heat);
-        let mut flows = self.begin_interval(&mut state, loads)?;
-        state.stored = self.stored(&state.values, &initial);
-        output(&state);
 
         let step_sizes: Vec<f64> = std::iter::once(0.0)
             .chain(intervals.iter().map(|interval| interval.end))
             .zip(intervals)
             .map(|(start, interval)| (interval.end - start) / interval.steps as f64)
             .collect();
+
+        let nodes = self.system.mesh.nodes().iter();
+        let initial = nodes
+            .map(|&at| initial.temperature_at("initial temperature", "all nodes", at, Instant::At(0.0)))
+            .collect::<Result<Vec<_>, _>>()?;
+        // The equations are linear, so any temperature can count as zero. With one close to the solution, rounding errors
+        // of `K T` stay small; with absolute zero they heat bodies of thin layers noticeably in long steps.
+        let reference = initial.iter().sum::<f64>() / initial.len() as f64;
+        let initial: Vec<f64> = initial.iter().map(|value| value - reference).collect();
+        let case = Case { loads, reference };
+        let mut output = |state: &TransientTemperature| {
+            let values = state.values.iter().map(|value| value + reference).collect();
+            output(&TransientTemperature { values, heat: state.heat.clone(), ..*state });
+        };
+
+        let mut state = TransientTemperature {
+            time: 0.0,
+            values: initial.clone(),
+            heat: self.system.load(case, Instant::At(0.0))?.1,
+            stored: 0.0,
+        };
+        state.heat = zeroed(&state.heat);
+        // Without intervals, any step size shows the state after a jump at time 0.
+        let first_step = step_sizes.first().copied().unwrap_or(1.0);
+        let mut flows = self.begin_interval(&mut state, case, first_step)?;
+        state.stored = self.stored(&state.values, &initial);
+        output(&state);
+
         let mut matrices: Vec<StepMatrix> = Vec::new();
         for (index, interval) in intervals.iter().enumerate() {
             if index > 0 {
-                flows = self.begin_interval(&mut state, loads)?;
+                flows = self.begin_interval(&mut state, case, step_sizes[index])?;
             }
             // A factorization can take most of the memory, so keep only those still needed.
             matrices.retain(|matrix| step_sizes[index..].iter().any(|&step| is_same_step(step, matrix.step)));
@@ -198,12 +216,15 @@ impl<'a> TransientConduction<'a> {
             let start = state.time;
             for number in 1..=interval.steps {
                 let fraction = number as f64 / interval.steps as f64;
-                let end = if number == interval.steps {
-                    interval.end
+                let (time, end) = if number == interval.steps {
+                    let time = interval.end;
+                    (time, Instant::Before { time, distance: JUMP_DISTANCE * step })
                 } else {
-                    start + (interval.end - start) * fraction
+                    let time = start + (interval.end - start) * fraction;
+                    (time, Instant::At(time))
                 };
-                flows = self.advance(&mut state, flows, loads, end, &method, &matrices[known])?;
+                flows = self.advance(&mut state, flows, case, end, &method, &matrices[known])?;
+                state.time = time;
                 state.stored = self.stored(&state.values, &initial);
                 output(&state);
             }
@@ -211,33 +232,34 @@ impl<'a> TransientConduction<'a> {
         Ok(())
     }
 
-    /// Lets prescribed temperatures jump and returns the flows just after that.
+    /// Lets prescribed temperatures jump and returns the flows just after that. `step` is the size of the next step.
     fn begin_interval(
         &self,
         state: &mut TransientTemperature,
-        loads: &ThermalLoads<'_>,
+        case: Case<'_>,
+        step: f64,
     ) -> Result<Flows, ThermalError> {
-        let time = Instant::After(state.time);
-        let (values, owners) = self.system.prescribed_values(loads, time)?;
+        let time = Instant::After { time: state.time, distance: JUMP_DISTANCE * step };
+        let (values, owners) = self.system.prescribed_values(case, time)?;
         let mut heat = vec![0.0; values.len()];
         for node in (0..values.len()).filter(|&node| owners[node].is_some()) {
             heat[node] = self.nodal_capacity[node] * (values[node] - state.values[node]);
             state.values[node] = values[node];
         }
         state.heat.add_prescribed(&owners, &heat);
-        let (load, heat) = self.system.load(loads, time)?;
-        self.flows(loads, time, &state.values, &load, heat)
+        let (load, heat) = self.system.load(case, time)?;
+        self.flows(case, time, &state.values, &load, heat)
     }
 
     fn flows(
         &self,
-        loads: &ThermalLoads<'_>,
+        case: Case<'_>,
         time: Instant,
         temperature: &[f64],
         load: &[f64],
         mut heat: HeatBalance,
     ) -> Result<Flows, ThermalError> {
-        self.system.add_convection(loads, time, temperature, &mut heat)?;
+        self.system.add_convection(case, time, temperature, &mut heat)?;
         let conducted = self.system.matrix.multiply(temperature);
         Ok(Flows { residual: load.iter().zip(conducted).map(|(f, k)| f - k).collect(), heat })
     }
@@ -248,13 +270,13 @@ impl<'a> TransientConduction<'a> {
         Ok(StepMatrix { step, matrix, factorization })
     }
 
-    /// Takes one step to the time `end`. `flows` are those at its start, and those at its end are returned.
+    /// Takes one step to the time `end` and leaves it to the caller to set the time. `flows` are those at its start, and those at its end are returned.
     fn advance(
         &self,
         state: &mut TransientTemperature,
         flows: Flows,
-        loads: &ThermalLoads<'_>,
-        end: f64,
+        case: Case<'_>,
+        end: Instant,
         method: &Method,
         StepMatrix { step, matrix, factorization }: &StepMatrix,
     ) -> Result<Flows, ThermalError> {
@@ -272,16 +294,15 @@ impl<'a> TransientConduction<'a> {
         let mut temperature = Vec::new();
         let mut owners = Vec::new();
         for &(fraction, weights) in method.stages {
-            let time =
-                Instant::At(if fraction < 1.0 { state.time + fraction * (end - state.time) } else { end });
-            let (load, heat) = self.system.load(loads, time)?;
+            let time = if fraction < 1.0 { Instant::At(state.time + fraction * step) } else { end };
+            let (load, heat) = self.system.load(case, time)?;
             let mut right = combine(weights, &stages);
             right.iter_mut().zip(&load).for_each(|(sum, f)| *sum += step * method.diagonal * f);
             let values;
-            (values, owners) = self.system.prescribed_values(loads, time)?;
+            (values, owners) = self.system.prescribed_values(case, time)?;
             let solution = factorization.solve(&elimination.reduce_load(matrix, &right, &values))?;
             temperature = elimination.expand(&solution.values, &values);
-            stages.push(self.flows(loads, time, &temperature, &load, heat)?);
+            stages.push(self.flows(case, time, &temperature, &load, heat)?);
         }
 
         // Heat over the step, with the weights of the last stage. What the balance `C ΔT = ∫ r dt` lacks at a node
@@ -295,7 +316,6 @@ impl<'a> TransientConduction<'a> {
         for (weight, stage) in weights.iter().zip(&stages) {
             state.heat.add_scaled(step * weight, &stage.heat);
         }
-        state.time = end;
         state.values = temperature;
         Ok(stages.swap_remove(stages.len() - 1))
     }
@@ -313,6 +333,19 @@ fn zeroed(heat: &HeatBalance) -> HeatBalance {
     zero
 }
 
+/// Checks that a value given as a table is complete.
+fn check_table(quantity: &'static str, name: &str, value: &Value<'_>) -> Result<(), ThermalError> {
+    let Value::Table(pairs) = value else { return Ok(()) };
+    let is_finite = pairs.iter().all(|(time, value)| time.is_finite() && value.is_finite());
+    // Of three pairs with the same time, the second one would have no meaning.
+    let ascends = pairs.is_sorted_by(|a, b| a.0 <= b.0) && pairs.windows(3).all(|w| w[0].0 < w[2].0);
+    if !pairs.is_empty() && is_finite && ascends {
+        Ok(())
+    } else {
+        Err(ThermalError::Table { quantity, name: name.into() })
+    }
+}
+
 /// Checks that tables are complete and jump only at the ends of intervals.
 fn check_tables(loads: &ThermalLoads<'_>, intervals: &[Interval]) -> Result<(), ThermalError> {
     let quantities = [
@@ -324,13 +357,8 @@ fn check_tables(loads: &ThermalLoads<'_>, intervals: &[Interval]) -> Result<(), 
     let last = intervals.last().map_or(0.0, |interval| interval.end);
     for (quantity, values) in quantities {
         for (name, value) in values {
+            check_table(quantity, name, value)?;
             let Value::Table(pairs) = value else { continue };
-            let is_finite = pairs.iter().all(|(time, value)| time.is_finite() && value.is_finite());
-            // Of three pairs with the same time, the second one would have no meaning.
-            let ascends = pairs.is_sorted_by(|a, b| a.0 <= b.0) && pairs.windows(3).all(|w| w[0].0 < w[2].0);
-            if pairs.is_empty() || !is_finite || !ascends {
-                return Err(ThermalError::Table { quantity, name: name.clone() });
-            }
             let is_jump = |pair: &&[(f64, f64)]| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1;
             let is_inside = |time: f64| {
                 time > 0.0 && time < last && intervals.iter().all(|interval| interval.end != time)

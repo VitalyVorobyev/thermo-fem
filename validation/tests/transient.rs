@@ -15,7 +15,7 @@ use thermo_fem::thermal::{
     ConductionModel, HeatBalance, Interval, SteadyConduction, ThermalLoads, TimeMethod, TransientConduction,
     TransientTemperature, Value,
 };
-use validation::meshes::{Degree, block, grid};
+use validation::meshes::{Degree, ball, block, graded, grid};
 use validation::quadrature::l2_error;
 
 type Vector = [f64; 3];
@@ -713,5 +713,76 @@ fn insulated_block_ends_at_its_mean_temperature() {
                 assert_eq!(entered(&output.heat), 0.0, "{case}: heat through an insulated surface");
             }
         }
+    }
+}
+
+/// A body of uniform temperature without loads stays as it is, also with thin layers and long steps, where the
+/// conductances are so large that rounding errors of absolute temperatures would act as heat sources.
+#[test]
+fn a_body_in_equilibrium_does_not_drift() {
+    const LEVEL: f64 = 300.0;
+    // Copper, 20 mm long. The thinnest layer has less than 1 µm.
+    let layers = graded(0.02, 16, 2e4);
+    assert!(layers[1] < 1e-6, "{layers:?}");
+    let mut model = ConductionModel::default();
+    model.conductivities.insert("body".into(), Conductivity::isotropic(390.0).expect("positive"));
+    let intervals = [Interval { end: 500.0 * 86400.0, steps: 500 }];
+    for (degree, method) in
+        [Degree::Linear, Degree::Quadratic].into_iter().flat_map(|d| METHODS.map(|m| (d, m)))
+    {
+        let mesh = Mesh::new(grid(degree, [&layers, &[0.0, 0.002], &[0.0, 0.002]])).expect("valid mesh");
+        let problem = TransientConduction::new(&mesh, &model, &capacities(3.45e6), &SparseCholesky)
+            .expect("valid model");
+        let mut last = Vec::new();
+        problem
+            .solve(Value::Uniform(LEVEL), &ThermalLoads::default(), &intervals, method, |output| {
+                last.clone_from(&output.values);
+            })
+            .expect("valid loads");
+        let drift = largest_difference(&last, &vec![LEVEL; last.len()]) / LEVEL;
+        println!("{degree:?}, {method:?}: relative drift {drift:.1e}");
+        assert!(drift <= SOLVER_PRECISION, "{degree:?}, {method:?}: {drift:e}");
+    }
+}
+
+/// With a uniform source, an insulated body of one material warms uniformly by `Q t / ρc`, whatever its shape. On
+/// curved elements this needs the same mapping in the capacity and in the source.
+#[test]
+fn insulated_ball_warms_uniformly() {
+    let mesh = Mesh::new(ball(Degree::Quadratic, 1)).expect("valid mesh");
+    let mut model = ConductionModel::default();
+    model.conductivities.insert("ball".into(), Conductivity::isotropic(10.0).expect("positive"));
+    let capacity = BTreeMap::from([("ball".to_owned(), CAPACITY)]);
+    let problem = TransientConduction::new(&mesh, &model, &capacity, &SparseCholesky).expect("valid model");
+    let mut loads = ThermalLoads::default();
+    // 10 K in 100 s.
+    loads.sources.insert("ball".into(), Value::Uniform(0.1 * CAPACITY));
+    for method in METHODS {
+        let outputs = integrate(&problem, Value::Uniform(COLD), &loads, 100.0, 4, method);
+        let error = largest_difference(&outputs[4].values, &vec![COLD + 10.0; mesh.nodes().len()]) / COLD;
+        assert!(error <= SOLVER_PRECISION, "{method:?}: {error:e}");
+    }
+}
+
+/// When the temperatures of two opposite faces jump by different amounts, each face takes up the heat of its own
+/// nodes. On linear elements, the shape functions of these nodes add up to a function that falls from 1 at the face
+/// to 0 at the next layer of nodes, so half a layer of cells warms by the jump.
+#[test]
+fn heat_of_a_jump_belongs_to_its_surface() {
+    let cells = [5, 4, 3];
+    let mesh = Mesh::new(block(Degree::Linear, SIZE, cells, 0.0)).expect("valid mesh");
+    let mut model = ConductionModel::default();
+    model.conductivities.insert("body".into(), conductivity());
+    model.prescribed.extend(["x0".to_owned(), "x1".to_owned()]);
+    let problem =
+        TransientConduction::new(&mesh, &model, &capacities(CAPACITY), &SparseCholesky).expect("valid model");
+    let mut loads = ThermalLoads::default();
+    loads.temperatures.insert("x0".into(), Value::Uniform(COLD + 30.0));
+    loads.temperatures.insert("x1".into(), Value::Uniform(COLD - 10.0));
+    let start = &integrate(&problem, Value::Uniform(COLD), &loads, 1.0, 1, TimeMethod::TrBdf2)[0];
+    let half_layer = CAPACITY * SIZE[0] / cells[0] as f64 / 2.0 * SIZE[1] * SIZE[2];
+    for (name, jump) in [("x0", 30.0), ("x1", -10.0)] {
+        let error = start.heat.prescribed[name] / (half_layer * jump) - 1.0;
+        assert!(error.abs() <= SOLVER_PRECISION, "{name}: {:?}", start.heat.prescribed);
     }
 }

@@ -40,8 +40,8 @@ pub enum Value<'a> {
     /// Before the first and after the last pair, their values continue. Two pairs with the same time make a jump:
     /// the first one ends the past, the second one starts the future.
     Table(&'a [(f64, f64)]),
-    /// Function of the global coordinates and the time. If it jumps at the end of an interval, it must return the old
-    /// value at exactly this time, as in `if t <= end { old } else { new }`.
+    /// Function of the global coordinates and the time. At the ends of intervals it may jump. The values on both sides
+    /// are extrapolated from 1e-6 and 2e-6 of a step away, so its value at exactly this time does not matter.
     History(&'a (dyn Fn([f64; 3], f64) -> f64 + Sync)),
 }
 
@@ -76,15 +76,25 @@ struct System<'a> {
     elimination: Elimination,
 }
 
+/// Load case, with the temperature that counts as zero in the calculation.
+#[derive(Clone, Copy)]
+struct Case<'l> {
+    loads: &'l ThermalLoads<'l>,
+    /// In K. [`System`] takes and returns all temperatures relative to this one.
+    reference: f64,
+}
+
 /// When a value is needed.
 #[derive(Debug, Clone, Copy)]
 enum Instant {
     /// The problem has no time.
     Steady,
-    /// At this time in s, or before a jump at this time.
+    /// At this time in s, where nothing jumps.
     At(f64),
-    /// After a jump at this time in s.
-    After(f64),
+    /// Before a jump at `time` in s. The state before it lasts for much longer than `distance`.
+    Before { time: f64, distance: f64 },
+    /// After a jump at `time` in s. The state after it lasts for much longer than `distance`.
+    After { time: f64, distance: f64 },
 }
 
 /// Temperature field of one load case.
@@ -295,12 +305,13 @@ impl<'a> SteadyConduction<'a> {
     pub fn solve(&self, loads: &ThermalLoads<'_>) -> Result<SteadyTemperature, ThermalError> {
         let System { matrix, elimination, .. } = &self.system;
         self.system.check_names(loads)?;
-        let (load, mut heat) = self.system.load(loads, Instant::Steady)?;
-        let (values, owners) = self.system.prescribed_values(loads, Instant::Steady)?;
+        let case = Case { loads, reference: 0.0 };
+        let (load, mut heat) = self.system.load(case, Instant::Steady)?;
+        let (values, owners) = self.system.prescribed_values(case, Instant::Steady)?;
         let solution = self.factorization.solve(&elimination.reduce_load(matrix, &load, &values))?;
         let temperature = elimination.expand(&solution.values, &values);
         heat.add_prescribed(&owners, &elimination.reactions(matrix, &load, &temperature));
-        self.system.add_convection(loads, Instant::Steady, &temperature, &mut heat)?;
+        self.system.add_convection(case, Instant::Steady, &temperature, &mut heat)?;
         Ok(SteadyTemperature { values: temperature, heat, backward_error: solution.backward_error })
     }
 }
@@ -363,7 +374,11 @@ impl<'a> System<'a> {
     }
 
     /// Load vector, and the heat flows that do not depend on the temperature. The others are zero.
-    fn load(&self, loads: &ThermalLoads<'_>, time: Instant) -> Result<(Vec<f64>, HeatBalance), ThermalError> {
+    fn load(
+        &self,
+        Case { loads, reference }: Case<'_>,
+        time: Instant,
+    ) -> Result<(Vec<f64>, HeatBalance), ThermalError> {
         let mut heat = HeatBalance::default();
         let mut load = vec![0.0; self.mesh.nodes().len()];
         for (name, value) in &loads.sources {
@@ -392,7 +407,7 @@ impl<'a> System<'a> {
             let (surface, film) = self.films[name];
             integrate_surface(self.mesh, surface, |point| {
                 let ambient = value.temperature_at("ambient temperature", name, point.position, time)?;
-                point.add_to(&mut load, film * ambient * point.measure);
+                point.add_to(&mut load, film * (ambient - reference) * point.measure);
                 Ok(())
             })?;
             heat.convection.insert(name.clone(), 0.0);
@@ -404,7 +419,7 @@ impl<'a> System<'a> {
     /// Adds the heat flows through surfaces with convection.
     fn add_convection(
         &self,
-        loads: &ThermalLoads<'_>,
+        Case { loads, reference }: Case<'_>,
         time: Instant,
         temperature: &[f64],
         heat: &mut HeatBalance,
@@ -414,7 +429,7 @@ impl<'a> System<'a> {
             let mut total = 0.0;
             integrate_surface(self.mesh, surface, |point| {
                 let ambient = value.at("ambient temperature", name, point.position, time)?;
-                total += film * (ambient - point.interpolate(temperature)) * point.measure;
+                total += film * (ambient - reference - point.interpolate(temperature)) * point.measure;
                 Ok(())
             })?;
             *heat.convection.entry(name.clone()).or_default() += total;
@@ -425,7 +440,7 @@ impl<'a> System<'a> {
     /// Prescribed temperature of every node, zero for free ones, and the name that prescribes it.
     fn prescribed_values(
         &self,
-        loads: &ThermalLoads<'_>,
+        Case { loads, reference }: Case<'_>,
         time: Instant,
     ) -> Result<(Vec<f64>, Vec<Option<&str>>), ThermalError> {
         let mut values = vec![0.0; self.mesh.nodes().len()];
@@ -445,6 +460,9 @@ impl<'a> System<'a> {
                     Some(_) => {}
                 }
             }
+        }
+        for (value, _) in values.iter_mut().zip(&owners).filter(|(_, owner)| owner.is_some()) {
+            *value -= reference;
         }
         Ok((values, owners))
     }
@@ -486,9 +504,16 @@ impl Value<'_> {
             (Self::Table(_) | Self::History(_), Instant::Steady) => {
                 return Err(ThermalError::TimeDependent { quantity, name: name.into() });
             }
-            (Self::Table(pairs), Instant::At(_) | Instant::After(_)) => interpolate_table(pairs, time),
+            (Self::Table(pairs), _) => interpolate_table(pairs, time),
             (Self::History(function), Instant::At(time)) => function(at, time),
-            (Self::History(function), Instant::After(time)) => function(at, time.next_up()),
+            // Read a little away from the jump, the function gives the value of the right side, even if it rounds the
+            // time in a conversion to other units. Extrapolating removes the effect of the distance on smooth functions.
+            (Self::History(function), Instant::Before { time, distance }) => {
+                2.0 * function(at, time - distance) - function(at, time - 2.0 * distance)
+            }
+            (Self::History(function), Instant::After { time, distance }) => {
+                2.0 * function(at, time + distance) - function(at, time + 2.0 * distance)
+            }
         };
         if is_valid(value) {
             Ok(value)
@@ -503,8 +528,10 @@ fn interpolate_table(pairs: &[(f64, f64)], time: Instant) -> f64 {
     // `next` is the first pair that is not yet over, so the pairs around it have different times.
     let (time, next) = match time {
         Instant::Steady => return f64::NAN,
-        Instant::At(time) => (time, pairs.partition_point(|pair| pair.0 < time)),
-        Instant::After(time) => (time, pairs.partition_point(|pair| pair.0 <= time)),
+        Instant::At(time) | Instant::Before { time, .. } => {
+            (time, pairs.partition_point(|pair| pair.0 < time))
+        }
+        Instant::After { time, .. } => (time, pairs.partition_point(|pair| pair.0 <= time)),
     };
     match (next.checked_sub(1).map(|last| pairs[last]), pairs.get(next)) {
         (Some((t0, v0)), Some(&(t1, v1))) => v0 + (v1 - v0) * ((time - t0) / (t1 - t0)),

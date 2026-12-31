@@ -741,6 +741,18 @@ fn tables_are_checked() {
             }
         }
     }
+    let mesh = two_elements();
+    let (model, capacities) = valid_model();
+    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    for table in bad {
+        let mut outputs = 0;
+        let intervals = [interval(1.0, 1)];
+        let result =
+            problem
+                .solve(Value::Table(table), &valid_loads(), &intervals, TimeMethod::TrBdf2, |_| outputs += 1);
+        assert!(matches!(result, Err(ThermalError::Table { .. })), "initial {table:?}: {result:?}");
+        assert_eq!(outputs, 0, "initial {table:?}");
+    }
 }
 
 /// A step across a jump would smear it, so jumps have to be where an interval ends. A change of slope needs nothing.
@@ -879,4 +891,91 @@ fn step_sizes_that_differ_by_rounding_share_a_factorization() {
     integrate(&problem, Value::Uniform(290.0), &valid_loads(), &intervals, TimeMethod::TrBdf2)
         .expect("valid loads");
     assert_eq!(solver.factorizations.load(Ordering::Relaxed), 1);
+}
+
+/// Functions often convert the time first. The jump must survive the rounding of that.
+#[test]
+fn functions_may_convert_the_time_before_they_compare_it() {
+    let mesh = one_element();
+    let (mut model, capacities) = one_free_node();
+    model.film_coefficients.clear();
+    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let name = model.prescribed.first().expect("a prescribed surface").as_str();
+    let face = mesh.surface(name).expect("a surface").facets()[0].face;
+    let node = mesh.face_nodes(face).next().expect("a prescribed node");
+    let hours = |_: [f64; 3], t: f64| if t / 3600.0 <= 0.0 { 290.0 } else { 390.0 };
+    let clock = |_: [f64; 3], t: f64| if 28800.0 + t <= 28900.0 { 290.0 } else { 390.0 };
+    let loads = ThermalLoads {
+        temperatures: BTreeMap::from([(name.to_owned(), Value::History(&hours))]),
+        ..Default::default()
+    };
+    let start =
+        integrate(&problem, Value::Uniform(290.0), &loads, &[], TimeMethod::TrBdf2).expect("valid loads");
+    assert_eq!(start[0].values[node], 390.0, "without intervals");
+    // The output at time 0 shows the state after the jump, the one at the end of an interval the state before it.
+    for (function, jump, expected) in [
+        (Value::History(&hours), 0.0, [390.0, 390.0, 390.0]),
+        (Value::History(&clock), 100.0, [290.0, 290.0, 390.0]),
+    ] {
+        let loads = ThermalLoads {
+            temperatures: BTreeMap::from([(name.to_owned(), function)]),
+            ..Default::default()
+        };
+        let intervals = [interval(100.0, 1), interval(101.0, 1)];
+        for method in METHODS {
+            let outputs =
+                integrate(&problem, Value::Uniform(290.0), &loads, &intervals, method).expect("valid loads");
+            let held: Vec<_> = outputs.iter().map(|output| output.values[node]).collect();
+            assert_eq!(held, expected, "{method:?}, jump at {jump} s");
+            // The free node still has 290 K when the jump happens, so the first step after it starts there; with the old
+            // value at its start, TR-BDF2 would heat the node less.
+            let table = [(jump, 290.0), (jump, 390.0)];
+            let loads = ThermalLoads {
+                temperatures: BTreeMap::from([(name.to_owned(), Value::Table(&table))]),
+                ..Default::default()
+            };
+            let same =
+                integrate(&problem, Value::Uniform(290.0), &loads, &intervals, method).expect("valid loads");
+            for (found, expected) in outputs.iter().zip(&same) {
+                assert_same(
+                    std::slice::from_ref(found),
+                    std::slice::from_ref(expected),
+                    "function and table",
+                );
+            }
+        }
+    }
+}
+
+/// `0.3` and `0.1 + 0.2` are neighbouring numbers. A jump meant for the end of an interval must not depend on which
+/// one is written where, nor on the value the function has at exactly this time.
+#[test]
+fn jumps_of_functions_may_miss_the_end_of_an_interval_by_rounding() {
+    let times = [0.3, 0.1 + 0.2];
+    assert_ne!(times[0], times[1], "the times differ by rounding");
+    for (jump, end) in times.iter().flat_map(|&jump| times.map(|end| (jump, end))) {
+        let includes = move |_: [f64; 3], t: f64| if t <= jump { 0.0 } else { 100.0 };
+        let excludes = move |_: [f64; 3], t: f64| if t < jump { 0.0 } else { 100.0 };
+        for source in [Value::History(&includes), Value::History(&excludes)] {
+            let outputs = insulated(source, Value::Uniform(300.0), &[interval(end, 1), interval(1.3, 1)]);
+            for value in &outputs[1].values {
+                assert_close(*value, 300.0, 300.0, "nothing before the jump");
+            }
+            for value in &outputs[2].values {
+                assert_close(*value, 400.0, 300.0, "100 K/s for 1 s");
+            }
+        }
+    }
+}
+
+#[test]
+fn step_sizes_that_differ_by_more_than_rounding_do_not_share_a_factorization() {
+    let mesh = two_elements();
+    let (model, capacities) = valid_model();
+    let solver = Counting::default();
+    let problem = TransientConduction::new(&mesh, &model, &capacities, &solver).expect("valid model");
+    let intervals = [interval(1.0, 1), interval(2.000_001, 1)];
+    integrate(&problem, Value::Uniform(290.0), &valid_loads(), &intervals, TimeMethod::TrBdf2)
+        .expect("valid loads");
+    assert_eq!(solver.factorizations.load(Ordering::Relaxed), 2);
 }

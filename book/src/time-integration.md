@@ -47,6 +47,24 @@ the equation does not hold by itself; the difference between its two sides is th
 If a prescribed temperature jumps, its nodes take the new value at once and the others keep theirs. The heat for this is
 $\sum_a \Delta T_a \int \rho c_p N_a\, dV$ over the nodes $a$ that jump. It belongs to the finite size of the elements and vanishes as the mesh is refined.
 
+The heat stored is computed from the temperatures alone. Its difference from the heat that entered shows how much rounding has changed the solution. To
+keep this small, the calculation uses temperatures relative to the mean initial temperature: with absolute values, rounding errors of $\mathbf K \mathbf T$ would act
+as heat sources in thin layers with large conductance. In an insulated copper bar with layers of 0.5 µm that warms by 10 K in 1000 steps of one day, the remaining
+error is 2·10⁻⁵ of the warming, and the difference shows the same value.
+
+## Long steps after a sudden change
+
+An exact solution approaches its new steady state from one side. In one step, a mode that decays as $e^{-\lambda t}$ is multiplied with TR-BDF2 by
+
+$$ R(y) = \frac{1 - (\sqrt 2 - 1)\, y}{(1 + d\,y)^2}, \qquad y = \lambda\, \Delta t . $$
+
+This is negative for $y > 1 + \sqrt 2 \approx 2.4$ and has its minimum $-(\sqrt 2 - 1)/2 \approx -0.21$ at $y = 4 + 3\sqrt 2 \approx 8.2$. A step much longer than the time constant
+$1/\lambda$ of a body can therefore overshoot by up to 21 % of the jump. A block at 400 K that cools in surroundings of 300 K reaches 279 K after one
+step of 8.2 time constants, then 304 K and 299 K. The deviation shrinks at least by a factor of 4.8 in each step, so the steady state is not affected.
+
+To follow the transition, take several steps per time constant after each jump. If only the later state matters, backward Euler is the safe choice for long steps: its factor
+$1/(1 + y)$ is always positive.
+
 ## Step size
 
 A warm-up curve passes from seconds to hours, so a fixed step wastes most of its effort. Step sizes follow from the error estimate; filter-based
