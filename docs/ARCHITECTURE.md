@@ -32,7 +32,7 @@ External tools must be able to swap CalculiX and `thermo-fem` without changing d
 `docs/CONVENTIONS.md`.
 
 **Problem** = mesh with named regions, surfaces and node sets, plus:
-- material per region: k (isotropic or orthotropic), ρ, c_p, elasticity (isotropic E, ν or orthotropic), α (same),
+- material per region: k (isotropic or orthotropic), ρ, c_p (needed for transient analysis), elasticity (isotropic E, ν or orthotropic), α (same),
   optional orientation, optional stress-free temperature (default: one global value), element formulation (standard or nearly incompressible);
 - thermal (constant or tabulated in time): prescribed T, flux, volumetric source, convection, radiation to ambient, interface conductance;
 - mechanical: prescribed components of u, pressure, traction, nodal force, gravity, 3-2-1 supports;
@@ -46,8 +46,8 @@ External tools must be able to swap CalculiX and `thermo-fem` without changing d
 energy or force balance, iteration counts, and the supports used. One result per load case. Named surfaces can be evaluated at any face point with shape functions,
 because optical post-processing needs it (`book/src/optics.md`). Zernike fits and optical formats stay downstream.
 
-**Files.** The manifest is TOML with a format version; unknown keys are errors (`book/src/usage.md`). Results are a binary VTU with all fields, a
-`report.json`, and optionally `nodal.csv`. The VTU also holds mesh tags (`node`, `element`) and the index of each element's `region`; its
+**Files.** The manifest is TOML with a format version; unknown keys are errors (`book/src/usage.md`). Results are a binary VTU with all fields (one per
+output time, listed in a PVD file, if transient), a `report.json`, and optionally `nodal.csv`. The VTU also holds mesh tags (`node`, `element`) and the index of each element's `region`; its
 arrays are inline base64, because the raw appended form is not valid XML and `meshio` fails to read it without compression. `nodal.csv` has the
 columns of the reference data (`docs/VERIFICATION.md`), then `case` and `region`; `region` is set only where a node has two values at an
 interface. These formats may still change before release 0.1.

@@ -84,6 +84,20 @@ pub fn write_vtu(
     write().map_err(|source| VtuError::Io { path: path.display().to_string(), source })
 }
 
+/// Writes a ParaView collection (PVD): the times in s of several result files, which then open as one animation.
+/// The paths are relative to the collection.
+pub fn write_collection(path: impl AsRef<Path>, files: &[(f64, String)]) -> Result<(), VtuError> {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\"?>\n<VTKFile type=\"Collection\" version=\"0.1\">\n<Collection>\n",
+    );
+    for (time, file) in files {
+        xml += &format!("<DataSet timestep=\"{time:?}\" file=\"{}\"/>\n", escape(file));
+    }
+    xml += "</Collection>\n</VTKFile>\n";
+    let path = path.as_ref();
+    std::fs::write(path, xml).map_err(|source| VtuError::Io { path: path.display().to_string(), source })
+}
+
 fn check(fields: &[Field], place: &'static str, expected: usize, reserved: &[&str]) -> Result<(), VtuError> {
     let mut names: HashSet<&str> = reserved.iter().copied().collect();
     for field in fields {

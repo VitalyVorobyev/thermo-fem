@@ -57,6 +57,172 @@ fn a_problem_is_solved_and_written() {
     assert!(number(&case["backward_error"]) < 1e-14);
 }
 
+/// The warm-up of an assembly from its problem file, against CalculiX on the same mesh. Limits as in the parity test in
+/// `validation`: fractions of the temperature range at each time.
+#[test]
+fn a_transient_problem_is_solved_and_written() {
+    let output = directory("transient");
+    let problem = format!("{VALIDATION}/cases/warmup_assembly/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+
+    let read = |path: &Path| thermo_fem_io::read_nodal(path).expect("nodal values");
+    let expected = read(&Path::new(VALIDATION).join("reference/warmup_assembly/nodal.csv"));
+    let found: HashMap<_, _> = read(&output.join("nodal.csv"))
+        .iter()
+        .map(|r| ((r.time.to_bits(), r.node), r.temperature.expect("a temperature")))
+        .collect();
+    assert_eq!(found.len(), expected.len());
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let case = &report["cases"]["warmup"];
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    assert!(number(&case["steps"]["accepted"]) >= 7.0, "{case}");
+    let outputs = case["outputs"].as_array().expect("outputs");
+    let collection = std::fs::read_to_string(output.join("warmup.pvd")).expect("a collection");
+
+    let times = [5.0, 20.0, 60.0, 200.0, 600.0, 800.0, 2400.0];
+    assert_eq!(outputs.len(), times.len());
+    for (i, time) in times.into_iter().enumerate() {
+        let expected: Vec<_> = expected.iter().filter(|r| r.time == time).collect();
+        let values = expected.iter().map(|r| r.temperature.expect("a temperature"));
+        let [low, high] = [values.clone().fold(f64::MAX, f64::min), values.fold(f64::MIN, f64::max)];
+        let limit = if time == 5.0 { 1e-3 } else { 1e-4 } * (high - low);
+        for r in &expected {
+            let difference = found[&(time.to_bits(), r.node)] - r.temperature.expect("a temperature");
+            assert!(difference.abs() <= limit, "{time} s, node {}: {difference} K", r.node);
+        }
+
+        let output_report = &outputs[i];
+        assert_eq!(number(&output_report["time"]), time);
+        assert!((number(&output_report["temperature"]["maximum"]) - high).abs() <= limit);
+        // Heat since time 0: 1e7 and later 3e6 W/m³ in 14 x 18 x 4 mm³, 5000 W/m² on 30 x 24 mm² after the ramp of 60 s.
+        let source = 1.008e-6 * (1e7 * time.min(600.0) + 3e6 * (time - 600.0).max(0.0));
+        let flux = 3.6 * if time < 60.0 { time * time / 120.0 } else { time - 30.0 };
+        let heat = &output_report["heat"];
+        assert!((number(&heat["source"]["module"]) / source - 1.0).abs() < 1e-9, "{heat}");
+        assert!((number(&heat["flux"]["lit"]) / flux - 1.0).abs() < 1e-9, "{heat}");
+        let entered =
+            source + flux + number(&heat["convection"]["mount"]) + number(&heat["convection"]["air"]);
+        assert!(
+            (entered - number(&output_report["stored"])).abs() < 1e-9 * (source + flux),
+            "{output_report}"
+        );
+        assert!(number(&heat["imbalance"]).abs() < 1e-9 * (source + flux), "{heat}");
+
+        let file = format!("warmup-{:04}.vtu", i + 1);
+        assert!(output.join(&file).exists(), "{file}");
+        assert!(collection.contains(&format!("timestep=\"{time:?}\" file=\"{file}\"")), "{collection}");
+    }
+    assert!(!output.join("warmup.vtu").exists());
+}
+
+/// Case `drift`: two prescribed temperatures that agree until 60 s and then drift apart at their common edge, which stops it after
+/// two of three outputs. Case `steady` has no such problem.
+fn write_drifting_problem(path: &Path) {
+    let text = std::fs::read_to_string(format!("{VALIDATION}/cases/warmup_assembly/problem.toml"));
+    let text = text.expect("the problem of the warm-up");
+    let start = text.find("[convection]").expect("a section");
+    let text = text[..start].replace("../../reference", &format!("{VALIDATION}/reference"))
+        + r#"
+[transient]
+initial = "22 °C"
+output_times = [5.0, 60.0, 200.0]
+tolerance = 0.1
+
+[cases.drift]
+temperature = { lit = "22 °C", air = [[60.0, 295.15], [100.0, 300.0]] }
+flux = { mount = 100.0 }
+
+[cases.steady]
+temperature = { lit = "22 °C", air = "22 °C" }
+flux = { mount = 100.0 }
+"#;
+    std::fs::write(path, text).expect("own file");
+}
+
+/// The results so far and the other case remain, and nothing in the directory is from an earlier run.
+#[test]
+fn a_case_that_fails_late_costs_no_other_results() {
+    let output = directory("late");
+    std::fs::create_dir_all(&output).expect("own directory");
+    let problem = output.join("problem.toml");
+    write_drifting_problem(&problem);
+    // The first one would be the third output of the case that fails, and the second one is from before the problem was transient.
+    // The others can be steady results of other problems.
+    let old = ["drift-0003.vtu", "steady.vtu", "drift-0004.vtu", "drift-2024.vtu", "other-0001.vtu"];
+    for file in old {
+        std::fs::write(output.join(file), "old").expect("own file");
+    }
+    let [problem, directory] = [&problem, &output].map(|path| path.to_str().expect("UTF-8"));
+    let result = run(&["solve", problem, "--output", directory, "--csv"]);
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{message}");
+    assert!(message.contains("`drift`") && message.contains("different temperatures"), "{message}");
+
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let [drift, steady] = ["drift", "steady"].map(|name| &report["cases"][name]);
+    assert!(drift["error"].as_str().is_some_and(|e| e.contains("different temperatures")), "{drift}");
+    assert_eq!(drift["outputs"].as_array().map(Vec::len), Some(2));
+    assert!(steady.get("error").is_none() && steady["steps"]["accepted"].is_u64(), "{steady}");
+    assert_eq!(steady["outputs"].as_array().map(Vec::len), Some(3));
+
+    let nodes = report["mesh"]["nodes"].as_u64().expect("a number") as usize;
+    let records = thermo_fem_io::read_nodal(output.join("nodal.csv")).expect("nodal values");
+    let count = |case: &str| records.iter().filter(|r| r.case.as_deref() == Some(case)).count();
+    assert_eq!([count("drift"), count("steady")], [2 * nodes, 3 * nodes]);
+    let collection = |name: &str| std::fs::read_to_string(output.join(name)).expect("a collection");
+    assert_eq!(collection("drift.pvd").matches("<DataSet").count(), 2);
+    assert_eq!(collection("steady.pvd").matches("<DataSet").count(), 3);
+    assert!(output.join("drift-0002.vtu").exists());
+    assert_eq!(old.map(|file| output.join(file).exists()), [false, false, true, true, true]);
+}
+
+/// The second output of the case `steady` cannot be written, because a directory has its name.
+#[test]
+fn an_output_that_cannot_be_written_costs_no_other_results() {
+    let output = directory("blocked");
+    std::fs::create_dir_all(output.join("steady-0002.vtu")).expect("own directory");
+    let problem = output.join("problem.toml");
+    write_drifting_problem(&problem);
+    std::fs::write(output.join("nodal.csv"), "own data").expect("own file");
+    let [problem, directory] = [&problem, &output].map(|path| path.to_str().expect("UTF-8"));
+    let result = run(&["solve", problem, "--output", directory]);
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{message}");
+    // Both reasons, also that of the case before.
+    assert!(message.contains("different temperatures"), "{message}");
+    assert!(message.contains("cannot write to") && message.contains("steady-0002.vtu"), "{message}");
+
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let steady = &report["cases"]["steady"];
+    assert!(steady["error"].as_str().is_some_and(|e| e.contains("steady-0002.vtu")), "{steady}");
+    assert_eq!(steady["outputs"].as_array().map(Vec::len), Some(1));
+    let collection = std::fs::read_to_string(output.join("steady.pvd")).expect("a collection");
+    assert_eq!(collection.matches("<DataSet").count(), 1);
+    // Without `--csv` this file is not one of the results.
+    assert_eq!(std::fs::read_to_string(output.join("nodal.csv")).expect("own file"), "own data");
+}
+
+/// A run that is interrupted before its first case ends must not leave the report of an earlier run.
+#[test]
+fn an_old_report_does_not_outlive_the_start() {
+    let output = directory("old");
+    std::fs::create_dir_all(output.join("nodal.csv")).expect("own directory");
+    std::fs::write(output.join("report.json"), "old").expect("own file");
+    // A second name of the same file shows whether it is replaced, or overwritten, which could leave half a report.
+    std::fs::hard_link(output.join("report.json"), output.join("link")).expect("own file");
+    let problem = format!("{VALIDATION}/cases/two_material_block/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert_eq!(result.status.code(), Some(1));
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert!(report["cases"].as_object().is_some_and(serde_json::Map::is_empty), "{report}");
+    assert_eq!(std::fs::read_to_string(output.join("link")).expect("own file"), "old");
+}
+
 /// Reading only the first lines of the messages, as `head` does, must not cost any results.
 #[test]
 fn results_do_not_depend_on_a_reader_of_the_messages() {
@@ -73,6 +239,43 @@ fn results_do_not_depend_on_a_reader_of_the_messages() {
     for file in ["operation.vtu", "nodal.csv", "report.json"] {
         assert!(output.join(file).exists(), "{file}");
     }
+}
+
+/// A problem that was transient before, in a directory whose report is a link to another place.
+#[cfg(unix)]
+#[test]
+fn a_steady_run_replaces_a_transient_one() {
+    let output = directory("mode");
+    std::fs::create_dir_all(&output).expect("own directory");
+    std::fs::write(output.join("operation.pvd"), "old").expect("own file");
+    std::fs::write(output.join("elsewhere.json"), "old").expect("own file");
+    std::os::unix::fs::symlink("elsewhere.json", output.join("report.json")).expect("own link");
+    let problem = format!("{VALIDATION}/cases/two_material_block/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8")]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(output.join("operation.vtu").exists() && !output.join("operation.pvd").exists());
+    let text = std::fs::read_to_string(output.join("elsewhere.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert!(report["cases"]["operation"].is_object(), "{report}");
+}
+
+/// The same for the messages on failed cases, which come before the results of the next case.
+#[test]
+fn results_do_not_depend_on_a_reader_of_the_errors() {
+    let output = directory("error-pipe");
+    std::fs::create_dir_all(&output).expect("own directory");
+    write_drifting_problem(&output.join("problem.toml"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thermo-fem"))
+        .arg("solve")
+        .arg(output.join("problem.toml"))
+        .arg("--output")
+        .arg(&output)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the program starts");
+    drop(child.stderr.take());
+    assert_eq!(child.wait().expect("the program ends").code(), Some(1));
+    assert!(output.join("steady.pvd").exists());
 }
 
 #[cfg(unix)]

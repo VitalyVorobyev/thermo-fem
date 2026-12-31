@@ -1296,3 +1296,43 @@ fn groups_of_nearly_equal_times_are_one_jump() {
     let result = insulated(Value::Table(&table), &[clock, clock + 1.0], 1e-3, |_| ());
     assert!(matches!(result, Err(ThermalError::Jump { .. })), "{result:?}");
 }
+
+/// An output function that fails ends the integration at once, and its error is returned.
+#[test]
+fn an_error_of_the_output_function_ends_the_integration() {
+    #[derive(Debug)]
+    enum Stop {
+        Solver(ThermalError),
+        Full(f64),
+    }
+    impl From<ThermalError> for Stop {
+        fn from(error: ThermalError) -> Self {
+            Self::Solver(error)
+        }
+    }
+    let mesh = one_element();
+    let model = model([("body", 1.0)], [], []);
+    let problem = TransientConduction::new(&mesh, &model, &named([("body", 1.0)]), &SparseCholesky)
+        .expect("valid model");
+    let loads = ThermalLoads { sources: named([("body", Value::Uniform(1.0))]), ..Default::default() };
+    let run = |tolerance: f64, last: f64| {
+        let mut times = Vec::new();
+        let result =
+            problem.try_solve_adaptive(Value::Uniform(300.0), &loads, &[1.0, 2.0, 3.0], tolerance, |o| {
+                times.push(o.time);
+                if o.time >= last { Err(Stop::Full(o.time)) } else { Ok(()) }
+            });
+        (result, times)
+    };
+    for last in [0.0, 1.0, 2.0] {
+        let (result, times) = run(1e-3, last);
+        assert!(matches!(result, Err(Stop::Full(time)) if time == last), "{result:?}");
+        assert_eq!(times.last(), Some(&last), "{times:?}");
+    }
+    assert!(run(1e-3, 9.0).0.is_ok());
+    let (result, times) = run(-1.0, 9.0);
+    assert!(
+        matches!(result, Err(Stop::Solver(ThermalError::Tolerance(_)))) && times.is_empty(),
+        "{result:?}"
+    );
+}

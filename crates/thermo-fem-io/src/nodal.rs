@@ -4,7 +4,8 @@
 //! without the last two columns can be read too.
 
 use std::borrow::Cow;
-use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 const COLUMNS: &str = "time,node,x,y,z,T,ux,uy,uz";
@@ -60,11 +61,37 @@ pub enum NodalError {
     Name(String),
 }
 
-/// Writes nodal results.
-pub fn write_nodal(path: impl AsRef<Path>, records: &[NodalRecord]) -> Result<(), NodalError> {
-    let text = format_nodal(records)?;
-    let path = path.as_ref();
-    std::fs::write(path, text).map_err(|source| NodalError::Io { path: path.display().to_string(), source })
+/// Writes a nodal result file piece by piece, so that not all results need to be in memory.
+#[derive(Debug)]
+pub struct NodalWriter {
+    file: BufWriter<File>,
+    path: String,
+}
+
+impl NodalWriter {
+    /// Creates the file, or replaces it.
+    pub fn create(path: impl AsRef<Path>) -> Result<Self, NodalError> {
+        let name = path.as_ref().display().to_string();
+        let start = |mut file: BufWriter<File>| writeln!(file, "{COLUMNS}{NAME_COLUMNS}").map(|()| file);
+        match File::create(path).map(BufWriter::new).and_then(start) {
+            Ok(file) => Ok(Self { file, path: name }),
+            Err(source) => Err(NodalError::Io { path: name, source }),
+        }
+    }
+
+    /// Appends records. After an error, those before the failing one may be in the file.
+    pub fn write(&mut self, records: impl IntoIterator<Item = NodalRecord>) -> Result<(), NodalError> {
+        for record in records {
+            let row = format_record(&record)?;
+            writeln!(self.file, "{row}").map_err(|source| self.failed(source))?;
+        }
+        // An error of the storage appears now, and not when the writer is dropped, which would hide it.
+        self.file.flush().map_err(|source| self.failed(source))
+    }
+
+    fn failed(&self, source: std::io::Error) -> NodalError {
+        NodalError::Io { path: self.path.clone(), source }
+    }
 }
 
 /// Reads nodal results.
@@ -78,26 +105,29 @@ pub fn read_nodal(path: impl AsRef<Path>) -> Result<Vec<NodalRecord>, NodalError
 /// Text of a nodal result file. Numbers keep their full precision.
 pub fn format_nodal(records: &[NodalRecord]) -> Result<String, NodalError> {
     let mut text = format!("{COLUMNS}{NAME_COLUMNS}\n");
-    for r in records {
-        let results = r.temperature.into_iter().chain(r.displacement.into_iter().flatten());
-        if !results.chain(r.position).chain([r.time]).all(f64::is_finite) {
-            return Err(NodalError::NotFinite { node: r.node });
-        }
-        let [x, y, z] = r.position;
-        let number = |v: Option<f64>| v.map(|v| format!("{v:?}")).unwrap_or_default();
-        let [ux, uy, uz] = [0, 1, 2].map(|d| number(r.displacement.map(|u| u[d])));
-        // Writing to a string cannot fail.
-        let _ = writeln!(
-            text,
-            "{:?},{},{x:?},{y:?},{z:?},{},{ux},{uy},{uz},{},{}",
-            r.time,
-            r.node,
-            number(r.temperature),
-            format_name(r.case.as_deref())?,
-            format_name(r.region.as_deref())?
-        );
+    for record in records {
+        text.push_str(&format_record(record)?);
+        text.push('\n');
     }
     Ok(text)
+}
+
+fn format_record(r: &NodalRecord) -> Result<String, NodalError> {
+    let results = r.temperature.into_iter().chain(r.displacement.into_iter().flatten());
+    if !results.chain(r.position).chain([r.time]).all(f64::is_finite) {
+        return Err(NodalError::NotFinite { node: r.node });
+    }
+    let [x, y, z] = r.position;
+    let number = |v: Option<f64>| v.map(|v| format!("{v:?}")).unwrap_or_default();
+    let [ux, uy, uz] = [0, 1, 2].map(|d| number(r.displacement.map(|u| u[d])));
+    Ok(format!(
+        "{:?},{},{x:?},{y:?},{z:?},{},{ux},{uy},{uz},{},{}",
+        r.time,
+        r.node,
+        number(r.temperature),
+        format_name(r.case.as_deref())?,
+        format_name(r.region.as_deref())?
+    ))
 }
 
 /// Quotes a name that contains a comma or a quotation mark, which is doubled.

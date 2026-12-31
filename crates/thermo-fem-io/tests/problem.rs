@@ -1,8 +1,7 @@
 //! Problem files: values with their units, and an error that names the place for everything that cannot be used.
 
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
-use thermo_fem::thermal::Value;
-use thermo_fem_io::{Problem, ProblemError, parse_problem, read_problem};
+use thermo_fem_io::{Course, Problem, ProblemError, parse_problem, read_problem};
 
 const VALID: &str = r#"
 format = 1
@@ -41,10 +40,10 @@ fn error(from: &str, to: &str) -> String {
     }
 }
 
-fn uniform(value: &Value<'_>) -> f64 {
+fn uniform(value: &Course) -> f64 {
     match value {
-        Value::Uniform(value) => *value,
-        other => panic!("not uniform: {other:?}"),
+        Course::Constant(value) => *value,
+        other => panic!("not constant: {other:?}"),
     }
 }
 
@@ -81,6 +80,11 @@ fn the_example_in_the_book_is_valid() {
         book.split("```toml\n").nth(1).and_then(|rest| rest.split("```").next()).expect("an example");
     let problem = parse_problem(example).expect("valid");
     assert_eq!((problem.model.conductivities.len(), problem.cases.len()), (2, 1));
+    let transient = book.split("```toml\n").nth(2).and_then(|rest| rest.split("```").next()).expect("a part");
+    // The second part shows only what a transient problem has in addition.
+    let materials = "\nformat = 1\nmesh = \"block.msh\"\nregions = { board = { material = \"board\" } }\n";
+    let problem = parse_problem(&format!("{materials}{transient}")).expect("valid");
+    assert!(problem.transient.is_some());
 }
 
 #[test]
@@ -213,4 +217,96 @@ fn the_mesh_path_is_relative_to_the_problem_file() {
 
     let missing = read_problem(format!("{case}/missing.toml")).expect_err("no file");
     assert!(matches!(&missing, ProblemError::Io { .. }) && missing.to_string().contains("missing.toml"));
+}
+
+const TRANSIENT: &str = r#"
+format = 1
+mesh = "part.msh"
+
+[materials.metal]
+conductivity = 167
+density = 2700
+specific_heat = 900.0
+
+[regions]
+housing = { material = "metal" }
+
+[convection]
+sink = 2500.0
+
+[transient]
+initial = "20 °C"
+output_times = [0.0, 5.0, 60.0]
+tolerance = 0.01
+
+[cases.warm]
+ambient = { sink = [[0, "15 °C"], [10.0, "25 °C"], [10.0, 300.0], [70.0, 310.0], [70.0, 320.0]] }
+temperature = { base = 293.15 }
+flux = { top = [[5.0, 0.0], [5, 100.0], [20.0, 50]] }
+source = { housing = 6e5 }
+"#;
+
+#[test]
+fn transient_problems_have_tables_and_output_times() {
+    let problem = parse_problem(TRANSIENT).expect("valid");
+    let transient = problem.transient.as_ref().expect("transient");
+    assert!((transient.initial - 293.15).abs() < 1e-12);
+    assert_eq!(transient.output_times, [0.0, 5.0, 60.0]);
+    assert_eq!(transient.tolerance, 0.01);
+    // 2700 kg/m³ * 900 J/(kg K).
+    assert_eq!(transient.capacities["housing"], 2.43e6);
+
+    let (_, case) = &problem.cases[0];
+    let Course::Table(ambient) = &case.ambient["sink"] else { panic!("{case:?}") };
+    let expected = [(0.0, 288.15), (10.0, 298.15), (10.0, 300.0), (70.0, 310.0), (70.0, 320.0)];
+    assert_eq!(ambient.len(), expected.len());
+    assert!(
+        ambient.iter().zip(expected).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-12),
+        "{ambient:?}"
+    );
+    let Course::Table(flux) = &case.fluxes["top"] else { panic!("{case:?}") };
+    assert_eq!(flux[..], [(5.0, 0.0), (5.0, 100.0), (20.0, 50.0)]);
+    assert_eq!(uniform(&case.temperatures["base"]), 293.15);
+
+    // Heat capacities are allowed, but not needed, in a steady problem.
+    let steady = VALID.replace("conductivity = 167", "conductivity = 167\ndensity = 2700");
+    assert!(parse_problem(&steady).expect("valid").transient.is_none());
+}
+
+#[test]
+fn unusable_transient_values_are_located() {
+    for (from, to, start) in [
+        ("density = 2700", "", "materials.metal.density: "),
+        ("specific_heat = 900.0", "", "materials.metal.specific_heat: "),
+        ("density = 2700", "density = 0", "materials.metal.density: "),
+        ("specific_heat = 900.0", "specific_heat = inf", "materials.metal.specific_heat: "),
+        ("initial = \"20 °C\"", "initial = \"20 F\"", "transient.initial: "),
+        ("initial = \"20 °C\"", "initial = 0", "transient.initial: "),
+        ("[0.0, 5.0, 60.0]", "[]", "transient.output_times: "),
+        ("[0.0, 5.0, 60.0]", "[0.0]", "transient.output_times: "),
+        ("[0.0, 5.0, 60.0]", "[-1.0, 5.0]", "transient.output_times: "),
+        ("[0.0, 5.0, 60.0]", "[5.0, 5.0]", "transient.output_times: "),
+        ("[0.0, 5.0, 60.0]", "[5.0, 1.0]", "transient.output_times: "),
+        ("[0.0, 5.0, 60.0]", "[5.0, inf]", "transient.output_times: "),
+        ("tolerance = 0.01", "tolerance = 0.0", "transient.tolerance: "),
+        ("tolerance = 0.01", "tolerance = nan", "transient.tolerance: "),
+        ("[[5.0, 0.0], [5, 100.0], [20.0, 50]]", "[]", "cases.warm.flux.top: "),
+        ("[20.0, 50]", "[20.0]", "cases.warm.flux.top: "),
+        ("[20.0, 50]", "[20.0, 50, 60]", "cases.warm.flux.top: "),
+        ("[20.0, 50]", "[4.0, 50]", "cases.warm.flux.top: "),
+        ("[20.0, 50]", "[5.0, 50]", "cases.warm.flux.top: "),
+        ("[20.0, 50]", "[inf, 50]", "cases.warm.flux.top: "),
+        ("[20.0, 50]", "[20.0, nan]", "cases.warm.flux.top: "),
+        ("[10.0, \"25 °C\"]", "[10.0, \"-300 °C\"]", "cases.warm.ambient.sink: "),
+        ("[10.0, \"25 °C\"]", "[\"10 K\", \"25 °C\"]", "cases.warm.ambient.sink: "),
+    ] {
+        assert_eq!(TRANSIENT.matches(from).count(), 1, "{from}");
+        match parse_problem(&TRANSIENT.replace(from, to)) {
+            Err(error) => assert!(error.to_string().starts_with(start), "{to}: {error}"),
+            Ok(problem) => panic!("accepted {to}: {problem:?}"),
+        }
+    }
+    // A steady solution has no time.
+    let message = error("source = { board = 6e5 }", "source = { board = [[0.0, 1.0], [1.0, 2.0]] }");
+    assert!(message.starts_with("cases.warm.source.board: ") && message.contains("[transient]"), "{message}");
 }
