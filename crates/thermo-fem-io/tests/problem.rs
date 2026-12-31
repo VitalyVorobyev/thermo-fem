@@ -310,3 +310,74 @@ fn unusable_transient_values_are_located() {
     let message = error("source = { board = 6e5 }", "source = { board = [[0.0, 1.0], [1.0, 2.0]] }");
     assert!(message.starts_with("cases.warm.source.board: ") && message.contains("[transient]"), "{message}");
 }
+
+#[test]
+fn joints_have_a_conductance() {
+    let with = |entry: &str, unused: &str| {
+        let text = VALID.replace("unused = [\"joint\"]", unused);
+        parse_problem(&text.replace("[convection]", &format!("[conductance]\n{entry}\n\n[convection]")))
+    };
+    let problem = with("joint = 5000", "").expect("valid");
+    assert_eq!(problem.model.conductances["joint"], 5000.0);
+    // Zero separates the two sides.
+    assert_eq!(with("joint = 0.0", "").expect("valid").model.conductances["joint"], 0.0);
+    for value in ["-1.0", "inf", "nan"] {
+        let message = with(&format!("joint = {value}"), "").expect_err("not usable").to_string();
+        assert!(message.starts_with("conductance.joint: "), "{message}");
+    }
+    let message = with("joint = 5000.0", "unused = [\"joint\"]").expect_err("used and unused").to_string();
+    assert_eq!(message, "unused: `joint` is used in conductance");
+
+    // The name is one of a surface of the mesh, not of a node set.
+    let mut problem = with("tip = 5000.0", "").expect("valid");
+    problem.model.conductivities = [("body".into(), problem.model.conductivities["housing"])].into();
+    let message = problem.check_names(&mesh("tip")).expect_err("a node set").to_string();
+    assert!(message.contains("no surface `"), "{message}");
+}
+
+/// Inside one region nothing tells the two sides apart, neither in the nodal results nor for the direction of the heat.
+#[test]
+fn joints_lie_between_regions() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../validation/cases/pressed_module/problem.toml");
+    let mut problem = read_problem(file).expect("valid");
+    let mesh = thermo_fem_io::read_msh(&problem.mesh).expect("the mesh of the case");
+    problem.check_names(&mesh).expect("a joint between base and layer");
+
+    // A flux surface has no other side at all.
+    let value = problem.model.conductances.remove("seat").expect("the joint");
+    problem.model.conductances.insert("lit".into(), value);
+    for (_, case) in &mut problem.cases {
+        case.fluxes.clear();
+    }
+    problem.unused = ["seat".into()].into_iter().collect();
+    let message = problem.check_names(&mesh).expect_err("a boundary").to_string();
+    assert_eq!(message, "conductance.lit: the surface does not lie between two regions everywhere");
+}
+
+#[test]
+fn joints_do_not_cut_a_region() {
+    use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
+    let text = VALID
+        .replace("unused = [\"joint\"]", "")
+        .replace("[convection]", "[conductance]\njoint = 5.0\n\n[convection]");
+    let mut problem = parse_problem(&text).expect("valid");
+    let metal = problem.model.conductivities["housing"];
+    problem.model.film_coefficients.clear();
+    problem.cases.clear();
+    for regions in [vec![("body", vec![0, 1])], vec![("lower", vec![0]), ("upper", vec![1])]] {
+        problem.model.conductivities = regions.iter().map(|(name, _)| ((*name).into(), metal)).collect();
+        let is_cut = regions.len() == 1;
+        let mesh = Mesh::new(MeshData {
+            nodes: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0; 3]],
+            node_tags: vec![1, 2, 3, 4, 5],
+            elements: Elements::Tet4(vec![[0, 1, 2, 3], [1, 2, 3, 4]]),
+            element_tags: vec![1, 2],
+            regions: regions.into_iter().map(|(name, elements)| (name.into(), elements)).collect(),
+            surfaces: vec![("joint".into(), Triangles::Tri3(vec![[3, 1, 2]]))],
+            node_sets: vec![],
+        })
+        .expect("valid mesh");
+        let result = problem.check_names(&mesh);
+        assert_eq!(result.is_err_and(|e| e.to_string().starts_with("conductance.joint: ")), is_cut);
+    }
+}

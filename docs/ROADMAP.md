@@ -51,12 +51,14 @@ factor-of-two step ladder, time-dependent boundary values, output times. Reasons
 Zero-thickness interface elements on duplicated nodes of a named internal surface; radiation to ambient; Newton
 iteration with convergence report; both steady and transient. Linear response at the converged state, per unit load.
 
-- [ ] Two-layer wall with conductance: exact temperature jump
-- [ ] Two-layer wall exact to 1e-8 for h_c ℓ / k from 1e-3 to 1e6 (ℓ: element size); zero conductance insulates
+- [x] Two-layer wall with conductance: exact temperature jump. *3e-12 of the jump*
+- [ ] Two-layer wall exact to 1e-8 for h_c ℓ / k from 1e-3 to 1e6 (ℓ: element size); zero conductance insulates. *9e-11 of the temperature
+      difference, 6e-10 of the heat*
 - [ ] NAFEMS T2 within 0.01 K of the exact 927.008 K
 - [ ] Newton converges quadratically on a radiating block; heat balance closes
 - [ ] Radiation: CalculiX parity 1e-4. Interface: within 1e-3 of a CalculiX model with a thin layer of conductivity h_c t,
-      a different discretization of the same joint
+      a different discretization of the same joint. *Interface: 1.2e-4 of the range; the layer thickness accounts for 1.6e-5, the rest
+      shrinks with the elements*
 - [ ] Linear response of a radiating problem agrees with finite differences of the nonlinear solution
 
 ## 5. Thermo-elasticity and supports

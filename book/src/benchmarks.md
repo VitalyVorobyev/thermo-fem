@@ -119,6 +119,15 @@ most of the difference at 2400 s. The difference at 5 s comes from the heat capa
 steeply inside single elements. An independent calculation that differs only in this rule gives
 81·10⁻⁵, and 38·10⁻⁵ with 2492 elements.
 
+### Module on a joint with finite conductance
+
+A module of 18 × 16 × 10 mm with $k$ = 50 W/(m K) is pressed on a base of 40 × 30 × 8 mm with $k$ = 15 W/(m K). The joint has 2000 W/(m² K). One end of the base is held at 293.15 K. The module receives
+10⁶ W/m³ and 2·10⁴ W/m² on one side, 6.08 W in total, and everything else is insulated.
+
+CalculiX represents the joint by a layer of 0.1 mm with $k$ = 0.2 W/(m K), and `thermo-fem` by the conductance between two faces. On a mesh of 2043 Tet10 elements including the layer, the temperature
+range is 55.5 K. The two models differ by at most 1.2·10⁻⁴ of it. The thickness of the layer accounts for 2·10⁻⁵, as models with layers two and four times as thick show; the
+rest decreases with smaller elements. With the layer in both programs, 3·10⁻⁷ remains.
+
 ## Mechanical NAFEMS cases
 
 Both use E = 210 GPa and ν = 0.3.

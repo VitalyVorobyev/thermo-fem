@@ -32,7 +32,11 @@ used for coupled thermo-elastic fracture {{#cite sapora2014coupled}}, where cond
 those coupling terms vanish. Well-posedness and error estimates for diffusion with contact resistance are given by Ben Belgacem and co-authors
 {{#cite benbelgacem2015finite}}.
 
-A very large $h_c$ acts like a penalty and degrades the conditioning. For a perfect bond, let both parts share their nodes.
+A very large $h_c$ acts like a penalty and degrades the conditioning. In a wall of two layers with elements of size $\ell$, the error from rounding is
+10⁻¹⁰ of the temperature difference at $h_c \ell / k = 10^6$, and it grows in proportion to $h_c$. For a perfect bond, let both parts share their nodes.
+
+Where the joint ends inside a body, the nodes of its edge stay shared, and so the temperature cannot jump there. Its elements must be small enough to have nodes away from
+this edge. Where the joint reaches the surface of the body, both sides separate completely.
 
 ### Which value to use
 

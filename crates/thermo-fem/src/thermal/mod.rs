@@ -15,7 +15,7 @@ use crate::element::quadrature::{QuadratureRule, TET_1, TET_4, TET_14, TRI_7};
 use crate::element::{ReferenceElement, TET4_FACES, Tet4, Tet10, Tri3, Tri6, map_surface, map_volume};
 use crate::linsolve::{Analysis, Factorization, LinearSolver, SolveError, Structure, Unknown};
 use crate::material::Conductivity;
-use crate::mesh::{Elements, Face, Mesh, Region, Surface};
+use crate::mesh::{Elements, Face, Facet, Mesh, Region, Surface};
 
 /// Everything that determines the matrix, and that all load cases share. Keys are names in the mesh.
 #[derive(Debug, Clone, Default)]
@@ -25,6 +25,9 @@ pub struct ConductionModel {
     /// Film coefficient `h` in W/(m² K) of surfaces with convection, `q = h (T_ambient - T)`. Where surfaces
     /// overlap, their heat flows add.
     pub film_coefficients: BTreeMap<String, f64>,
+    /// Conductance `h_c` in W/(m² K) of every surface at which the mesh was [split](Mesh::split). The heat flux from one side
+    /// to the other is `h_c (T_1 - T_2)`. Zero insulates the sides from each other.
+    pub conductances: BTreeMap<String, f64>,
     /// Surfaces and node sets with a prescribed temperature.
     pub prescribed: BTreeSet<String>,
 }
@@ -164,6 +167,8 @@ struct System<'a> {
     mesh: &'a Mesh,
     /// Surfaces with convection and their film coefficients.
     films: BTreeMap<String, (&'a Surface, f64)>,
+    /// Surfaces at which the mesh is split and their conductances.
+    interfaces: BTreeMap<String, (&'a Surface, f64)>,
     /// Nodes with a prescribed temperature by name; a node can have several names.
     prescribed: BTreeMap<String, Vec<usize>>,
     /// Matrix of all nodes, before elimination.
@@ -220,6 +225,10 @@ pub struct HeatBalance {
     pub fluxes: BTreeMap<String, f64>,
     /// From sources in regions.
     pub sources: BTreeMap<String, f64>,
+    /// Through interfaces with a conductance, positive if it flows out of the side whose normal is that of the surface, see
+    /// [`Facet::face`](crate::mesh::Facet::face). This heat stays in the body and is not part of the sums.
+    /// Where a surface has the same region on both sides, this direction is arbitrary for each facet, and the sum has no meaning.
+    pub interfaces: BTreeMap<String, f64>,
 }
 
 /// A conduction problem is not valid or could not be solved.
@@ -237,6 +246,20 @@ pub enum ThermalError {
     /// The mesh has both a surface and a node set of this name.
     #[error("`{0}` is the name of a surface and of a node set")]
     AmbiguousName(String),
+    /// A split surface has no conductance.
+    #[error("the mesh is split at `{0}`, which needs a conductance")]
+    MissingConductance(String),
+    /// A conductance is given for a surface at which the mesh is not split.
+    #[error("the mesh is not split at `{0}`, which therefore cannot have a conductance")]
+    NotSplit(String),
+    /// A conductance is negative or not finite.
+    #[error("the conductance of `{name}` must be zero or positive and finite, not {value}")]
+    Conductance {
+        /// Surface.
+        name: String,
+        /// Value given in W/(m² K).
+        value: f64,
+    },
     /// A region has no conductivity.
     #[error("region `{0}` has no conductivity")]
     MissingConductivity(String),
@@ -258,6 +281,9 @@ pub enum ThermalError {
         /// Value given.
         value: f64,
     },
+    /// A heat flux on a split surface. It is not known how much of the heat goes to each side.
+    #[error("the mesh is split at `{0}`, which therefore cannot have a heat flux")]
+    FluxAtInterface(String),
     /// Convection on a surface that has material on both sides, at least in part.
     #[error("surface `{0}` lies inside the body and cannot have convection")]
     InternalSurface(String),
@@ -379,6 +405,7 @@ impl HeatBalance {
             (&mut self.convection, &other.convection),
             (&mut self.fluxes, &other.fluxes),
             (&mut self.sources, &other.sources),
+            (&mut self.interfaces, &other.interfaces),
         ] {
             for (name, flow) in flows {
                 *total.entry(name.clone()).or_default() += factor * flow;
@@ -402,7 +429,7 @@ impl<'a> SteadyConduction<'a> {
         solver: &dyn LinearSolver,
     ) -> Result<Self, ThermalError> {
         let system = System::new(mesh, model)?;
-        check_connected(mesh, &system.films, &model.prescribed)?;
+        check_connected(&system, &model.prescribed)?;
         let reduced = system.elimination.reduce_matrix(&system.matrix);
         let factorization = system.analyse(&reduced, solver)?.factorize(reduced)?;
         Ok(Self { system, factorization })
@@ -418,7 +445,7 @@ impl<'a> SteadyConduction<'a> {
         let solution = self.factorization.solve(&elimination.reduce_load(matrix, &load, &values))?;
         let temperature = elimination.expand(&solution.values, &values);
         heat.add_prescribed(&owners, &elimination.reactions(matrix, &load, &temperature));
-        self.system.add_convection(case, Instant::Steady, &temperature, &mut heat)?;
+        self.system.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         Ok(SteadyTemperature { values: temperature, heat, backward_error: solution.backward_error })
     }
 }
@@ -446,6 +473,21 @@ impl<'a> System<'a> {
             }
             films.insert(name.clone(), (surface, value));
         }
+        let mut interfaces = BTreeMap::new();
+        for (name, &value) in &model.conductances {
+            let surface = find_surface(mesh, name)?;
+            if !mesh.is_split(surface) {
+                return Err(ThermalError::NotSplit(name.clone()));
+            }
+            if !(value >= 0.0 && value.is_finite()) {
+                return Err(ThermalError::Conductance { name: name.clone(), value });
+            }
+            interfaces.insert(name.clone(), (surface, value));
+        }
+        let mut split = mesh.surfaces().iter().filter(|surface| mesh.is_split(surface));
+        if let Some(surface) = split.find(|surface| !interfaces.contains_key(surface.name())) {
+            return Err(ThermalError::MissingConductance(surface.name().into()));
+        }
         let mut prescribed = BTreeMap::new();
         for name in &model.prescribed {
             prescribed.insert(name.clone(), named_nodes(mesh, name)?);
@@ -453,15 +495,20 @@ impl<'a> System<'a> {
 
         let matrix = match mesh.elements() {
             Elements::Tet4(elements) => {
-                assemble::<Tet4, Tri3, 4, 3>(mesh, elements, &TET_1, &conductivities, &films)
+                assemble::<Tet4, Tri3, 4, 3, 6>(mesh, elements, &TET_1, &conductivities, &films, &interfaces)
             }
-            Elements::Tet10(elements) => {
-                assemble::<Tet10, Tri6, 10, 6>(mesh, elements, &TET_4, &conductivities, &films)
-            }
+            Elements::Tet10(elements) => assemble::<Tet10, Tri6, 10, 6, 12>(
+                mesh,
+                elements,
+                &TET_4,
+                &conductivities,
+                &films,
+                &interfaces,
+            ),
         };
         let all: Vec<_> = prescribed.values().flatten().copied().collect();
         let elimination = Elimination::new(matrix.size(), &all);
-        Ok(Self { mesh, films, prescribed, matrix, elimination })
+        Ok(Self { mesh, films, interfaces, prescribed, matrix, elimination })
     }
 
     /// Prepares the solver for `reduced`, the free part of a matrix with the pattern of [`matrix`](Self::matrix).
@@ -518,6 +565,7 @@ impl<'a> System<'a> {
             convection: zeros(self.films.keys()),
             fluxes: zeros(loads.fluxes.keys()),
             sources: zeros(loads.sources.keys()),
+            interfaces: zeros(self.interfaces.keys()),
         }
     }
 
@@ -542,6 +590,10 @@ impl<'a> System<'a> {
         }
         for (name, value) in &loads.fluxes {
             let surface = find_surface(self.mesh, name)?;
+            // The faces can also belong to a split surface of another name.
+            if surface.facets().iter().any(|&facet| self.mesh.is_open(facet)) {
+                return Err(ThermalError::FluxAtInterface(name.clone()));
+            }
             let mut total = 0.0;
             integrate_surface(self.mesh, surface, |point| {
                 let flow = value.at("heat flux", name, point.position, time)? * point.measure;
@@ -562,8 +614,8 @@ impl<'a> System<'a> {
         Ok((load, heat))
     }
 
-    /// Adds the heat flows through surfaces with convection.
-    fn add_convection(
+    /// Adds the heat flows that depend on the temperature: through surfaces with convection and through interfaces.
+    fn add_exchange(
         &self,
         Case { loads, reference }: Case<'_>,
         time: Instant,
@@ -579,6 +631,20 @@ impl<'a> System<'a> {
                 Ok(())
             })?;
             *heat.convection.entry(name.clone()).or_default() += total;
+        }
+        for (name, &(surface, conductance)) in &self.interfaces {
+            let mut total = 0.0;
+            for facet in surface.facets() {
+                // Where several parts meet, a node has other partners on the next facet.
+                let partners = self.mesh.opposite_nodes(*facet).unwrap_or_default();
+                integrate_facets(self.mesh, std::slice::from_ref(facet), |point| {
+                    let opposite = Point { nodes: &partners, ..point };
+                    let jump = point.interpolate(temperature) - opposite.interpolate(temperature);
+                    total += conductance * jump * point.measure;
+                    Ok(())
+                })?;
+            }
+            *heat.interfaces.entry(name.clone()).or_default() += total;
         }
         Ok(())
     }
@@ -747,8 +813,9 @@ fn named_nodes(mesh: &Mesh, name: &str) -> Result<Vec<usize>, ThermalError> {
     match (mesh.surface(name), mesh.node_set(name)) {
         (Some(_), Some(_)) => Err(ThermalError::AmbiguousName(name.into())),
         (Some(surface), None) => {
-            let nodes: BTreeSet<_> =
-                surface.facets().iter().flat_map(|facet| mesh.face_nodes(facet.face)).collect();
+            // The sides of a split surface have different nodes.
+            let faces = surface.facets().iter().flat_map(|facet| [Some(facet.face), facet.opposite]);
+            let nodes: BTreeSet<_> = faces.flatten().flat_map(|face| mesh.face_nodes(face)).collect();
             Ok(nodes.into_iter().collect())
         }
         (None, Some(set)) => Ok(set.nodes().to_vec()),
@@ -779,8 +846,7 @@ fn check_names<'n>(
 /// temperature it would give depends on the mesh. For the same reason, a surface holds only the parts that have a
 /// face on it, while a node set is an explicit choice and holds every part at its nodes.
 fn check_connected(
-    mesh: &Mesh,
-    films: &BTreeMap<String, (&Surface, f64)>,
+    System { mesh, films, interfaces, .. }: &System<'_>,
     prescribed: &BTreeSet<String>,
 ) -> Result<(), ThermalError> {
     let elements = mesh.elements();
@@ -811,6 +877,12 @@ fn check_connected(
             }
         }
     }
+    let conducting = interfaces.values().filter(|(_, conductance)| *conductance > 0.0);
+    for facet in conducting.flat_map(|(surface, _)| surface.facets()) {
+        let Some(opposite) = facet.opposite else { continue };
+        let [a, b] = [facet.face, opposite].map(|face| representative(&mut parent, face.element));
+        parent[a] = b;
+    }
     let mut is_held = vec![false; elements.len()];
     let prescribed_surfaces = prescribed.iter().filter_map(|name| mesh.surface(name));
     for facet in films.values().map(|film| film.0).chain(prescribed_surfaces).flat_map(|s| s.facets()) {
@@ -836,19 +908,30 @@ fn check_connected(
     }
 }
 
-/// Assembles `∫ ∇N·k∇N dV + ∫ h N N dA` for volume elements `V` with faces `S`.
-fn assemble<V, S, const NV: usize, const NS: usize>(
+/// Assembles `∫ ∇N·k∇N dV + ∫ h N N dA` for volume elements `V` with faces `S`, and for interfaces `∫ h_c ΔN ΔN dA` with
+/// the jump `ΔN`, which is `N` on the first side and `-N` on the other one. `NI` is twice `NS`.
+fn assemble<V, S, const NV: usize, const NS: usize, const NI: usize>(
     mesh: &Mesh,
     elements: &[[usize; NV]],
     rule: &QuadratureRule<3>,
     conductivities: &[[[f64; 3]; 3]],
     films: &BTreeMap<String, (&Surface, f64)>,
+    interfaces: &BTreeMap<String, (&Surface, f64)>,
 ) -> SymmetricMatrix
 where
     V: ReferenceElement<3, NV>,
     S: ReferenceElement<2, NS>,
 {
-    let mut matrix = SymmetricMatrix::with_pattern(mesh.nodes().len(), elements.iter().map(|e| &e[..]));
+    let interfaces: Vec<(Vec<[usize; NI]>, f64)> = interfaces
+        .values()
+        .map(|&(surface, conductance)| {
+            (surface.facets().iter().map(|&f| both_sides(mesh, f)).collect(), conductance)
+        })
+        .collect();
+    let groups = elements.iter().map(|nodes| &nodes[..]);
+    let groups =
+        groups.chain(interfaces.iter().flat_map(|(facets, _)| facets.iter().map(|nodes| &nodes[..])));
+    let mut matrix = SymmetricMatrix::with_pattern(mesh.nodes().len(), groups);
     let conduction = |element: usize| {
         let x = elements[element].map(|node| mesh.nodes()[node]);
         let k = conductivities[mesh.element_regions()[element]];
@@ -886,6 +969,24 @@ where
         };
         let Ok(()) = matrix.add(&faces, convection);
     }
+    for (facets, conductance) in &interfaces {
+        let exchange = |facet: usize| {
+            let x: [_; NS] = std::array::from_fn(|a| mesh.nodes()[facets[facet][a]]);
+            let mut local = [[0.0; NI]; NI];
+            for point in TRI_7.points {
+                let shape = S::values(point.xi);
+                let jump: [f64; NI] = std::array::from_fn(|a| if a < NS { shape[a] } else { -shape[a - NS] });
+                let area = length(map_surface::<S, NS>(&x, point.xi).area_vector) * point.weight;
+                for b in 0..NI {
+                    for a in 0..=b {
+                        local[a][b] += conductance * area * jump[a] * jump[b];
+                    }
+                }
+            }
+            Ok::<_, std::convert::Infallible>(local)
+        };
+        let Ok(()) = matrix.add(facets, exchange);
+    }
     matrix
 }
 
@@ -917,6 +1018,7 @@ fn add_capacity<V: ReferenceElement<3, N>, const N: usize>(
 }
 
 /// Point of a numerical integration.
+#[derive(Clone, Copy)]
 struct Point<'p> {
     /// Nodes of the element or face, and their shape functions here.
     nodes: &'p [usize],
@@ -967,6 +1069,15 @@ fn integrate_region(
 fn integrate_surface(
     mesh: &Mesh,
     surface: &Surface,
+    each: impl FnMut(Point<'_>) -> Result<(), ThermalError>,
+) -> Result<(), ThermalError> {
+    integrate_facets(mesh, surface.facets(), each)
+}
+
+/// Integrates over the first side of facets.
+fn integrate_facets(
+    mesh: &Mesh,
+    facets: &[Facet],
     mut each: impl FnMut(Point<'_>) -> Result<(), ThermalError>,
 ) -> Result<(), ThermalError> {
     fn run<E: ReferenceElement<2, N>, const N: usize>(
@@ -981,10 +1092,19 @@ fn integrate_surface(
             each(Point { nodes: &nodes, shape: &shape, position: interpolate(&x, &shape), measure: area })
         })
     }
-    surface.facets().iter().try_for_each(|facet| match mesh.elements() {
+    facets.iter().try_for_each(|facet| match mesh.elements() {
         Elements::Tet4(_) => run::<Tri3, 3>(mesh, face_array(mesh, facet.face), &mut each),
         Elements::Tet10(_) => run::<Tri6, 6>(mesh, face_array(mesh, facet.face), &mut each),
     })
+}
+
+/// Nodes of the first side of an internal facet, then those of the other side in the same order.
+fn both_sides<const N: usize>(mesh: &Mesh, facet: Facet) -> [usize; N] {
+    let mut nodes = [0; N];
+    let first = mesh.face_nodes(facet.face);
+    let opposite = mesh.opposite_nodes(facet).unwrap_or_default();
+    nodes.iter_mut().zip(first.chain(opposite)).for_each(|(slot, node)| *slot = node);
+    nodes
 }
 
 fn face_array<const N: usize>(mesh: &Mesh, face: Face) -> [usize; N] {

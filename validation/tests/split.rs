@@ -1,0 +1,227 @@
+//! Splitting a mesh at internal surfaces: which elements still share a node, compared with a search for connected
+//! elements around every node, and the number of nodes, counted by hand.
+
+use std::collections::{HashMap, HashSet};
+
+use thermo_fem::element::TET4_FACES;
+use thermo_fem::mesh::{Mesh, MeshData, MeshError, Triangles};
+use validation::meshes::{Degree, add_faces, grid};
+
+const DEGREES: [(Degree, usize); 2] = [(Degree::Linear, 1), (Degree::Quadratic, 2)];
+
+type Select = fn([f64; 3]) -> bool;
+
+/// Unit cube with `cells` per direction and the given internal surfaces. The coordinates of its planes are multiples of
+/// powers of 1/2, so they can be compared exactly.
+fn cube(degree: Degree, cells: [usize; 3], surfaces: &[(&str, Select)]) -> MeshData {
+    let planes = cells.map(|n| (0..=n).map(|i| i as f64 / n as f64).collect::<Vec<_>>());
+    let mut data = grid(degree, [&planes[0], &planes[1], &planes[2]]);
+    for (name, select) in surfaces {
+        add_faces(&mut data, name, select);
+    }
+    data
+}
+
+fn sorted(mut nodes: [usize; 3]) -> [usize; 3] {
+    nodes.sort_unstable();
+    nodes
+}
+
+/// Position of the first entry of the class of `i`.
+fn root(parents: &[usize], mut i: usize) -> usize {
+    while parents[i] != i {
+        i = parents[i];
+    }
+    i
+}
+
+/// For every node of every element, in order, a number that two elements have in common if they still share the node after
+/// the split: if one can go from one to the other through faces that contain the node, without crossing a split surface.
+/// Nodes away from the split surfaces stay shared in any case.
+fn expected_copies(data: &MeshData, split: &[&str]) -> Vec<usize> {
+    let elements: Vec<_> = (0..data.elements.len()).map(|e| data.elements.nodes(e)).collect();
+    let size = elements[0].len();
+    let mut barrier = HashSet::new();
+    let mut on_barrier: HashSet<usize> = HashSet::new();
+    for (_, triangles) in data.surfaces.iter().filter(|(name, _)| split.contains(&name.as_str())) {
+        match triangles {
+            Triangles::Tri3(all) => all.iter().for_each(|t| {
+                barrier.insert(sorted(*t));
+                on_barrier.extend(t);
+            }),
+            Triangles::Tri6(all) => all.iter().for_each(|t| {
+                barrier.insert(sorted([t[0], t[1], t[2]]));
+                on_barrier.extend(t);
+            }),
+        }
+    }
+    let mut parents: Vec<_> = (0..elements.len() * size).collect();
+    let mut join = |a: usize, b: usize| {
+        let (a, b) = (root(&parents, a), root(&parents, b));
+        parents[a.max(b)] = a.min(b);
+    };
+    // The nodes of a face are those that two elements have in common, because both contain all of them.
+    let mut faces: HashMap<[usize; 3], usize> = HashMap::new();
+    let mut first_use = HashMap::new();
+    for (e, nodes) in elements.iter().enumerate() {
+        for face in TET4_FACES.map(|face| sorted(face.map(|c| nodes[c]))) {
+            if barrier.contains(&face) {
+                continue;
+            }
+            if let Some(other) = faces.insert(face, e) {
+                for (i, node) in nodes.iter().enumerate() {
+                    if let Some(j) = elements[other].iter().position(|n| n == node) {
+                        join(e * size + i, other * size + j);
+                    }
+                }
+            }
+        }
+        for (i, node) in nodes.iter().enumerate().filter(|(_, node)| !on_barrier.contains(node)) {
+            join(*first_use.entry(*node).or_insert(e * size + i), e * size + i);
+        }
+    }
+    (0..parents.len()).map(|i| root(&parents, i)).collect()
+}
+
+/// Checks a split mesh completely, and that it has `added` nodes more than before.
+#[track_caller]
+fn assert_split(data: &MeshData, split: &Mesh, surfaces: &[&str], added: usize, case: &str) {
+    let mesh = Mesh::new(data.clone()).expect("valid mesh");
+    let old = mesh.nodes().len();
+    assert_eq!(split.nodes().len() - old, added, "{case}: new nodes");
+    assert_eq!(split.nodes()[..old], *mesh.nodes(), "{case}: the existing nodes come first");
+    assert_eq!(split.node_tags()[..old], *mesh.node_tags(), "{case}");
+
+    // One node for each expected copy and the other way round, at the old place and with the old tag.
+    let copies = expected_copies(data, surfaces);
+    let (mut node_of, mut copy_of) = (HashMap::new(), HashMap::new());
+    let mut position = 0;
+    for e in 0..data.elements.len() {
+        for (&before, &after) in mesh.elements().nodes(e).iter().zip(split.elements().nodes(e)) {
+            assert_eq!(split.nodes()[after], mesh.nodes()[before], "{case}: element {e} moved");
+            assert_eq!(split.node_tags()[after], mesh.node_tags()[before], "{case}: element {e}");
+            let copy = copies[position];
+            assert_eq!(*node_of.entry(copy).or_insert(after), after, "{case}: open at tag {}", before + 1);
+            assert_eq!(*copy_of.entry(after).or_insert(copy), copy, "{case}: joined at tag {}", before + 1);
+            position += 1;
+        }
+    }
+    assert_eq!(node_of.len(), split.nodes().len(), "{case}: every node belongs to an element");
+
+    assert_eq!(split.surfaces(), mesh.surfaces(), "{case}");
+    for surface in split.surfaces() {
+        assert_eq!(split.area(surface), mesh.area(surface), "{case}: area of {}", surface.name());
+        assert_eq!(split.is_split(surface), surfaces.contains(&surface.name()), "{case}: {}", surface.name());
+        assert!(!mesh.is_split(surface), "{case}: {} before", surface.name());
+    }
+    assert_eq!(split.regions(), mesh.regions(), "{case}");
+    assert_eq!(split.volume(&split.regions()[0]), mesh.volume(&mesh.regions()[0]), "{case}");
+    for (before, after) in mesh.node_sets().iter().zip(split.node_sets()) {
+        let tags: HashSet<_> = before.nodes().iter().map(|&n| mesh.node_tags()[n]).collect();
+        let expected: Vec<_> =
+            (0..split.nodes().len()).filter(|&n| tags.contains(&split.node_tags()[n])).collect();
+        let mut found = after.nodes().to_vec();
+        found.sort_unstable();
+        assert_eq!(found, expected, "{case}: node set {}", after.name());
+    }
+    assert_eq!(mesh.node_sets().len(), split.node_sets().len(), "{case}");
+}
+
+/// Splits a cube of 2 x 4 x 4 cells at some of its surfaces, at once and one after the other. A node set holds the nodes
+/// on the line x = y = 1/2.
+fn check(name: &str, surfaces: &[(&str, Select)], added: impl Fn([usize; 3]) -> usize) {
+    const CELLS: [usize; 3] = [2, 4, 4];
+    let names: Vec<_> = surfaces.iter().map(|(name, _)| *name).collect();
+    for (degree, order) in DEGREES {
+        let mut data = cube(degree, CELLS, surfaces);
+        // An internal surface that stays whole, although it crosses or touches some of the others.
+        add_faces(&mut data, "whole", |[_, _, z]| z == 0.25);
+        let line = (0..data.nodes.len()).filter(|&n| data.nodes[n][..2] == [0.5, 0.5]).collect();
+        data.node_sets.push(("line".into(), line));
+        let mesh = Mesh::new(data.clone()).expect("valid mesh");
+        // Points of the lattice along each axis: corners, and with quadratic elements also the middles of all edges,
+        // which are the points halfway between.
+        let points = CELLS.map(|n| order * n + 1);
+        let case = format!("{degree:?}, {name}");
+        let together = mesh.split(&names).expect("internal surfaces");
+        assert_split(&data, &together, &names, added(points), &case);
+        let mut one_by_one = mesh;
+        for name in &names {
+            one_by_one = one_by_one.split(&[name]).expect("internal surface");
+        }
+        assert_split(&data, &one_by_one, &names, added(points), &format!("{case}, one after the other"));
+    }
+}
+
+/// Every node of the plane has one more copy.
+#[test]
+fn plane_through_the_body() {
+    check("plane", &[("a", |[x, ..]| x == 0.5)], |[_, ny, nz]| ny * nz);
+}
+
+/// The nodes on the edge at y = 1/2, where the surface ends inside the body, stay shared. On the outside of the body its
+/// edges open.
+#[test]
+fn plane_that_ends_inside_the_body() {
+    check("half", &[("a", |[x, y, _]| x == 0.5 && y <= 0.5)], |[_, ny, nz]| (ny - 1) / 2 * nz);
+}
+
+/// Of a window with 2 x 2 cells only the points inside open: 1 of 3 x 3, or 9 of 5 x 5. Some of its triangles have all
+/// nodes on the edge.
+#[test]
+fn window_inside_the_body() {
+    let inside: Select = |[x, y, z]| x == 0.5 && (0.25..=0.75).contains(&y) && (0.25..=0.75).contains(&z);
+    check("window", &[("a", inside)], |[_, ny, _]| ((ny - 1) / 2 - 1).pow(2));
+}
+
+/// Two halves of one plane that meet at the line y = 1/2. Each alone leaves this line shared.
+#[test]
+fn halves_of_a_plane() {
+    check(
+        "two halves",
+        &[("a", |[x, y, _]| x == 0.5 && y <= 0.5), ("b", |[x, y, _]| x == 0.5 && y >= 0.5)],
+        |[_, ny, nz]| ny * nz,
+    );
+}
+
+/// Two planes make four parts, so the points of the common line have four copies: with `n + 1` coordinates along each
+/// split axis, there are `(nx + 1) (ny + 1) nz` nodes.
+#[test]
+fn crossing_planes() {
+    check("crossing", &[("a", |[x, ..]| x == 0.5), ("b", |[_, y, _]| y == 0.5)], |[nx, ny, nz]| {
+        ((nx + 1) * (ny + 1) - nx * ny) * nz
+    });
+}
+
+/// A plane that ends at another one: two copies on each, three on the common line.
+#[test]
+fn plane_that_ends_at_another() {
+    check(
+        "T-shaped",
+        &[("a", |[x, ..]| x == 0.5), ("b", |[x, y, _]| y == 0.5 && x <= 0.5)],
+        |[nx, ny, nz]| (ny - 1) * nz + (nx - 1) / 2 * nz + 2 * nz,
+    );
+}
+
+/// Eight parts, which all meet at the centre.
+#[test]
+fn three_planes() {
+    check(
+        "three planes",
+        &[("a", |[x, ..]| x == 0.5), ("b", |[_, y, _]| y == 0.5), ("c", |[_, _, z]| z == 0.5)],
+        |[nx, ny, nz]| (nx + 1) * (ny + 1) * (nz + 1) - nx * ny * nz,
+    );
+}
+
+/// All nodes of a window of one cell lie on its rim if the elements are linear, so that nothing can open and heat would pass as if there
+/// was no joint. With quadratic elements, the node on the diagonal of the cell is inside.
+#[test]
+fn a_surface_that_cannot_open_is_an_error() {
+    let window: Select = |[x, y, z]| z == 0.5 && (0.25..=0.5).contains(&x) && (0.25..=0.5).contains(&y);
+    let split = |degree| {
+        let mesh = Mesh::new(cube(degree, [4, 4, 2], &[("window", window)])).expect("valid mesh");
+        mesh.split(&["window"]).map(|split| split.nodes().len() - mesh.nodes().len())
+    };
+    assert_eq!(split(Degree::Linear).expect_err("no node inside"), MeshError::CannotOpen("window".into()));
+    assert_eq!(split(Degree::Quadratic).expect("one node inside"), 1);
+}

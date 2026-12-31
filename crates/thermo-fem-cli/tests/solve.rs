@@ -223,6 +223,49 @@ fn an_old_report_does_not_outlive_the_start() {
     assert_eq!(std::fs::read_to_string(output.join("link")).expect("own file"), "old");
 }
 
+/// Two parts with a conductance between them, against CalculiX with a thin layer. Limit as in the parity test in `validation`.
+#[test]
+fn a_joint_with_a_conductance_is_solved_and_written() {
+    let output = directory("joint");
+    let problem = format!("{VALIDATION}/cases/pressed_module/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+
+    let read = |path: &Path| thermo_fem_io::read_nodal(path).expect("nodal values");
+    let expected: HashMap<_, _> = read(&Path::new(VALIDATION).join("reference/pressed_module/nodal.csv"))
+        .iter()
+        .map(|r| (r.node, r.temperature.expect("a temperature")))
+        .collect();
+    let found = read(&output.join("nodal.csv"));
+    // Between z = 8 mm and 8.1 mm is the layer. The reference extends over 55.5 K. Nodes of the joint, and only these, have a region.
+    let mut joint = HashMap::new();
+    for r in &found {
+        let in_joint = (r.position[2] - 0.008).abs() < 1e-9 && r.region.is_some();
+        assert_eq!(r.region.is_some(), in_joint, "node {}", r.node);
+        if in_joint {
+            joint.entry(r.node).or_insert_with(Vec::new).push(r.region.clone().unwrap_or_default());
+        }
+        let in_layer = r.position[2] > 0.008 + 1e-9 && r.position[2] < 0.0081 - 1e-9;
+        if !in_layer && r.region.as_deref() != Some("layer") {
+            let difference = r.temperature.expect("a temperature") - expected[&r.node];
+            assert!(difference.abs() <= 1e-3 * 55.5, "node {}: {difference} K", r.node);
+        }
+    }
+    assert!(!joint.is_empty());
+    for (node, mut regions) in joint {
+        regions.sort();
+        assert_eq!(regions, ["base", "layer"], "node {node}");
+    }
+
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let heat = &report["cases"]["operation"]["heat"];
+    // 1e6 W/m³ in 18 x 16 x 10 mm³ and 2e4 W/m² on 16 x 10 mm² flow into the base.
+    let through = heat["conductance"]["seat"].as_f64().expect("a number");
+    assert!((through / -6.08 - 1.0).abs() < 1e-8, "{heat}");
+    assert!(heat["imbalance"].as_f64().is_some_and(|value| value.abs() < 1e-7), "{heat}");
+}
+
 /// Reading only the first lines of the messages, as `head` does, must not cost any results.
 #[test]
 fn results_do_not_depend_on_a_reader_of_the_messages() {

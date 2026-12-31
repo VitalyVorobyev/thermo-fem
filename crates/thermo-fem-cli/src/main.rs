@@ -1,5 +1,6 @@
 //! Command-line interface for `thermo-fem`.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Display, Formatter};
@@ -93,7 +94,24 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         _ => format!("{}: {error}", problem.mesh.display()),
     })?;
     problem.check_names(&mesh).map_err(|error| format!("{}: {error}", path.display()))?;
+    let joints: Vec<_> = problem.model.conductances.keys().map(String::as_str).collect();
+    let mesh = mesh.split(&joints).map_err(|error| format!("{}: conductance: {error}", path.display()))?;
     calculate(&mesh, &problem, &output, csv)
+}
+
+/// For each node that shares its tag with others, the region it belongs to.
+fn regions_at_joints(mesh: &Mesh) -> Vec<Option<String>> {
+    let mut count = HashMap::new();
+    mesh.node_tags().iter().for_each(|tag| *count.entry(tag).or_insert(0) += 1);
+    let mut regions = vec![None; mesh.nodes().len()];
+    for (element, &region) in mesh.element_regions().iter().enumerate() {
+        for &node in mesh.elements().nodes(element) {
+            if regions[node].is_none() && count[&mesh.node_tags()[node]] > 1 {
+                regions[node] = Some(mesh.regions()[region].name().to_owned());
+            }
+        }
+    }
+    regions
 }
 
 /// Why a load case ended early.
@@ -208,6 +226,8 @@ fn vtu_name(case: &str, output: Option<usize>) -> String {
 struct Results<'a> {
     directory: &'a Path,
     mesh: &'a Mesh,
+    /// As given by [`regions_at_joints`].
+    regions: Vec<Option<String>>,
     nodal: Option<NodalWriter>,
     report: Report,
     messages: Vec<String>,
@@ -241,7 +261,7 @@ impl<'a> Results<'a> {
             }
         }
         let nodal = csv.then(|| NodalWriter::create(directory.join("nodal.csv"))).transpose()?;
-        Ok(Self { directory, mesh, nodal, report, messages: Vec::new() })
+        Ok(Self { directory, mesh, regions: regions_at_joints(mesh), nodal, report, messages: Vec::new() })
     }
 
     /// Writes temperatures in K. `output` is the number and the time in s of an output, and `None` for a steady state, which has
@@ -259,15 +279,15 @@ impl<'a> Results<'a> {
         let temperature = Field { name: "T", values: FieldValues::Scalar(values) };
         write_vtu(self.directory.join(&file), self.mesh, &[temperature], &[])?;
         if let Some(nodal) = &mut self.nodal {
-            let nodes = self.mesh.node_tags().iter().zip(self.mesh.nodes()).zip(values);
-            nodal.write(nodes.map(|((&node, &position), &temperature)| NodalRecord {
+            let nodes = self.mesh.node_tags().iter().zip(self.mesh.nodes()).zip(values).zip(&self.regions);
+            nodal.write(nodes.map(|(((&node, &position), &temperature), region)| NodalRecord {
                 time,
                 node,
                 position,
                 temperature: Some(temperature),
                 displacement: None,
                 case: Some(case.to_owned()),
-                region: None,
+                region: region.clone(),
             }))?;
         }
         let [low, high] = [f64::min, f64::max].map(|f| values.iter().copied().reduce(f).unwrap_or(f64::NAN));

@@ -3,7 +3,7 @@
 //! ```toml
 //! format = 1
 //! mesh = "block.msh"              # relative to this file
-//! unused = ["joint"]              # names in the mesh that have no role here
+//! unused = ["edge"]               # names in the mesh that have no role here
 //!
 //! [materials.aluminium]
 //! conductivity = 167.0            # W/(m K)
@@ -18,6 +18,9 @@
 //!
 //! [convection]                    # film coefficients in W/(m² K), the same for all cases
 //! sink = 2500.0
+//!
+//! [conductance]                   # of joints between parts in W/(m² K), the same for all cases
+//! joint = 5000.0
 //!
 //! [cases.operation]
 //! ambient = { sink = "15 °C" }    # a plain number is in K
@@ -53,7 +56,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use thermo_fem::material::{Conductivity, Orientation};
-use thermo_fem::mesh::Mesh;
+use thermo_fem::mesh::{Facet, Mesh};
 use thermo_fem::thermal::{ConductionModel, ThermalLoads, Value};
 
 /// Content of a problem file.
@@ -201,6 +204,8 @@ struct File {
     regions: BTreeMap<String, RegionEntry>,
     #[serde(default)]
     convection: BTreeMap<String, f64>,
+    #[serde(default)]
+    conductance: BTreeMap<String, f64>,
     transient: Option<TransientEntry>,
     cases: BTreeMap<String, Case>,
 }
@@ -330,6 +335,13 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
         }
     }
     model.film_coefficients = file.convection.clone();
+    for (name, &value) in &file.conductance {
+        if !(value >= 0.0 && value.is_finite()) {
+            let problem = format!("a conductance must be zero or positive and finite, not {value}");
+            return Err(invalid(format!("conductance.{name}"), problem));
+        }
+    }
+    model.conductances = file.conductance.clone();
 
     let Some((first_name, first)) = file.cases.first_key_value() else {
         return Err(invalid("cases", "there is no load case"));
@@ -408,6 +420,17 @@ impl Problem {
                 return Err(ProblemError::AmbiguousName { at, name: name.into() });
             }
         }
+        let regions = mesh.element_regions();
+        for name in self.model.conductances.keys() {
+            // Otherwise neither the results nor the direction of the heat would tell the two sides apart.
+            let is_between = |facet: &Facet| {
+                facet.opposite.is_some_and(|other| regions[other.element] != regions[facet.face.element])
+            };
+            if mesh.surface(name).is_some_and(|surface| !surface.facets().iter().all(is_between)) {
+                let problem = "the surface does not lie between two regions everywhere";
+                return Err(invalid(format!("conductance.{name}"), problem));
+            }
+        }
         let is_free =
             |name: &str| !used.contains_key(name) && !self.unused.iter().any(|unused| unused == name);
         let surfaces = mesh.surfaces().iter().map(|surface| ("surface", surface.name()));
@@ -434,6 +457,9 @@ impl Problem {
         }
         for name in self.model.film_coefficients.keys() {
             used.insert(name.as_str(), "convection".into());
+        }
+        for name in self.model.conductances.keys() {
+            used.insert(name.as_str(), "conductance".into());
         }
         used
     }

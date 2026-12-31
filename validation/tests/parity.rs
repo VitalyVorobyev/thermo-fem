@@ -4,8 +4,10 @@ use std::collections::HashMap;
 
 use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::material::{Conductivity, Orientation};
+use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem::thermal::{
-    ConductionModel, Interval, SteadyConduction, ThermalLoads, TimeMethod, TransientConduction, Value,
+    ConductionModel, Interval, SteadyConduction, SteadyTemperature, ThermalLoads, TimeMethod,
+    TransientConduction, Value,
 };
 use thermo_fem_io::read_msh;
 use validation::{read_nodal, reference_path};
@@ -144,4 +146,183 @@ fn warmup_assembly() {
         // The sum of all heat flows is the heat stored. Rounding is small compared with the heat supplied.
         assert!((state.heat.imbalance() - state.stored).abs() <= 1e-10 * (source + flux));
     }
+}
+
+/// The mesh of `pressed_module`, and the meshes derived from it.
+struct PressedModule {
+    mesh: Mesh,
+}
+
+impl PressedModule {
+    const CASE: &str = "pressed_module";
+    /// Height of the joint and thickness of the layer in m.
+    const JOINT: f64 = 0.008;
+    const THICKNESS: f64 = 1e-4;
+    /// In W/(m² K).
+    const CONDUCTANCE: f64 = 2000.0;
+
+    fn read() -> Self {
+        Self { mesh: read_msh(reference_path(Self::CASE, "mesh.msh")).expect("mesh") }
+    }
+
+    /// Nodes with the layer `factor` times as thick; what lies above it moves along.
+    fn nodes(&self, factor: f64) -> Vec<[f64; 3]> {
+        let top = Self::JOINT + Self::THICKNESS;
+        let height = |z: f64| {
+            if z <= Self::JOINT + 1e-9 {
+                z
+            } else if z < top - 1e-9 {
+                Self::JOINT + factor * (z - Self::JOINT)
+            } else {
+                z + (factor - 1.0) * Self::THICKNESS
+            }
+        };
+        self.mesh.nodes().iter().map(|&[x, y, z]| [x, y, height(z)]).collect()
+    }
+
+    /// A mesh of the elements of `regions` in the order of the file, with the given nodes, some of which are `replaced` by
+    /// others.
+    fn build(&self, nodes: &[[f64; 3]], regions: &[&str], replaced: &HashMap<usize, usize>) -> Mesh {
+        let Elements::Tet10(all) = self.mesh.elements() else { panic!("quadratic elements") };
+        let kept: Vec<_> = (0..all.len())
+            .filter(|&e| regions.contains(&self.mesh.regions()[self.mesh.element_regions()[e]].name()))
+            .collect();
+        let mut index = HashMap::new();
+        let mut used = Vec::new();
+        let mut number = |n: usize| {
+            let n = *replaced.get(&n).unwrap_or(&n);
+            *index.entry(n).or_insert_with(|| {
+                used.push(n);
+                used.len() - 1
+            })
+        };
+        let elements = kept.iter().map(|&e| all[e].map(&mut number)).collect();
+        let surfaces = ["cold", "lit", "seat"].map(|name| {
+            let facets = self.mesh.surface(name).expect("surface").facets();
+            let triangle = |face| {
+                let mut nodes = self.mesh.face_nodes(face).map(&mut number);
+                std::array::from_fn(|_| nodes.next().expect("six nodes"))
+            };
+            (name.to_owned(), Triangles::Tri6(facets.iter().map(|f| f.face).map(triangle).collect()))
+        });
+        let data = MeshData {
+            nodes: used.iter().map(|&n| nodes[n]).collect(),
+            node_tags: used.iter().map(|&n| self.mesh.node_tags()[n]).collect(),
+            elements: Elements::Tet10(elements),
+            element_tags: kept.iter().map(|&e| self.mesh.element_tags()[e]).collect(),
+            regions: regions
+                .iter()
+                .map(|&name| {
+                    let of_region =
+                        |&i: &usize| self.mesh.regions()[self.mesh.element_regions()[kept[i]]].name() == name;
+                    (name.to_owned(), (0..kept.len()).filter(of_region).collect())
+                })
+                .collect(),
+            surfaces: surfaces.into(),
+            node_sets: Vec::new(),
+        };
+        Mesh::new(data).expect("valid mesh")
+    }
+
+    fn solve(mesh: &Mesh, layer: Option<f64>, conductance: Option<f64>) -> SteadyTemperature {
+        let materials = [("base", Some(15.0)), ("module", Some(50.0)), ("layer", layer)];
+        let model = ConductionModel {
+            conductivities: materials
+                .into_iter()
+                .filter_map(|(name, k)| Some((name.into(), Conductivity::isotropic(k?).expect("positive"))))
+                .collect(),
+            conductances: conductance.map(|h| ("seat".to_owned(), h)).into_iter().collect(),
+            prescribed: ["cold".to_owned()].into(),
+            ..Default::default()
+        };
+        let loads = ThermalLoads {
+            temperatures: [("cold".into(), Value::Uniform(293.15))].into(),
+            fluxes: [("lit".into(), Value::Uniform(2e4))].into(),
+            sources: [("module".into(), Value::Uniform(1e6))].into(),
+            ..Default::default()
+        };
+        let problem = SteadyConduction::new(mesh, &model, &SparseCholesky).expect("valid model");
+        problem.solve(&loads).expect("solvable")
+    }
+
+    /// Temperatures of base and module, element by element, with the joint as a layer `factor` times as thick that keeps
+    /// its conductance.
+    fn with_layer(&self, factor: f64) -> Vec<f64> {
+        let mesh = self.build(&self.nodes(factor), &["base", "module", "layer"], &HashMap::new());
+        let conductivity = Self::CONDUCTANCE * factor * Self::THICKNESS;
+        let found = Self::solve(&mesh, Some(conductivity), None);
+        let solid = |&e: &usize| mesh.regions()[mesh.element_regions()[e]].name() != "layer";
+        let elements = (0..mesh.elements().len()).filter(solid);
+        elements.flat_map(|e| mesh.elements().nodes(e).iter().map(|&n| found.values[n])).collect()
+    }
+
+    /// The same temperatures with an interface instead of the layer, and the heat through it.
+    fn with_interface(&self) -> (Vec<f64>, f64) {
+        // The nodes of the module at the joint are replaced by those of the base below them.
+        let place = |n: usize| [0, 1].map(|d| (self.mesh.nodes()[n][d] * 1e8).round() as i64);
+        let at_height = |z: f64| {
+            (0..self.mesh.nodes().len()).filter(move |&n| (self.mesh.nodes()[n][2] - z).abs() < 1e-9)
+        };
+        let below: HashMap<_, _> = at_height(Self::JOINT).map(|n| (place(n), n)).collect();
+        let replaced = at_height(Self::JOINT + Self::THICKNESS).map(|n| (n, below[&place(n)])).collect();
+        let whole = self.build(&self.nodes(0.0), &["base", "module"], &replaced);
+        let mesh = whole.split(&["seat"]).expect("internal surface");
+        let found = Self::solve(&mesh, None, Some(Self::CONDUCTANCE));
+        let elements = 0..mesh.elements().len();
+        let values =
+            elements.flat_map(|e| mesh.elements().nodes(e).iter().map(|&n| found.values[n])).collect();
+        (values, found.heat.interfaces["seat"])
+    }
+
+    /// Temperatures of CalculiX in the same order, for the committed mesh with the layer.
+    fn reference(&self) -> Vec<f64> {
+        let temperatures: HashMap<_, _> = read_nodal(Self::CASE)
+            .expect("reference")
+            .into_iter()
+            .map(|record| (record.node, record.temperature.expect("a temperature")))
+            .collect();
+        let mesh = self.build(&self.nodes(1.0), &["base", "module"], &HashMap::new());
+        (0..mesh.elements().len())
+            .flat_map(|e| mesh.elements().nodes(e).iter().map(|&n| temperatures[&mesh.node_tags()[n]]))
+            .collect()
+    }
+}
+
+/// A module pressed on a base, once with an interface and once, in CalculiX, with a layer of 0.1 mm of the conductivity
+/// `h_c t` = 0.2 W/(m K) between them. Below the module, the temperature of the base varies by 16 K, and the flux with it.
+///
+/// Base and module have the same elements in both models, so that two differences remain:
+/// - The layer also conducts along the joint, with `h_c t²`. This part vanishes with the square of the thickness. It
+///   is measured here with layers that are 4, 2 and 1 times as thick, solved without interface on the same mesh.
+/// - The temperature inside a layer element is quadratic. It cannot follow a jump that is quadratic along the face and grows
+///   through the thickness, while the interface can. This part does not depend on the thickness, and decreases with the size
+///   of the elements: from 2.2e-4 of the temperature range over 1.1e-4 to 0.8e-4 for elements of 3.5, 2.5 and 1.8 mm at
+///   the joint, measured with a separate program and CalculiX.
+///
+/// Together they are 1.15e-4 on this mesh, far below the limit of 1e-3. A conductance that is wrong by 1 % changes the
+/// module by 0.1 K, or 1.9e-3 of the range.
+#[test]
+fn pressed_module() {
+    let module = PressedModule::read();
+    let expected = module.reference();
+    let range = range(&expected);
+    let layers = [4.0, 2.0, 1.0].map(|factor| module.with_layer(factor));
+
+    // The same mesh and model as in CalculiX.
+    let parity = largest_difference(&layers[2], &expected) / range;
+    println!("layer: deviation {parity:.2e} of the temperature range");
+    assert!(parity <= 1e-4, "{parity:e}");
+
+    let (found, heat) = module.with_interface();
+    let deviation = largest_difference(&found, &expected) / range;
+    let changes = [0, 1].map(|i| largest_difference(&layers[i], &layers[i + 1]) / range);
+    println!("interface: deviation {deviation:.2e}, changes with the thickness {changes:?}");
+    assert!(deviation <= 1e-3, "{deviation:e}");
+    // Second order: halving the thickness divides its influence by 4, and a third of the last change is what remains of
+    // it in the reference.
+    assert!((3.4..4.6).contains(&(changes[0] / changes[1])), "{changes:?}");
+    assert!(changes[1] / 3.0 <= 1e-4, "{changes:?}");
+
+    // The module receives 6.08 W, which leave through the joint, against the normal of the base.
+    assert!((heat / -6.08 - 1.0).abs() <= 1e-9, "{heat} W");
 }
