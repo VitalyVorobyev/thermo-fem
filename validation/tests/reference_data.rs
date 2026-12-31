@@ -111,3 +111,51 @@ fn pressed_module_conducts_its_heat_through_the_layer() {
     // Single precision resolves about 1.5e-5 K, and the mean difference is 10.6 K.
     assert!((heat / 6.08 - 1.0).abs() < 3e-6, "{heat} W");
 }
+
+/// Heat balance of the radiating module. The source supplies `1.6e6 W/m³ · 3.84e-6 m³` = 6.144 W, and radiation and convection remove
+/// it. This checks the unit of the Stefan-Boltzmann constant, the zero of the temperature scale and the surface of each load, and
+/// that Newton's method converged.
+///
+/// The shape functions add up to 1, so the solution of CalculiX satisfies this balance exactly if the integrals are those of its
+/// own rule with 3 points per face. An error of 1.5e-5 K, from the single precision of the output, changes the heat by at most
+/// 1.5e-7 of its amount. With the 3 points in the middles of the edges, 2.4e-7 are missing.
+#[test]
+fn radiating_module_radiates_its_heat() {
+    const CASE: &str = "radiating_module";
+    const SUPPLIED: f64 = 6.144;
+    const SIGMA: f64 = 5.670_374_419e-8;
+    let mesh = read_msh(reference_path(CASE, "mesh.msh")).expect("mesh");
+    let temperatures: HashMap<_, _> = read_nodal(CASE)
+        .expect("reference data")
+        .into_iter()
+        .map(|record| (record.node, record.temperature.expect("temperature")))
+        .collect();
+    let removed = |name: &str, flux: &dyn Fn(f64) -> f64| {
+        let mut heat = 0.0;
+        for facet in mesh.surface(name).expect("surface").facets() {
+            let nodes: Vec<_> = mesh.face_nodes(facet.face).collect();
+            let [a, b, c] = [0, 1, 2].map(|i| mesh.nodes()[nodes[i]]);
+            let [u, v] = [b, c].map(|p| [p[0] - a[0], p[1] - a[1], p[2] - a[2]]);
+            let normal = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let area = normal.iter().map(|n| n * n).sum::<f64>().sqrt() / 2.0;
+            let t: Vec<_> = nodes.iter().map(|&n| temperatures[&mesh.node_tags()[n]]).collect();
+            for point in 0..3 {
+                // Area coordinates 2/3, 1/6, 1/6 in turn: shape functions `L (2 L - 1)` of the corners, and `4 L L'` of the edges.
+                let l = [0, 1, 2].map(|i| if i == point { 2.0 / 3.0 } else { 1.0 / 6.0 });
+                let value = (0..3)
+                    .map(|i| t[i] * l[i] * (2.0 * l[i] - 1.0) + t[3 + i] * 4.0 * l[i] * l[(i + 1) % 3])
+                    .sum::<f64>();
+                heat += area / 3.0 * flux(value);
+            }
+        }
+        heat
+    };
+    let radiated = |name: &str, emissivity: f64, surroundings: f64| {
+        removed(name, &|t| emissivity * SIGMA * (t.powi(4) - surroundings.powi(4)))
+    };
+    let total = radiated("sky", 0.85, 80.0)
+        + radiated("top", 0.9, 293.15)
+        + radiated("sides", 0.6, 320.0)
+        + removed("top", &|t| 12.0 * (t - 298.15));
+    assert!((total / SUPPLIED - 1.0).abs() < 2e-7, "{total} W");
+}

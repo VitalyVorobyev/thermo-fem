@@ -223,6 +223,37 @@ fn an_old_report_does_not_outlive_the_start() {
     assert_eq!(std::fs::read_to_string(output.join("link")).expect("own file"), "old");
 }
 
+/// A module on a panel that radiate to three surroundings, against CalculiX. Limit as in the parity test in `validation`.
+#[test]
+fn a_radiating_problem_is_solved_and_written() {
+    let output = directory("radiation");
+    let problem = format!("{VALIDATION}/cases/radiating_module/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+
+    let read = |path: &Path| thermo_fem_io::read_nodal(path).expect("nodal values");
+    let expected: HashMap<_, _> = read(&Path::new(VALIDATION).join("reference/radiating_module/nodal.csv"))
+        .iter()
+        .map(|r| (r.node, r.temperature.expect("a temperature")))
+        .collect();
+    let found = read(&output.join("nodal.csv"));
+    assert_eq!(found.len(), expected.len());
+    for r in &found {
+        let difference = r.temperature.expect("a temperature") - expected[&r.node];
+        assert!(difference.abs() <= 1e-4 * 72.9, "node {}: {difference} K", r.node);
+    }
+
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let case = &report["cases"]["operation"];
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    // The module releases 1.6e6 W/m³ in 20 x 16 x 12 mm³. Two thirds leave through the panel according to CalculiX.
+    assert!((number(&case["heat"]["radiation"]["sky"]) / -4.027935 - 1.0).abs() < 1e-4, "{case}");
+    assert!(number(&case["heat"]["imbalance"]).abs() < 1e-9 * 6.144, "{case}");
+    let corrections: Vec<_> = case["corrections"].as_array().expect("steps").iter().map(number).collect();
+    assert!(corrections.len() >= 3 && corrections.last().is_some_and(|&last| last < 1e-6), "{case}");
+}
+
 /// Two parts with a conductance between them, against CalculiX with a thin layer. Limit as in the parity test in `validation`.
 #[test]
 fn a_joint_with_a_conductance_is_solved_and_written() {

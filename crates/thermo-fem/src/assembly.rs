@@ -90,6 +90,12 @@ impl SymmetricMatrix {
         self.row(row).find(|(column, _)| *column == row).map_or(0.0, |(_, value)| value)
     }
 
+    /// Largest sum of absolute values in a row.
+    pub(crate) fn norm(&self) -> f64 {
+        let row_sum = |row| self.row(row).map(|(_, value)| value.abs()).sum::<f64>();
+        (0..self.size()).map(row_sum).fold(0.0, f64::max)
+    }
+
     /// Number of rows.
     pub fn size(&self) -> usize {
         self.pattern.row_starts.len() - 1

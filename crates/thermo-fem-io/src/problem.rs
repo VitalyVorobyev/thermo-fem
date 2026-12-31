@@ -19,11 +19,15 @@
 //! [convection]                    # film coefficients in W/(m² K), the same for all cases
 //! sink = 2500.0
 //!
+//! [radiation]                     # emissivities, the same for all cases
+//! cover = 0.9
+//!
 //! [conductance]                   # of joints between parts in W/(m² K), the same for all cases
 //! joint = 5000.0
 //!
 //! [cases.operation]
 //! ambient = { sink = "15 °C" }    # a plain number is in K
+//! surroundings = { cover = "20 °C" } # what the surface radiates to
 //! temperature = { base = 293.15 }
 //! flux = { cover = 100.0 }        # W/m² into the body
 //! source = { board = 6e5 }        # W/m³
@@ -66,7 +70,7 @@ pub struct Problem {
     pub mesh: PathBuf,
     /// Names in the mesh that are deliberately not used.
     pub unused: Vec<String>,
-    /// Conductivities, film coefficients and prescribed names.
+    /// Conductivities, film coefficients, emissivities, conductances and prescribed names.
     pub model: ConductionModel,
     /// Load cases by name, in alphabetical order. There is at least one.
     pub cases: Vec<(String, LoadCase)>,
@@ -81,6 +85,8 @@ pub struct LoadCase {
     pub temperatures: BTreeMap<String, Course>,
     /// Ambient temperatures in K.
     pub ambient: BTreeMap<String, Course>,
+    /// Temperature in K of what surfaces radiate to.
+    pub surroundings: BTreeMap<String, Course>,
     /// Heat fluxes in W/m² into the body.
     pub fluxes: BTreeMap<String, Course>,
     /// Heat sources in W/m³.
@@ -122,6 +128,7 @@ impl LoadCase {
         ThermalLoads {
             temperatures: values(&self.temperatures),
             ambient: values(&self.ambient),
+            surroundings: values(&self.surroundings),
             fluxes: values(&self.fluxes),
             sources: values(&self.sources),
         }
@@ -205,6 +212,8 @@ struct File {
     #[serde(default)]
     convection: BTreeMap<String, f64>,
     #[serde(default)]
+    radiation: BTreeMap<String, f64>,
+    #[serde(default)]
     conductance: BTreeMap<String, f64>,
     transient: Option<TransientEntry>,
     cases: BTreeMap<String, Case>,
@@ -248,6 +257,8 @@ struct Case {
     temperature: BTreeMap<String, TemperatureCourse>,
     #[serde(default)]
     ambient: BTreeMap<String, TemperatureCourse>,
+    #[serde(default)]
+    surroundings: BTreeMap<String, TemperatureCourse>,
     #[serde(default)]
     flux: BTreeMap<String, NumberCourse>,
     #[serde(default)]
@@ -335,6 +346,16 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
         }
     }
     model.film_coefficients = file.convection.clone();
+    for (name, &value) in &file.radiation {
+        if !(value > 0.0 && value <= 1.0) {
+            let problem = format!("an emissivity must be above 0 and at most 1, not {value}");
+            return Err(invalid(format!("radiation.{name}"), problem));
+        }
+    }
+    if file.transient.is_some() && !file.radiation.is_empty() {
+        return Err(invalid("radiation", "only steady problems can have radiation"));
+    }
+    model.emissivities = file.radiation.clone();
     for (name, &value) in &file.conductance {
         if !(value >= 0.0 && value.is_finite()) {
             let problem = format!("a conductance must be zero or positive and finite, not {value}");
@@ -363,12 +384,28 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
                 format!("all cases must prescribe temperatures for the same names as `{first_name}`");
             return Err(invalid(format!("{at}.temperature"), problem));
         }
-        if let Some(surface) = case.ambient.keys().find(|s| !model.film_coefficients.contains_key(*s)) {
-            let problem = "there is no film coefficient in `convection`";
-            return Err(invalid(format!("{at}.ambient.{surface}"), problem));
-        }
-        if let Some(surface) = model.film_coefficients.keys().find(|s| !case.ambient.contains_key(*s)) {
-            return Err(invalid(format!("{at}.ambient"), format!("there is no temperature for `{surface}`")));
+        let exchanging = [
+            (
+                "ambient",
+                &case.ambient,
+                &model.film_coefficients,
+                "there is no film coefficient in `convection`",
+            ),
+            (
+                "surroundings",
+                &case.surroundings,
+                &model.emissivities,
+                "there is no emissivity in `radiation`",
+            ),
+        ];
+        for (key, temperatures, surfaces, problem) in exchanging {
+            if let Some(surface) = temperatures.keys().find(|s| !surfaces.contains_key(*s)) {
+                return Err(invalid(format!("{at}.{key}.{surface}"), problem));
+            }
+            if let Some(surface) = surfaces.keys().find(|s| !temperatures.contains_key(*s)) {
+                let problem = format!("there is no temperature for `{surface}`");
+                return Err(invalid(format!("{at}.{key}"), problem));
+            }
         }
         if let Some(region) = case.source.keys().find(|r| !file.regions.contains_key(*r)) {
             return Err(invalid(format!("{at}.source.{region}"), "there is no such region in `regions`"));
@@ -377,6 +414,7 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
         let case = LoadCase {
             temperatures: courses(&format!("{at}.temperature"), &case.temperature, is_steady)?,
             ambient: courses(&format!("{at}.ambient"), &case.ambient, is_steady)?,
+            surroundings: courses(&format!("{at}.surroundings"), &case.surroundings, is_steady)?,
             fluxes: courses(&format!("{at}.flux"), &case.flux, is_steady)?,
             sources: courses(&format!("{at}.source"), &case.source, is_steady)?,
         };
@@ -457,6 +495,9 @@ impl Problem {
         }
         for name in self.model.film_coefficients.keys() {
             used.insert(name.as_str(), "convection".into());
+        }
+        for name in self.model.emissivities.keys() {
+            used.insert(name.as_str(), "radiation".into());
         }
         for name in self.model.conductances.keys() {
             used.insert(name.as_str(), "conductance".into());

@@ -64,7 +64,8 @@ For these three cases we also give the exact value, which allows a stricter test
 | [T4](https://docs.software.vt.edu/abaqusv2025/English/SIMACAEBMKRefMap/simabmk-c-t4.htm) | Temperature at point E | 18.3 °C | 18.254 °C |
 
 **T2, radiation.** A bar of 0.1 m, k = 55.6 W/(m K), has 1000 K at one end and radiates to 300 K at the other with $\varepsilon$ = 0.98 and
-$\sigma$ = 5.67·10⁻⁸ W/(m² K⁴). Its sides are insulated.
+$\sigma$ = 5.67·10⁻⁸ W/(m² K⁴). Its sides are insulated. The temperature is linear along the bar, so every mesh is exact: `thermo-fem` agrees with the exact value to all digits given, after four
+Newton steps.
 
 **T3, transient.** A bar of 0.1 m with k = 35 W/(m K), c = 440.5 J/(kg K), ρ = 7200 kg/m³ starts at 0 °C. The end at x = 0 stays at
 0 °C, the other follows 100 sin(πt/40) °C. Its sides are insulated. With TR-BDF2, `thermo-fem` gives 36.70 °C with 40 cells of Tet4 along the
@@ -127,6 +128,20 @@ A module of 18 × 16 × 10 mm with $k$ = 50 W/(m K) is pressed on a base of 40 �
 CalculiX represents the joint by a layer of 0.1 mm with $k$ = 0.2 W/(m K), and `thermo-fem` by the conductance between two faces. On a mesh of 2043 Tet10 elements including the layer, the temperature
 range is 55.5 K. The two models differ by at most 1.2·10⁻⁴ of it. The thickness of the layer accounts for 2·10⁻⁵, as models with layers two and four times as thick show; the
 rest decreases with smaller elements. With the layer in both programs, 3·10⁻⁷ remains.
+
+### Module on a radiating panel
+
+A module of 20 × 16 × 12 mm with $k$ = 0.8 W/(m K) releases 1.6·10⁶ W/m³, 6.144 W in total, on a panel with $k$ = 167 W/(m K). No temperature is prescribed. The heat leaves only here:
+
+| Surface | $\varepsilon$ | Surroundings in K | Heat radiated in W | Convection |
+|---|---|---|---|---|
+| Lower face of the panel | 0.85 | 80 | 4.028 | none |
+| Top of the module | 0.9 | 293.15 | 0.824 | 12 W/(m² K) to 298.15 K, 0.738 W |
+| Two sides of the module | 0.6 | 320 | 0.555 | none |
+
+Temperatures range from 430.6 to 503.5 K on a mesh of 2681 Tet10 elements. `thermo-fem` differs from CalculiX by at most 5.5·10⁻⁵ of this range. The difference comes from the
+integration of radiation and convection, for which CalculiX uses three points per face: an independent calculation with this rule agrees with CalculiX to 2.2·10⁻⁷. CalculiX by default
+stops its iteration at corrections of 1 % of the total change, so the reference uses stricter limits.
 
 ## Mechanical NAFEMS cases
 

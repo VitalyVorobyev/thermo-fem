@@ -30,11 +30,15 @@ board = { material = "board", axes = [[0.8, 0.6, 0.0], [-0.6, 0.8, 0.0], [0.0, 0
 [convection]                    # film coefficients in W/(m² K)
 sink = 2500.0
 
+[radiation]                     # emissivities
+cover = 0.85
+
 [conductance]                   # of joints between parts in W/(m² K)
 gasket = 1200.0
 
 [cases.operation]
 ambient = { sink = "15 °C" }
+surroundings = { cover = "20 °C" }
 temperature = { base = 293.15 }
 flux = { cover = 100.0 }        # W/m²
 source = { board = 6e5 }        # W/m³
@@ -46,10 +50,12 @@ source = { board = 6e5 }        # W/m³
 | `materials` | Conductivity: one number, or three along the material axes |
 | `regions` | Material of every region of the mesh. `axes` lists the material axes 1, 2 and 3 as unit vectors in global coordinates; without it, they are the global axes |
 | `convection` | Film coefficient of surfaces that exchange heat with the surroundings, the same in all cases |
+| `radiation` | Emissivity, above 0 and at most 1, of surfaces that [radiate to their surroundings](heat-conduction.md#radiation-to-the-surroundings), the same in all cases. A surface can have convection and radiation. Only in steady problems |
 | `conductance` | [Conductance](heat-conduction.md#interfaces-with-finite-conductance) of surfaces between two parts, the same in all cases. Without it, the parts are perfectly bonded |
 | `cases` | One or more load cases. Their names become file names |
 | `temperature` | Prescribed temperature of surfaces or node sets. All cases prescribe it for the same names |
 | `ambient` | Ambient temperature for every surface in `convection` |
+| `surroundings` | Temperature of what every surface in `radiation` radiates to, such as the walls of the room |
 | `flux` | Heat flux through surfaces, positive into the body |
 | `source` | Heat released per volume of a region |
 | `transient` | Time axis, see [below](#transient-problems). Without it, the problem is steady |
@@ -94,7 +100,7 @@ Two pairs with the same time make a jump. In the example, the power rises for 30
 | `<case>.vtu` | Steady: mesh and temperature `T` in K, for ParaView |
 | `<case>-0001.vtu`, … | Transient: the same for each output time |
 | `<case>.pvd` | Transient: list of these files with their times. Open it in ParaView to see all of them as an animation |
-| `report.json` | Per case: lowest and highest temperature, heat into the body through each surface and from each region, heat through each joint, and the accuracy of the solution. Transient: these values for each output time, and the number of steps |
+| `report.json` | Per case: lowest and highest temperature, heat into the body through each surface and from each region, heat through each joint, and how well the solution satisfies the equations. With radiation, also the largest change of a temperature in each [iteration](heat-conduction.md#radiation-to-the-surroundings), under `corrections`. Transient: these values for each output time, and the number of steps |
 | `nodal.csv` | Temperature at every node, all cases and output times in one file. The time of a steady solution is 0. A node of a joint has one row for each region it belongs to, with the name in `region` |
 
 Heat through a joint, under `conductance`, is positive if it leaves the part whose region comes first in the mesh file. It stays in the body and does not count in the balance.

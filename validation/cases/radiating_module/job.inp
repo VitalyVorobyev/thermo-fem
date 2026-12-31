@@ -1,0 +1,36 @@
+** Module with a heat source on a panel of aluminium. The panel radiates to a cold sky, the module to the room, and its top
+** also has convection. All other surfaces are insulated. No temperature is prescribed: radiation and convection fix the level.
+*INCLUDE, INPUT=mesh.inp
+** Temperatures are absolute. Constant in W/(m2 K4).
+*PHYSICAL CONSTANTS, ABSOLUTE ZERO=0., STEFAN BOLTZMANN=5.670374419E-8
+*MATERIAL, NAME=ALU
+*CONDUCTIVITY
+167.
+*MATERIAL, NAME=RESIN
+*CONDUCTIVITY
+0.8
+*SOLID SECTION, ELSET=panel, MATERIAL=ALU
+*SOLID SECTION, ELSET=module, MATERIAL=RESIN
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+Nall, 400.
+*STEP
+*HEAT TRANSFER, STEADY STATE
+1., 1.
+** The default limits stop Newton's method at corrections of 1 % of the total change. Limits for the largest residual and the
+** largest correction, relative to the average flux and the total change:
+*CONTROLS, PARAMETERS=FIELD, FIELD=TEMPERATURE
+1.E-7, 1.E-7
+** Volumetric source in W/m3.
+*DFLUX
+module, BF, 1.6E6
+** Temperature of the surroundings in K, emissivity.
+*RADIATE
+@FACES sky, R{n}, 80., 0.85
+@FACES top, R{n}, 293.15, 0.9
+@FACES sides, R{n}, 320., 0.6
+** Ambient temperature in K, film coefficient in W/(m2 K).
+*FILM
+@FACES top, F{n}, 298.15, 12.
+*NODE OUTPUT
+NT
+*END STEP

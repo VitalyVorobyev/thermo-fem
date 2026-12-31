@@ -62,6 +62,57 @@ fn two_material_block() {
     assert!(result.heat.imbalance().abs() <= 1e-9 * result.heat.total_inflow());
 }
 
+/// Module of resin with a source, on a panel of aluminium that radiates to a cold sky. The module radiates to the room, and its
+/// top also has convection. No temperature is prescribed: the panel reaches about 432 K.
+///
+/// CalculiX integrates radiation, like films, with 3 points per face, `(1/6, 1/6)`, `(2/3, 1/6)` and `(1/6, 2/3)`. This is not exact for
+/// `T⁴ N`. A separate program agrees with CalculiX to 2.2e-7 with this rule, the rounding of the output, and to 5.5e-5 with
+/// exact integrals of convection and radiation. With 10790 instead of 4919 nodes, 2.7e-5 remain. An emissivity that is wrong by 1 %
+/// changes the temperature by 1.1e-2 of the range on the panel, and by 2.6e-3 on the sides of the module.
+#[test]
+fn radiating_module() {
+    const CASE: &str = "radiating_module";
+    let mesh = read_msh(reference_path(CASE, "mesh.msh")).expect("mesh");
+    let radiating = [("sky", 0.85, 80.0), ("top", 0.9, 293.15), ("sides", 0.6, 320.0)];
+    let model = ConductionModel {
+        conductivities: [("panel", 167.0), ("module", 0.8)]
+            .map(|(name, k)| (name.into(), Conductivity::isotropic(k).expect("positive")))
+            .into(),
+        film_coefficients: [("top".into(), 12.0)].into(),
+        emissivities: radiating.map(|(name, emissivity, _)| (name.into(), emissivity)).into(),
+        ..Default::default()
+    };
+    let loads = ThermalLoads {
+        ambient: [("top".into(), Value::Uniform(298.15))].into(),
+        surroundings: radiating.map(|(name, _, t)| (name.into(), Value::Uniform(t))).into(),
+        sources: [("module".into(), Value::Uniform(1.6e6))].into(),
+        ..Default::default()
+    };
+    let problem = SteadyConduction::new(&mesh, &model, &SparseCholesky).expect("valid model");
+    let result = problem.solve(&loads).expect("solvable");
+
+    let reference: HashMap<_, _> = read_nodal(CASE)
+        .expect("reference")
+        .into_iter()
+        .map(|record| (record.node, record.temperature.expect("a temperature")))
+        .collect();
+    assert_eq!(reference.len(), mesh.nodes().len());
+    let expected: Vec<_> = mesh.node_tags().iter().map(|tag| reference[tag]).collect();
+    let deviation = largest_difference(&result.values, &expected) / range(&expected);
+    println!("deviation {deviation:.2e} of the temperature range {:.1} K", range(&expected));
+    assert!(deviation <= 1e-4, "{deviation:e}");
+
+    // The module fills 20 x 16 x 12 mm³.
+    assert!((result.heat.sources["module"] / 6.144 - 1.0).abs() <= 1e-12);
+    assert!(result.heat.imbalance().abs() <= 1e-9 * result.heat.total_inflow());
+    // Two thirds of the heat leave through the panel. These flows follow from the reference with 3 points per face, whose error is
+    // below 3e-6 of each flow.
+    for (name, heat) in [("sky", -4.027935), ("top", -0.823504), ("sides", -0.554595)] {
+        assert!((result.heat.radiation[name] / heat - 1.0).abs() <= 1e-4, "{:?}", result.heat);
+    }
+    assert!((result.heat.convection["top"] / -0.737966 - 1.0).abs() <= 1e-4, "{:?}", result.heat);
+}
+
 /// Module, steel base and aluminium upright that warm up from 295.15 K. The module has full power for 600 s and less
 /// after that; the radiation absorbed by the upright grows during the first 60 s.
 #[test]

@@ -56,6 +56,7 @@ fn model<const K: usize, const F: usize, const P: usize>(
 ) -> ConductionModel {
     let isotropic = |k| Conductivity::isotropic(k).expect("positive");
     ConductionModel {
+        emissivities: BTreeMap::new(),
         conductivities: named(conductivities.map(|(name, k)| (name, isotropic(k)))),
         film_coefficients: named(films),
         prescribed: prescribed.into_iter().map(str::to_owned).collect(),
@@ -504,6 +505,7 @@ fn valid_model() -> (ConductionModel, BTreeMap<String, f64>) {
 
 fn valid_loads() -> ThermalLoads<'static> {
     ThermalLoads {
+        surroundings: BTreeMap::new(),
         temperatures: named([("bottom", Value::Table(&[(0.0, 300.0), (4.0, 340.0)]))]),
         ambient: named([("front", Value::Uniform(290.0))]),
         fluxes: named([("side", Value::Table(&[(1.0, 0.0), (3.0, 500.0)]))]),

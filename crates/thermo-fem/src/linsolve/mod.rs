@@ -150,9 +150,7 @@ fn accept(matrix: &SymmetricMatrix, load: &[f64], values: Vec<f64>) -> Result<So
     let residual: Vec<_> = load.iter().zip(matrix.multiply(&values)).map(|(f, kx)| f - kx).collect();
     // `f64::max` would drop NaN.
     let is_finite = values.iter().chain(&residual).all(|value| value.is_finite());
-    let row_sum = |row| matrix.row(row).map(|(_, value)| value.abs()).sum::<f64>();
-    let matrix_size = (0..matrix.size()).map(row_sum).fold(0.0, f64::max);
-    let backward_error = largest(&residual) / (matrix_size * largest(&values) + load_size);
+    let backward_error = largest(&residual) / (matrix.norm() * largest(&values) + load_size);
     if is_finite && backward_error <= MAX_BACKWARD_ERROR {
         let relative_residual = euclidean(&residual, load_size) / euclidean(load, load_size);
         Ok(Solution { values, backward_error, relative_residual })

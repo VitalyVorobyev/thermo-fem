@@ -151,6 +151,9 @@ impl<'a> TransientConduction<'a> {
             _ => Err(ThermalError::Capacity(region.name().into())),
         };
         let by_region = mesh.regions().iter().map(by_region).collect::<Result<Vec<_>, _>>()?;
+        if let Some(name) = model.emissivities.keys().next() {
+            return Err(ThermalError::TransientRadiation(name.clone()));
+        }
         let system = System::new(mesh, model)?;
         let mut capacity = system.matrix.zeroed();
         // Products of shape functions have degree 2 and 4 in straight elements.
@@ -438,7 +441,7 @@ impl<'a> TransientConduction<'a> {
         let initial: Vec<f64> = initial.iter().map(|value| value - reference).collect();
         let heat = self.system.no_heat(loads);
         let state = TransientTemperature { time: 0.0, values: initial.clone(), heat, stored: 0.0 };
-        Ok((Case { loads, reference }, initial, state))
+        Ok((Case { loads, reference, is_change: false }, initial, state))
     }
 
     /// Step size whose error meets the tolerance after the flows have jumped from `before` to `after`, infinite if they
