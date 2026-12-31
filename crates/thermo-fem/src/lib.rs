@@ -2,3 +2,5 @@
 //! thermo-elasticity on tetrahedral meshes.
 //!
 //! All quantities are in SI units and temperatures are absolute (kelvin).
+
+pub mod element;
