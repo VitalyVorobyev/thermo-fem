@@ -212,7 +212,9 @@ pub enum ThermalError {
     #[error("the tolerance must be positive and finite, not {0} K")]
     Tolerance(f64),
     /// Automatic steps became too small to continue.
-    #[error("no step after {time} s meets the tolerance; does a load jump there, inside an interval?")]
+    #[error(
+        "no step from {time} s on meets the tolerance, not even the shortest that the time can resolve; does a load change abruptly there?"
+    )]
     StepTooSmall {
         /// Start of the step in s.
         time: f64,

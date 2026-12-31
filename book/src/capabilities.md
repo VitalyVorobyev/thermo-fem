@@ -54,6 +54,7 @@ From Rust, not yet with a problem file. Everything said about steady conduction 
 - Loads, ambient and prescribed temperatures may depend on time, as tables or functions. Film coefficients are constant.
 - Integration with [TR-BDF2](time-integration.md#tr-bdf2-for-the-heat-equation) and automatic [step sizes](time-integration.md#step-size), which keep the estimated error of each step below a
   tolerance in kelvin and meet given output times exactly. The errors of many steps add up: repeat the calculation with a smaller tolerance to judge the result.
+  Short pulses must be given as tables or lie between ends of intervals, otherwise steps can pass over them.
 - Alternatively TR-BDF2 or backward Euler with step sizes you choose for each part of the time axis.
 - Each result reports the heat that entered the body through each surface and from each region since the start, and the heat stored. Their difference
   shows the influence of rounding.

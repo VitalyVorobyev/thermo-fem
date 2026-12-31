@@ -91,13 +91,21 @@ const TR_BDF2: Method = Method {
     error: Some(&[(SQRT_2 - 1.0) / 3.0, -1.0 / 3.0, GAMMA / 3.0]),
 };
 
-/// Largest number of halvings of an interval. A year has steps of 30 µs then.
-const MAX_LEVEL: u32 = 40;
+/// Distance between the numbers next to `time`.
+fn time_resolution(time: f64) -> f64 {
+    time.next_up() - time
+}
+
+/// Number of times that an interval can be halved so that a step to `time` still contains enough different times to read
+/// functions close to its end. The limit of 60 lets the number of steps fit into an integer.
+fn finest_level(length: f64, time: f64) -> u32 {
+    (length / (32.0 * time_resolution(time))).log2().floor().clamp(0.0, 60.0) as u32
+}
 
 /// Distance in s from a jump at `time` at which functions of time are read: far below any change of a load that the step
 /// resolves, but at least some digits above the rounding of the time.
 fn jump_distance(time: f64, step: f64) -> f64 {
-    (1e-6 * step).max(8.0 * (time.next_up() - time))
+    (1e-6 * step).max(8.0 * time_resolution(time))
 }
 
 /// `r = f - K T` at one instant, with the heat flows in W except those at prescribed temperatures.
@@ -199,14 +207,17 @@ impl<'a> TransientConduction<'a> {
 
         // Without intervals, any step size shows the state after a jump at time 0.
         let first_step = step_sizes.first().copied().unwrap_or(1.0);
-        let mut flows = self.begin_interval(&mut state, case, first_step)?;
+        let mut flows = self.begin_interval(&mut state, case, jump_distance(0.0, first_step))?;
         state.stored = self.stored(&state.values, &initial);
         output(&state);
 
         let mut matrices: Vec<StepMatrix> = Vec::new();
         for (index, interval) in intervals.iter().enumerate() {
             if index > 0 {
-                flows = self.begin_interval(&mut state, case, step_sizes[index])?;
+                flows = {
+                    let distance = jump_distance(state.time, step_sizes[index]);
+                    self.begin_interval(&mut state, case, distance)?
+                };
             }
             // A factorization can take most of the memory, so keep only those still needed.
             matrices.retain(|matrix| step_sizes[index..].iter().any(|&step| is_same_step(step, matrix.step)));
@@ -246,15 +257,19 @@ impl<'a> TransientConduction<'a> {
     /// `tolerance` in K limits the estimated error that one step adds to the temperature of any node. The errors of
     /// many steps can add up to more than this. To judge the result, repeat the calculation with a smaller tolerance.
     ///
-    /// Each step is the length of its interval divided by a power of two, up to 2⁴⁰, and starts at a multiple of itself, so
-    /// that few different matrices occur.
+    /// Each step is the length of its interval divided by a power of two, and starts at a multiple of itself, so that few
+    /// different matrices occur. No step contains more than one time of a table, apart from its ends.
+    ///
+    /// A function of time is known only where it is read, which can be at three times of an interval. If it changes only for a
+    /// while, give the start and the end of this change as `ends`, or use a table; otherwise it can remain unnoticed, also
+    /// with a smaller tolerance. More `ends` limit the size of steps.
     ///
     /// A flux, source or ambient temperature given as a function may jump inside an interval; small steps resolve this.
     /// A prescribed temperature must not.
     ///
     /// # Errors
     /// Those of [`solve`](Self::solve), [`ThermalError::Jump`] if a prescribed temperature given as a function jumps
-    /// inside an interval by clearly more than the tolerance, and [`ThermalError::StepTooSmall`] if no step meets the tolerance.
+    /// inside an interval and the search finds it, and [`ThermalError::StepTooSmall`] if no step meets the tolerance.
     pub fn solve_adaptive(
         &self,
         initial: Value<'_>,
@@ -270,25 +285,27 @@ impl<'a> TransientConduction<'a> {
         let (case, initial, mut state) = self.start(&initial, loads, ends)?;
         let mut output = |state: &TransientTemperature| output(&absolute(state, case.reference));
         if ends.is_empty() {
-            self.begin_interval(&mut state, case, 1.0)?;
+            self.begin_interval(&mut state, case, jump_distance(0.0, 1.0))?;
             state.stored = self.stored(&state.values, &initial);
             output(&state);
         }
 
         let mut statistics = StepStatistics::default();
         let mut matrices: Vec<StepMatrix> = Vec::new();
+        // Largest size that the errors so far allow, also if intervals were too short for it.
         let mut wanted_step = f64::INFINITY;
         let mut flows: Option<Flows> = None;
         for &end in ends {
             let start = state.time;
             let length = end - start;
-            // The size of the first step depends on the jump, and the distance at which the jump is read on this size.
-            let after = self.begin_interval(&mut state.clone(), case, length)?;
-            wanted_step = wanted_step.min(self.first_step(flows.as_ref(), &after, tolerance));
+            // The first step can be shorter than the interval by many orders of magnitude, and its size is not known yet.
+            let distance = jump_distance(end, 1e-6 * length);
+            let mut current = self.begin_interval(&mut state, case, distance)?;
+            wanted_step = wanted_step.min(self.first_step(flows.as_ref(), &current, tolerance));
             // Steps are `length / 2^level`, and `position` of them are done.
-            let mut level = (length / wanted_step).log2().ceil().clamp(0.0, f64::from(MAX_LEVEL)) as u32;
+            let finest = f64::from(finest_level(length, start));
+            let mut level = (length / wanted_step).log2().ceil().clamp(0.0, finest) as u32;
             let mut position = 0_u64;
-            let mut current = self.begin_interval(&mut state, case, length / 2_f64.powi(level as i32))?;
             if start == 0.0 {
                 state.stored = self.stored(&state.values, &initial);
                 output(&state);
@@ -302,12 +319,19 @@ impl<'a> TransientConduction<'a> {
                     let time = start + length * ((position + 1) as f64 / count);
                     (time, Instant::At(time))
                 };
-                if time <= state.time {
-                    return Err(ThermalError::StepTooSmall { time: state.time });
+                let finest = finest_level(length, time);
+                // With one kink of a table inside a step, its stages are not on a line, which the error estimate contains.
+                // With more, a pulse can lie between them.
+                if has_kinks(loads, state.time, time) {
+                    if level >= finest {
+                        return Err(ThermalError::StepTooSmall { time: state.time });
+                    }
+                    (level, position) = (level + 1, position * 2);
+                    continue;
                 }
                 // The capacity matrix passes a jump on to other nodes at once, whatever the step size, so that the error
                 // estimate goes to zero with the step although the solution is wrong.
-                let first = if position == 0 { start + jump_distance(start, step) } else { state.time };
+                let first = if position == 0 { start + distance } else { state.time };
                 let last = if time == end { end - jump_distance(end, step) } else { time };
                 self.system.check_continuous(loads, [first, last], tolerance)?;
                 let matrix = match matrices.iter().position(|matrix| is_same_step(step, matrix.step)) {
@@ -331,20 +355,22 @@ impl<'a> TransientConduction<'a> {
                     state.stored = self.stored(&state.values, &initial);
                     output(&state);
                     position += 1;
-                    // Larger steps must start at a multiple of their size.
                     let mut growth = doublings.floor().clamp(0.0, 3.0) as u32;
+                    let allowed = step * f64::from(1 << growth);
+                    wanted_step = if growth == 3 { wanted_step.max(allowed) } else { allowed };
+                    // Larger steps must start at a multiple of their size.
                     while growth > 0 && level > 0 && position % 2 == 0 {
                         (growth, level, position) = (growth - 1, level - 1, position / 2);
                     }
-                    wanted_step = length / 2_f64.powi(level as i32);
                 } else {
                     statistics.rejected += 1;
                     current = attempt.into_start();
-                    let halvings = (-doublings).ceil().clamp(1.0, 10.0) as u32;
-                    if level + halvings > MAX_LEVEL {
+                    if level >= finest {
                         return Err(ThermalError::StepTooSmall { time: state.time });
                     }
+                    let halvings = ((-doublings).ceil().clamp(1.0, 10.0) as u32).min(finest - level);
                     (level, position) = (level + halvings, position << halvings);
+                    wanted_step = length / 2_f64.powi(level as i32);
                 }
             }
             flows = Some(current);
@@ -406,14 +432,15 @@ impl<'a> TransientConduction<'a> {
         step
     }
 
-    /// Lets prescribed temperatures jump and returns the flows just after that. `step` is the size of the next step.
+    /// Lets prescribed temperatures jump and returns the flows just after that. Functions of time are read at
+    /// `distance` in s from the jump.
     fn begin_interval(
         &self,
         state: &mut TransientTemperature,
         case: Case<'_>,
-        step: f64,
+        distance: f64,
     ) -> Result<Flows, ThermalError> {
-        let time = Instant::After { time: state.time, distance: jump_distance(state.time, step) };
+        let time = Instant::After { time: state.time, distance };
         let (values, owners) = self.system.prescribed_values(case, time)?;
         let mut heat = vec![0.0; values.len()];
         for node in (0..values.len()).filter(|&node| owners[node].is_some()) {
@@ -559,24 +586,42 @@ fn check_table(quantity: &'static str, name: &str, value: &Value<'_>) -> Result<
     }
 }
 
-/// Checks that tables are complete and jump only at the ends of intervals.
-fn check_tables(loads: &ThermalLoads<'_>, ends: &[f64]) -> Result<(), ThermalError> {
-    let quantities = [
+/// All loads with the quantity and the name that they belong to.
+fn all_loads<'l, 'v>(
+    loads: &'l ThermalLoads<'v>,
+) -> impl Iterator<Item = (&'static str, &'l String, &'l Value<'v>)> {
+    [
         ("temperature", &loads.temperatures),
         ("ambient temperature", &loads.ambient),
         ("heat flux", &loads.fluxes),
         ("heat source", &loads.sources),
-    ];
+    ]
+    .into_iter()
+    .flat_map(|(quantity, values)| values.iter().map(move |(name, value)| (quantity, name, value)))
+}
+
+/// Whether a table has more than one time between `start` and `end`. Times that differ from these only by rounding do not
+/// count.
+fn has_kinks(loads: &ThermalLoads<'_>, start: f64, end: f64) -> bool {
+    let margin = 1e-9 * (end - start);
+    all_loads(loads).any(|(_, _, value)| {
+        let Value::Table(pairs) = value else { return false };
+        let first = pairs.partition_point(|&(time, _)| time <= start + margin);
+        let last = pairs.partition_point(|&(time, _)| time < end - margin);
+        last > first + 1
+    })
+}
+
+/// Checks that tables are complete and jump only at the ends of intervals.
+fn check_tables(loads: &ThermalLoads<'_>, ends: &[f64]) -> Result<(), ThermalError> {
     let last = ends.last().copied().unwrap_or(0.0);
-    for (quantity, values) in quantities {
-        for (name, value) in values {
-            check_table(quantity, name, value)?;
-            let Value::Table(pairs) = value else { continue };
-            let is_jump = |pair: &&[(f64, f64)]| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1;
-            let is_inside = |time: f64| time > 0.0 && time < last && !ends.contains(&time);
-            if let Some(jump) = pairs.windows(2).filter(is_jump).find(|pair| is_inside(pair[0].0)) {
-                return Err(ThermalError::Jump { quantity, name: name.clone(), time: jump[0].0 });
-            }
+    for (quantity, name, value) in all_loads(loads) {
+        check_table(quantity, name, value)?;
+        let Value::Table(pairs) = value else { continue };
+        let is_jump = |pair: &&[(f64, f64)]| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1;
+        let is_inside = |time: f64| time > 0.0 && time < last && !ends.contains(&time);
+        if let Some(jump) = pairs.windows(2).filter(is_jump).find(|pair| is_inside(pair[0].0)) {
+            return Err(ThermalError::Jump { quantity, name: name.clone(), time: jump[0].0 });
         }
     }
     Ok(())

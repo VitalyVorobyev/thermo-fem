@@ -314,6 +314,16 @@ fn a_warm_up_over_decades_takes_few_steps() {
         let allowed = (4.0 * (END / sizes[0]).ln() / relative).ceil() as usize;
         assert!(statistics.accepted <= allowed, "{degree:?}: {statistics:?}, but {allowed} steps suffice");
         assert!(error < by_equal, "{degree:?}: error {error} K, {by_equal} K with {EQUAL} equal steps");
+        // The first step is close to the right size: one 16 times longer has an error above the tolerance.
+        let longer = 16.0 * sizes[0];
+        let [one, many] =
+            [1, 64].map(|steps| solve(&[Interval { end: longer, steps }]).pop().expect("outputs"));
+        let error = largest_difference(&one.values, &many.values);
+        assert!(error > TOLERANCE, "{degree:?}: a first step of {longer} s has an error of only {error} K");
+        // Steps grow through all powers of two, and each needs its matrix once.
+        let powers = (sizes.iter().copied().fold(0.0, f64::max) / sizes[0]).log2().round() as usize + 1;
+        assert!(statistics.rejected <= 2, "{degree:?}: {statistics:?}");
+        assert!(statistics.factorizations <= powers + 2, "{degree:?}: {statistics:?}, {powers} sizes");
         // The slowest mode has fallen to exp(-17) of 100 K. What remains are the errors of the last step, up to the
         // tolerance, and of those before, which long steps reduce at least by a factor of 4.8 each.
         let last = &outputs[outputs.len() - 1];

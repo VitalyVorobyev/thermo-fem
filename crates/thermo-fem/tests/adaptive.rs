@@ -994,3 +994,92 @@ fn a_jump_that_no_step_resolves_is_an_error() {
         other => panic!("{other:?}, outputs at {times:?}"),
     }
 }
+
+/// A source that acts only for a short time in a long interval brings `0.1 K/s * 100 s = 10 K`, wherever it lies.
+#[test]
+fn a_short_pulse_in_a_table_is_not_skipped() {
+    for start in [1e-3, 1000.0, 50_000.0, 86_000.0] {
+        let pulse = [(start, 0.0), (start + 10.0, 0.1), (start + 100.0, 0.1), (start + 110.0, 0.0)];
+        let mut last = 0.0;
+        let result = insulated(Value::Table(&pulse), &[86_400.0], 1e-3, |o| last = o.values[0]);
+        println!("pulse at {start} s: {result:?}, {last} K");
+        assert_close(last, 310.0, 0.05, &format!("pulse at {start} s, {result:?}"));
+    }
+}
+
+/// A prescribed temperature that starts to change slowly has its initial value at time 0, however long the interval is.
+#[test]
+fn a_long_interval_does_not_blur_time_zero() {
+    let mesh = one_element();
+    let (model, capacities) = one_free_node();
+    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let history = |_: [f64; 3], t: f64| 300.0 + 100.0 * (1.0 - (-t / 10.0).exp());
+    let loads = ThermalLoads {
+        temperatures: named([("bottom", Value::History(&history))]),
+        ambient: named([("front", Value::Uniform(300.0))]),
+        ..Default::default()
+    };
+    let mut outputs = Vec::new();
+    let result =
+        problem.solve_adaptive(Value::Uniform(300.0), &loads, &[1e6], 1e-3, |o| collect(&mut outputs, o));
+    println!("{result:?}, bottom at time 0: {} K", outputs[0].values[0]);
+    assert_close(outputs[0].values[0], 300.0, 1e-3, "bottom at time 0");
+    result.expect("solvable");
+}
+
+/// A node with the rate 2·10⁴ 1/s after a jump of 100 K needs a first step of about 5 µs, also in an interval of a year.
+#[test]
+fn a_year_may_start_with_microseconds() {
+    let mesh = one_element();
+    let (model, _) = one_free_node();
+    let capacities = named([("body", 0.012)]);
+    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let loads = ThermalLoads {
+        temperatures: named([("bottom", Value::Uniform(300.0))]),
+        ambient: named([("front", Value::Uniform(400.0))]),
+        ..Default::default()
+    };
+    let mut last = 0.0;
+    let result =
+        problem.solve_adaptive(Value::Uniform(300.0), &loads, &[3.15e7], 1e-2, |o| last = o.values[3]);
+    println!("{result:?}");
+    result.expect("solvable");
+    // Steady state of `4 T = 4 * 400`; the equation of node 3 has no contribution of a constant bottom.
+    assert_close(last, 400.0, 1e-2, "final temperature");
+}
+
+/// Short intervals between long ones do not make the steps of the long ones start small again. The body follows a jump at
+/// time 0 with a time constant of 0.5 s, so after the first two intervals only one step per interval is needed, with two
+/// sizes and thus two matrices.
+#[test]
+fn short_intervals_do_not_shorten_long_ones() {
+    let mesh = one_element();
+    let (model, capacities) = one_free_node();
+    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let loads = ThermalLoads {
+        temperatures: named([("bottom", Value::Uniform(300.0))]),
+        ambient: named([("front", Value::Uniform(400.0))]),
+        ..Default::default()
+    };
+    let run = |intervals: u32| {
+        let ends: Vec<f64> = (1..=intervals).map(|i| f64::from(i.div_ceil(2) + i / 2 * 1000)).collect();
+        problem.solve_adaptive(Value::Uniform(300.0), &loads, &ends, 1e-2, |_| ()).expect("solvable")
+    };
+    let [start, all] = [run(4), run(100)];
+    println!("{start:?}, {all:?}");
+    assert_eq!(all.accepted - start.accepted, 96);
+    assert_eq!(all.rejected, start.rejected);
+    assert!(all.factorizations <= start.factorizations + 2);
+}
+
+/// Without a jump, an interval starts with the step size of the one before. The rise t³ needs steps of 1/8 s for 1e-3 K at all
+/// times, see `only_changes_of_third_order_limit_the_step`, so that only the first interval has to search for them.
+#[test]
+fn step_size_carries_over_to_the_next_interval() {
+    let source = |_: [f64; 3], t: f64| 3.0 * t * t;
+    let ends = [4.0, 8.0, 12.0, 16.0, 20.0];
+    let run = |ends: &[f64]| insulated(Value::History(&source), ends, 1e-3, |_| ()).expect("solvable");
+    let [first, all] = [run(&ends[..1]), run(&ends)];
+    assert_eq!(first.accepted, 32);
+    assert_eq!(all, StepStatistics { accepted: 5 * 32, ..first });
+}

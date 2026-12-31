@@ -83,8 +83,15 @@ avoids most repetitions. Filter-based controllers make the sequence of steps smo
 After a jump, the first step is estimated from the change of the heat flows at every node: a node with the rate $\lambda = K_{aa}/C_{aa}$ that starts to change by $\Delta r_a / C_{aa}$ is treated
 as a mode of its own in the formula above. Nodes that move by less than the tolerance, $\Delta r_a / K_{aa}$, are ignored.
 
-The estimate does not see a jump of a *prescribed* temperature inside an interval. The consistent capacity matrix passes such a jump on to the neighbouring nodes at once, whatever
-the step size, which would falsify the result. Automatic steps therefore search functions for jumps by bisection and report them as errors.
+Loads are read only at the start, at 0.586 and at the end of a step, so a pulse between these times would go unnoticed. The course of a table is known: a step contains at
+most one of its times, whose kink then shows in the estimate. The course of a function is not known. If it changes only for a while, place ends of intervals around the change, or use a
+table. A smaller tolerance does not reveal a missed pulse.
+
+The estimate does not see a jump of a *prescribed* temperature inside an interval either. The consistent capacity matrix passes such a jump on to the neighbouring nodes at once, whatever
+the step size, which would falsify the result. Automatic steps therefore search functions for jumps by bisection and report them as errors. The search can miss a jump that is small compared
+with the curvature of the function in the same step, and one that is reversed within the step. Jumps belong at the ends of intervals.
+
+Every new length of an interval brings at least one new step size. Irregular output times therefore cost factorizations.
 
 ## Steps can also be too small
 
