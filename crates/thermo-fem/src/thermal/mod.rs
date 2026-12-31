@@ -7,7 +7,7 @@ mod transient;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub use transient::{Interval, TimeMethod, TransientConduction, TransientTemperature};
+pub use transient::{Interval, StepStatistics, TimeMethod, TransientConduction, TransientTemperature};
 
 use crate::assembly::SymmetricMatrix;
 use crate::constraint::Elimination;
@@ -208,6 +208,15 @@ pub enum ThermalError {
     /// The intervals do not divide the time axis. Counted from 0.
     #[error("interval {0} must end later than it starts and have at least one step")]
     Interval(usize),
+    /// The tolerance for automatic steps is not positive and finite.
+    #[error("the tolerance must be positive and finite, not {0} K")]
+    Tolerance(f64),
+    /// Automatic steps became too small to continue.
+    #[error("no step after {time} s meets the tolerance; does a load jump there, inside an interval?")]
+    StepTooSmall {
+        /// Start of the step in s.
+        time: f64,
+    },
     /// A table is empty, not finite, or not in ascending order of time, or has more than two pairs with the same
     /// time.
     #[error("the table for {quantity} of `{name}` must have finite values in ascending order of time")]
@@ -217,7 +226,8 @@ pub enum ThermalError {
         /// Name concerned.
         name: String,
     },
-    /// A table jumps inside an interval. Jumps at time 0 and outside the intervals are allowed.
+    /// A table jumps inside an interval, or a prescribed temperature given as a function. The latter is checked only for
+    /// automatic steps. Jumps at time 0 and outside the intervals are allowed.
     #[error("{quantity} of `{name}` jumps at {time} s, which is not the end of an interval")]
     Jump {
         /// Quantity in the load case.
@@ -372,6 +382,34 @@ impl<'a> System<'a> {
     fn check_names(&self, loads: &ThermalLoads<'_>) -> Result<(), ThermalError> {
         check_names("temperature", self.prescribed.keys(), &loads.temperatures)?;
         check_names("ambient temperature", self.films.keys(), &loads.ambient)
+    }
+
+    /// Checks that no prescribed temperature given as a function jumps by more than `tolerance` in K between two times.
+    /// Tables are checked beforehand.
+    fn check_continuous(
+        &self,
+        loads: &ThermalLoads<'_>,
+        [start, end]: [f64; 2],
+        tolerance: f64,
+    ) -> Result<(), ThermalError> {
+        for (name, nodes) in &self.prescribed {
+            let Value::History(function) = &loads.temperatures[name] else { continue };
+            for &node in nodes {
+                let value = |time| function(self.mesh.nodes()[node], time);
+                if let Some(time) = find_jump(value, start, end, tolerance) {
+                    // A jump to an invalid value is reported as such.
+                    let position = self.mesh.nodes()[node];
+                    loads.temperatures[name].temperature_at(
+                        "temperature",
+                        name,
+                        position,
+                        Instant::At(time),
+                    )?;
+                    return Err(ThermalError::Jump { quantity: "temperature", name: name.clone(), time });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Zero for every name that has a heat flow.
@@ -544,6 +582,31 @@ fn beside_jump(value: impl Fn(f64) -> f64, distance: f64) -> f64 {
         3.0 * second - 2.0 * third
     } else {
         2.0 * first - second
+    }
+}
+
+/// Time between `start` and `end` at which a function jumps by more than `tolerance`, found by bisection.
+///
+/// Of the two halves, the one that is less straight is searched further. A smooth function becomes straight and its change
+/// goes to zero, while a jump keeps its size. Two jumps that cancel, and small ones in a strongly curved course, can escape.
+fn find_jump(value: impl Fn(f64) -> f64, mut start: f64, mut end: f64, tolerance: f64) -> Option<f64> {
+    let [mut first, mut middle, mut last] = [start, start + (end - start) / 2.0, end].map(&value);
+    if (middle - first).abs() <= tolerance && (last - middle).abs() <= tolerance {
+        return None;
+    }
+    loop {
+        let centre = start + (end - start) / 2.0;
+        if centre <= start || centre >= end {
+            return ((last - first).abs() > tolerance).then_some(end);
+        }
+        let [left, right] = [(start, centre), (centre, end)].map(|(a, b)| value(a + (b - a) / 2.0));
+        let [bend_left, bend_right] =
+            [(first, left, middle), (middle, right, last)].map(|(a, m, b)| (m - (a + b) / 2.0).abs());
+        if bend_left >= bend_right {
+            (end, last, middle) = (centre, middle, left);
+        } else {
+            (start, first, middle) = (centre, middle, right);
+        }
     }
 }
 

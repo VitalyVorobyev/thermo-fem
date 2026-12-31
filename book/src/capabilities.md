@@ -52,13 +52,14 @@ From Rust, not yet with a problem file. Everything said about steady conduction 
 
 - Heat capacity per region. The initial temperature may depend on position.
 - Loads, ambient and prescribed temperatures may depend on time, as tables or functions. Film coefficients are constant.
-- Integration with [TR-BDF2](time-integration.md#tr-bdf2-for-the-heat-equation) or backward Euler, with step sizes you choose for each part of
-  the time axis. The error in time is not estimated: repeat the calculation with steps of half the size to judge it.
+- Integration with [TR-BDF2](time-integration.md#tr-bdf2-for-the-heat-equation) and automatic [step sizes](time-integration.md#step-size), which keep the estimated error of each step below a
+  tolerance in kelvin and meet given output times exactly. The errors of many steps add up: repeat the calculation with a smaller tolerance to judge the result.
+- Alternatively TR-BDF2 or backward Euler with step sizes you choose for each part of the time axis.
 - Each result reports the heat that entered the body through each surface and from each region since the start, and the heat stored. Their difference
   shows the influence of rounding.
 - A part may be fully insulated.
 
-Loads may jump where two parts of the time axis meet. After a jump, take several steps per time constant of the body: with TR-BDF2, much
+Loads may jump where two parts of the time axis meet. Automatic steps are short after a jump. If you choose the steps, take several per time constant of the body: with TR-BDF2, much
 [longer steps overshoot](time-integration.md#long-steps-after-a-sudden-change) by 20 % to 30 % of the jump in unfavourable cases before the solution settles. Very short steps can cause
 [small overshoots](time-integration.md#steps-can-also-be-too-small) next to a surface whose temperature jumps.
 

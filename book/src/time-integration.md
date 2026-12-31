@@ -68,9 +68,23 @@ $1/(1 + y)$ is always positive.
 
 ## Step size
 
-A warm-up curve passes from seconds to hours, so a fixed step wastes most of its effort. Step sizes follow from the error estimate; filter-based
-controllers make the sequence smoother {{#cite soderlind2003digital}}. With a direct solver each new step size costs a factorization. Steps are therefore
-taken from a ladder of factors of two and changed only when it pays off. Load jumps must coincide with the start of a step.
+A warm-up curve passes from seconds to hours, so a fixed step wastes most of its effort. Automatic steps follow from the error estimate $\mathbf E$ of TR-BDF2.
+Prescribed temperatures have no error, so its equation is solved for the free nodes only. The largest $|E_a|$ of all nodes must stay below a tolerance in kelvin;
+otherwise the step is repeated with a smaller size.
+
+For one mode, $\dot T = -\lambda T$, the estimate starts as $\tfrac{\gamma (1 - \gamma)}{6}\, (\lambda \Delta t)^3\, T \approx 0.04\, (\lambda \Delta t)^3\, T$, like the true error of the step, and is never below it for longer
+steps. The errors of all steps add up, though. They number about $\varepsilon^{-1/3}$ for a tolerance $\varepsilon$, so the error of the result follows $\varepsilon^{2/3}$: a tolerance smaller by a
+factor of 1000 needs 10 times as many steps and reduces the error 100 times. The way to judge a result is to repeat it with a smaller tolerance.
+
+With a direct solver each new step size costs a factorization. Steps are therefore the length of their interval divided by a power of two, and start at multiples of
+themselves. The ends of intervals, where loads may jump and results are needed, are then met exactly, and matrices can be used again. The aim is half the tolerance, which
+avoids most repetitions. Filter-based controllers make the sequence of steps smoother {{#cite soderlind2003digital}}, but would need more factorizations.
+
+After a jump, the first step is estimated from the change of the heat flows at every node: a node with the rate $\lambda = K_{aa}/C_{aa}$ that starts to change by $\Delta r_a / C_{aa}$ is treated
+as a mode of its own in the formula above. Nodes that move by less than the tolerance, $\Delta r_a / K_{aa}$, are ignored.
+
+The estimate does not see a jump of a *prescribed* temperature inside an interval. The consistent capacity matrix passes such a jump on to the neighbouring nodes at once, whatever
+the step size, which would falsify the result. Automatic steps therefore search functions for jumps by bisection and report them as errors.
 
 ## Steps can also be too small
 

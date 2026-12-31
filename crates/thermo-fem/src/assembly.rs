@@ -85,6 +85,11 @@ impl SymmetricMatrix {
         columns[range.clone()].iter().copied().zip(self.values[range].iter().copied())
     }
 
+    /// Entry on the diagonal.
+    pub(crate) fn diagonal(&self, row: usize) -> f64 {
+        self.row(row).find(|(column, _)| *column == row).map_or(0.0, |(_, value)| value)
+    }
+
     /// Number of rows.
     pub fn size(&self) -> usize {
         self.pattern.row_starts.len() - 1
