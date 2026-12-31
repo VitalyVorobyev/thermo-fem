@@ -31,6 +31,7 @@ fn model<const K: usize, const F: usize, const P: usize>(
     prescribed: [&'static str; P],
 ) -> ConductionModel {
     ConductionModel {
+        emissivities: BTreeMap::new(),
         conductivities: named(conductivities.map(|(name, k)| (name, isotropic(k)))),
         film_coefficients: named(films),
         prescribed: prescribed.into_iter().map(str::to_owned).collect(),
@@ -92,6 +93,7 @@ fn one_linear_element_by_hand() {
     let model = model([("body", 12.0)], [("front", 24.0)], ["bottom"]);
     let bottom = |[x, y, _]: [f64; 3]| 300.0 + 10.0 * x + 20.0 * y;
     let loads = ThermalLoads {
+        surroundings: BTreeMap::new(),
         temperatures: named([("bottom", Value::Function(&bottom))]),
         ambient: named([("front", Value::Uniform(350.0))]),
         fluxes: named([("side", Value::Uniform(60.0))]),
@@ -232,6 +234,7 @@ fn flux_on_an_internal_surface_is_released_once_to_both_sides() {
 #[test]
 fn balance_adds_all_flows() {
     let heat = HeatBalance {
+        radiation: BTreeMap::new(),
         prescribed: named([("a", -7.0), ("b", 2.0)]),
         convection: named([("a", -4.0)]),
         fluxes: named([("c", 3.0), ("d", -1.0)]),
@@ -250,6 +253,7 @@ fn valid_model() -> ConductionModel {
 
 fn valid_loads() -> ThermalLoads<'static> {
     ThermalLoads {
+        surroundings: BTreeMap::new(),
         temperatures: named([("bottom", Value::Uniform(300.0))]),
         ambient: named([("front", Value::Uniform(290.0))]),
         fluxes: named([("joint", Value::Uniform(10.0))]),

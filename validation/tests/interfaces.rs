@@ -396,6 +396,7 @@ fn varying_flux_through_a_flat_interface() {
                 |x: Vector| field.temperature(0, x) - CONDUCTIVITIES[0] * field.gradient(0, x)[0] / FILM;
             let end = |x: Vector| field.temperature(1, x);
             let model = ConductionModel {
+                emissivities: BTreeMap::new(),
                 conductivities: named([
                     ("left", isotropic(CONDUCTIVITIES[0])),
                     ("right", isotropic(CONDUCTIVITIES[1])),

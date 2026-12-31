@@ -120,6 +120,7 @@ impl LoadCase {
             courses.iter().map(|(name, course)| (name.clone(), value(course))).collect()
         }
         ThermalLoads {
+            surroundings: BTreeMap::new(),
             temperatures: values(&self.temperatures),
             ambient: values(&self.ambient),
             fluxes: values(&self.fluxes),

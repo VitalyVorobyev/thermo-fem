@@ -43,6 +43,7 @@ fn model<const K: usize, const F: usize, const P: usize>(
 ) -> ConductionModel {
     let isotropic = |k| Conductivity::isotropic(k).expect("positive");
     ConductionModel {
+        emissivities: BTreeMap::new(),
         conductivities: named(conductivities.map(|(name, k)| (name, isotropic(k)))),
         film_coefficients: named(films),
         prescribed: prescribed.into_iter().map(str::to_owned).collect(),
@@ -202,6 +203,7 @@ fn one_step_by_hand() {
     let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
     let bottom = |[x, y, _]: [f64; 3]| 300.0 + 10.0 * x + 20.0 * y;
     let loads = ThermalLoads {
+        surroundings: BTreeMap::new(),
         temperatures: named([("bottom", Value::Function(&bottom))]),
         ambient: named([("front", Value::Uniform(350.0))]),
         fluxes: named([("side", Value::Uniform(60.0))]),
@@ -268,6 +270,7 @@ fn loads_that_depend_on_time() {
         move |[x, y, _]: [f64; 3], t: f64| 300.0 + 10.0 * x + 20.0 * y + rise(t) * (1.0 + x + 2.0 * y);
     let flux = |_: [f64; 3], t: f64| 60.0 * t.cos();
     let loads = ThermalLoads {
+        surroundings: BTreeMap::new(),
         temperatures: named([("bottom", Value::History(&bottom))]),
         ambient: named([("front", Value::Table(&[(0.0, 350.0), (1.0, 360.0), (1.0, 340.0), (5.0, 380.0)]))]),
         fluxes: named([("side", Value::History(&flux))]),
@@ -491,6 +494,7 @@ fn valid_model() -> (ConductionModel, BTreeMap<String, f64>) {
 
 fn valid_loads() -> ThermalLoads<'static> {
     ThermalLoads {
+        surroundings: BTreeMap::new(),
         temperatures: named([("bottom", Value::Table(&[(0.0, 300.0), (4.0, 340.0)]))]),
         ambient: named([("front", Value::Uniform(290.0))]),
         fluxes: named([("side", Value::Table(&[(1.0, 0.0), (3.0, 500.0)]))]),
@@ -824,6 +828,7 @@ fn steady_problems_refuse_values_that_depend_on_time() {
     let (model, _) = valid_model();
     let problem = SteadyConduction::new(&mesh, &model, &SparseCholesky).expect("valid model");
     let steady = ThermalLoads {
+        surroundings: BTreeMap::new(),
         temperatures: named([("bottom", Value::Uniform(300.0))]),
         ambient: named([("front", Value::Uniform(290.0))]),
         fluxes: named([("side", Value::Uniform(10.0))]),

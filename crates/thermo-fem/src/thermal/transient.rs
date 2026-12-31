@@ -151,6 +151,9 @@ impl<'a> TransientConduction<'a> {
             _ => Err(ThermalError::Capacity(region.name().into())),
         };
         let by_region = mesh.regions().iter().map(by_region).collect::<Result<Vec<_>, _>>()?;
+        if let Some(name) = model.emissivities.keys().next() {
+            return Err(ThermalError::TransientRadiation(name.clone()));
+        }
         let system = System::new(mesh, model)?;
         let mut capacity = system.matrix.zeroed();
         // Products of shape functions have degree 2 and 4 in straight elements.

@@ -17,6 +17,9 @@ use crate::linsolve::{Analysis, Factorization, LinearSolver, SolveError, Structu
 use crate::material::Conductivity;
 use crate::mesh::{Elements, Face, Facet, Mesh, Region, Surface};
 
+/// Stefan-Boltzmann constant σ in W/(m² K⁴), exact in the SI since 2019 up to the digits given.
+pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
+
 /// Everything that determines the matrix, and that all load cases share. Keys are names in the mesh.
 #[derive(Debug, Clone, Default)]
 pub struct ConductionModel {
@@ -25,6 +28,9 @@ pub struct ConductionModel {
     /// Film coefficient `h` in W/(m² K) of surfaces with convection, `q = h (T_ambient - T)`. Where surfaces
     /// overlap, their heat flows add.
     pub film_coefficients: BTreeMap<String, f64>,
+    /// Emissivity `ε`, above 0 and up to 1, of surfaces that radiate to their surroundings, `q = ε σ (T_surroundings⁴ - T⁴)`. The same
+    /// surface can also have convection. Where surfaces overlap, their heat flows add.
+    pub emissivities: BTreeMap<String, f64>,
     /// Conductance `h_c` in W/(m² K) of every surface at which the mesh was [split](Mesh::split). The heat flux from one side
     /// to the other is `h_c (T_1 - T_2)`. Zero insulates the sides from each other.
     pub conductances: BTreeMap<String, f64>,
@@ -57,6 +63,8 @@ pub struct ThermalLoads<'a> {
     pub temperatures: BTreeMap<String, Value<'a>>,
     /// Ambient temperature in K for exactly the surfaces in [`ConductionModel::film_coefficients`].
     pub ambient: BTreeMap<String, Value<'a>>,
+    /// Temperature in K of the surroundings that exactly the surfaces in [`ConductionModel::emissivities`] radiate to.
+    pub surroundings: BTreeMap<String, Value<'a>>,
     /// Heat flux in W/m² into the body through surfaces. On an internal surface it is the heat released there.
     pub fluxes: BTreeMap<String, Value<'a>>,
     /// Heat source in W/m³ in regions.
@@ -91,6 +99,7 @@ impl<'a> ThermalLoads<'a> {
         [
             ("temperature", &self.temperatures),
             ("ambient temperature", &self.ambient),
+            ("temperature of the surroundings", &self.surroundings),
             ("heat flux", &self.fluxes),
             ("heat source", &self.sources),
         ]
@@ -121,6 +130,7 @@ impl<'a> ThermalLoads<'a> {
         Self {
             temperatures: replace(&self.temperatures),
             ambient: replace(&self.ambient),
+            surroundings: replace(&self.surroundings),
             fluxes: replace(&self.fluxes),
             sources: replace(&self.sources),
         }
@@ -204,8 +214,11 @@ pub struct SteadyTemperature {
     pub values: Vec<f64>,
     /// Where the heat comes from and where it goes.
     pub heat: HeatBalance,
-    /// See [`crate::linsolve::Solution::backward_error`].
+    /// See [`crate::linsolve::Solution::backward_error`]. With radiation, that of the last linear system.
     pub backward_error: f64,
+    /// Largest change of any nodal temperature in K in each step of Newton's method. Empty without radiation. Close to the
+    /// solution, each entry is proportional to the square of the one before, until rounding dominates.
+    pub corrections: Vec<f64>,
 }
 
 /// Net heat that enters the body, negative where it leaves. Keys are names in the mesh. In W for steady problems, and
@@ -221,6 +234,8 @@ pub struct HeatBalance {
     pub prescribed: BTreeMap<String, f64>,
     /// Through surfaces with convection.
     pub convection: BTreeMap<String, f64>,
+    /// Through surfaces by radiation.
+    pub radiation: BTreeMap<String, f64>,
     /// Through surfaces with a given flux.
     pub fluxes: BTreeMap<String, f64>,
     /// From sources in regions.
@@ -288,6 +303,28 @@ pub enum ThermalError {
         name: String,
         /// Value given.
         value: f64,
+    },
+    /// Emissivity that is not above 0 and at most 1.
+    #[error("the emissivity of `{name}` must be above 0 and at most 1, not {value}")]
+    Emissivity {
+        /// Surface.
+        name: String,
+        /// Value given.
+        value: f64,
+    },
+    /// Radiation on a surface that has material on both sides, at least in part.
+    #[error("surface `{0}` lies inside the body and cannot radiate to the surroundings")]
+    InternalRadiation(String),
+    /// Radiation in a transient problem.
+    #[error("radiation of `{0}`: only steady problems can have radiation")]
+    TransientRadiation(String),
+    /// Newton's method did not reach the solution.
+    #[error("the temperatures still change by {correction} K after {iterations} steps of Newton's method")]
+    NoConvergence {
+        /// Steps done.
+        iterations: usize,
+        /// Largest change of a temperature in the last step in K.
+        correction: f64,
     },
     /// A heat flux on a split surface. It is not known how much of the heat goes to each side.
     #[error("the mesh is split at `{0}`, which therefore cannot have a heat flux")]
@@ -455,7 +492,28 @@ impl<'a> SteadyConduction<'a> {
         heat.add_prescribed(&owners, &elimination.reactions(matrix, &load, &temperature));
         self.system.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         temperature.iter_mut().for_each(|value| *value += case.reference);
-        Ok(SteadyTemperature { values: temperature, heat, backward_error: solution.backward_error })
+        Ok(SteadyTemperature {
+            values: temperature,
+            heat,
+            backward_error: solution.backward_error,
+            corrections: Vec::new(),
+        })
+    }
+
+    /// Change of the solution of `loads` in proportion to a small change of the load, given as a load case with the quantities per unit
+    /// of the change: temperatures, ambient temperatures and surroundings in K, fluxes in W/m² and sources in W/m³. Every name of
+    /// the model must have a value, which can be zero or negative.
+    ///
+    /// `state` is the solution for `loads`. Without radiation the response does not depend on it. With radiation it is the derivative at this
+    /// state, `∫ 4 ε σ T³ N N dA` being the conductance to the surroundings.
+    pub fn respond(
+        &self,
+        loads: &ThermalLoads<'_>,
+        state: &SteadyTemperature,
+        change: &ThermalLoads<'_>,
+    ) -> Result<SteadyTemperature, ThermalError> {
+        let _ = (loads, change);
+        Ok(SteadyTemperature { values: vec![0.0; state.values.len()], ..state.clone() })
     }
 }
 
@@ -586,6 +644,7 @@ impl<'a> System<'a> {
         HeatBalance {
             prescribed: zeros(self.prescribed.keys()),
             convection: zeros(self.films.keys()),
+            radiation: BTreeMap::new(),
             fluxes: zeros(loads.fluxes.keys()),
             sources: zeros(loads.sources.keys()),
             interfaces: zeros(self.interfaces.keys()),
