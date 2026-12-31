@@ -456,15 +456,15 @@ fn matrices_that_are_not_positive_definite() {
     assert!(unknown(2, &[(0, 0, 4.0), (0, 1, -4.0), (1, 1, 4.0)]) < 2);
 }
 
-/// The same for a dense matrix, which is factorized as one block. With the eigenvalues 1 and 41 without the bad
-/// entry, only the elimination of that entry can fail.
+/// The same for a dense matrix, large enough to be factorized in blocks. Without the bad entry, its eigenvalues are 1
+/// and 201, so only the elimination of that entry can fail.
 #[test]
 fn the_failing_unknown_of_a_dense_block_has_its_original_number() {
-    let size = 40;
-    for bad in 0..size {
+    let size = 200;
+    for bad in (0..size).step_by(13) {
         let mut entries: Vec<_> = (0..size).flat_map(|i| (i..size).map(move |j| (i, j, 1.0))).collect();
         entries.extend((0..size).map(|i| (i, i, 1.0)));
-        entries.push((bad, bad, -100.0));
+        entries.push((bad, bad, -1000.0));
         let result = factorize(matrix(size, &entries)).err();
         assert_eq!(result, Some(SolveError::NotPositiveDefinite { unknown: bad }));
     }
