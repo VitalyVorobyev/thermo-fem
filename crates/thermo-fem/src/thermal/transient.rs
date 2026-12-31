@@ -5,7 +5,7 @@ use std::f64::consts::SQRT_2;
 
 use super::{
     Case, ConductionModel, HeatBalance, Instant, System, ThermalError, ThermalLoads, Value, add_capacity,
-    find_region,
+    find_region, is_same_time, time_resolution,
 };
 use crate::assembly::SymmetricMatrix;
 use crate::element::quadrature::{TET_4, TET_14};
@@ -90,11 +90,6 @@ const TR_BDF2: Method = Method {
     stages: &[(GAMMA, &[GAMMA / 2.0]), (1.0, &[SQRT_2 / 4.0, SQRT_2 / 4.0])],
     error: Some(&[(SQRT_2 - 1.0) / 3.0, -1.0 / 3.0, GAMMA / 3.0]),
 };
-
-/// Distance between the numbers next to `time`.
-fn time_resolution(time: f64) -> f64 {
-    time.next_up() - time
-}
 
 /// Number of times that an interval can be halved so that a step to `time` still contains enough different times to read
 /// functions close to its end. The limit of 60 lets the number of steps fit into an integer.
@@ -264,12 +259,15 @@ impl<'a> TransientConduction<'a> {
     /// while, give the start and the end of this change as `ends`, or use a table; otherwise it can remain unnoticed, also
     /// with a smaller tolerance. More `ends` limit the size of steps.
     ///
-    /// A flux, source or ambient temperature given as a function may jump inside an interval; small steps resolve this.
+    /// Functions that jump at an end must do so within 1e-12 of the length of the next interval, or within rounding.
+    /// A flux, source or ambient temperature given as a function may also jump inside an interval; small steps resolve this.
     /// A prescribed temperature must not.
     ///
     /// # Errors
     /// Those of [`solve`](Self::solve), [`ThermalError::Jump`] if a prescribed temperature given as a function jumps
-    /// inside an interval and the search finds it, and [`ThermalError::StepTooSmall`] if no step meets the tolerance.
+    /// inside an interval and the search finds it, and [`ThermalError::StepTooSmall`] if no step meets the tolerance. The latter
+    /// also happens if a load jumps late, very thin elements need short steps after it, and the time is too large to resolve
+    /// them. Then start a new calculation at the jump, with time 0 there.
     pub fn solve_adaptive(
         &self,
         initial: Value<'_>,
@@ -331,9 +329,11 @@ impl<'a> TransientConduction<'a> {
                 }
                 // The capacity matrix passes a jump on to other nodes at once, whatever the step size, so that the error
                 // estimate goes to zero with the step although the solution is wrong.
-                let first = if position == 0 { start + distance } else { state.time };
+                let first = state.time.max(start + distance);
                 let last = if time == end { end - jump_distance(end, step) } else { time };
-                self.system.check_continuous(loads, [first, last], tolerance)?;
+                if first < last {
+                    self.system.check_continuous(loads, [first, last], tolerance)?;
+                }
                 let matrix = match matrices.iter().position(|matrix| is_same_step(step, matrix.step)) {
                     Some(known) => matrices.remove(known),
                     None => {
@@ -600,15 +600,14 @@ fn all_loads<'l, 'v>(
     .flat_map(|(quantity, values)| values.iter().map(move |(name, value)| (quantity, name, value)))
 }
 
-/// Whether a table has more than one time between `start` and `end`. Times that differ from these only by rounding do not
-/// count.
+/// Whether a table has more than one time between `start` and `end`, apart from these and from rounding.
 fn has_kinks(loads: &ThermalLoads<'_>, start: f64, end: f64) -> bool {
-    let margin = 1e-9 * (end - start);
+    let (start, end) = (start + 8.0 * time_resolution(start), end - 8.0 * time_resolution(end));
     all_loads(loads).any(|(_, _, value)| {
         let Value::Table(pairs) = value else { return false };
-        let first = pairs.partition_point(|&(time, _)| time <= start + margin);
-        let last = pairs.partition_point(|&(time, _)| time < end - margin);
-        last > first + 1
+        let first = pairs.partition_point(|&(time, _)| time <= start);
+        let last = pairs.partition_point(|&(time, _)| time < end);
+        last > first + 1 && !is_same_time(pairs[first].0, pairs[last - 1].0)
     })
 }
 
@@ -618,8 +617,9 @@ fn check_tables(loads: &ThermalLoads<'_>, ends: &[f64]) -> Result<(), ThermalErr
     for (quantity, name, value) in all_loads(loads) {
         check_table(quantity, name, value)?;
         let Value::Table(pairs) = value else { continue };
-        let is_jump = |pair: &&[(f64, f64)]| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1;
-        let is_inside = |time: f64| time > 0.0 && time < last && !ends.contains(&time);
+        let is_jump = |pair: &&[(f64, f64)]| is_same_time(pair[0].0, pair[1].0) && pair[0].1 != pair[1].1;
+        let is_inside =
+            |time: f64| time > 0.0 && time < last && !ends.iter().any(|&end| is_same_time(time, end));
         if let Some(jump) = pairs.windows(2).filter(is_jump).find(|pair| is_inside(pair[0].0)) {
             return Err(ThermalError::Jump { quantity, name: name.clone(), time: jump[0].0 });
         }

@@ -41,8 +41,9 @@ pub enum Value<'a> {
     /// the first one ends the past, the second one starts the future.
     Table(&'a [(f64, f64)]),
     /// Function of the global coordinates and the time. At the ends of intervals it may jump. The values on both sides
-    /// are extrapolated from about 1e-6 of a step away. Its value at exactly this time does not matter, but the jump must
-    /// not be further from the end of the interval than that.
+    /// are extrapolated from about 1e-6 of a step away, and with automatic steps from 1e-12 of an interval after its start.
+    /// Its value at exactly this time does not matter, but the jump must not be further from the end of the interval than
+    /// that.
     History(&'a (dyn Fn([f64; 3], f64) -> f64 + Sync)),
 }
 
@@ -612,18 +613,31 @@ fn find_jump(value: impl Fn(f64) -> f64, mut start: f64, mut end: f64, tolerance
     }
 }
 
-/// Value of a table, NaN if it is empty.
+/// Distance between the numbers next to `time`.
+fn time_resolution(time: f64) -> f64 {
+    time.next_up() - time
+}
+
+/// Whether times differ only by rounding. The shortest steps are not longer than this, so they separate all other times.
+fn is_same_time(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 64.0 * time_resolution(a.max(b))
+}
+
+/// Value of a table, NaN if it is empty. Beside a jump, pairs whose time is the same apart from rounding count as this side of it.
 fn interpolate_table(pairs: &[(f64, f64)], time: Instant) -> f64 {
     // `next` is the first pair that is not yet over, so the pairs around it have different times.
     let (time, next) = match time {
         Instant::Steady => return f64::NAN,
-        Instant::At(time) | Instant::Before { time, .. } => {
-            (time, pairs.partition_point(|pair| pair.0 < time))
+        Instant::At(time) => (time, pairs.partition_point(|pair| pair.0 < time)),
+        Instant::Before { time, .. } => {
+            (time, pairs.partition_point(|pair| pair.0 < time && !is_same_time(pair.0, time)))
         }
-        Instant::After { time, .. } => (time, pairs.partition_point(|pair| pair.0 <= time)),
+        Instant::After { time, .. } => {
+            (time, pairs.partition_point(|pair| pair.0 <= time || is_same_time(pair.0, time)))
+        }
     };
     match (next.checked_sub(1).map(|last| pairs[last]), pairs.get(next)) {
-        (Some((t0, v0)), Some(&(t1, v1))) => v0 + (v1 - v0) * ((time - t0) / (t1 - t0)),
+        (Some((t0, v0)), Some(&(t1, v1))) => v0 + (v1 - v0) * ((time - t0) / (t1 - t0)).clamp(0.0, 1.0),
         (Some((_, value)), None) | (None, Some(&(_, value))) => value,
         (None, None) => f64::NAN,
     }

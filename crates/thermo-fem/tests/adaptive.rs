@@ -1083,3 +1083,86 @@ fn step_size_carries_over_to_the_next_interval() {
     assert_eq!(first.accepted, 32);
     assert_eq!(all, StepStatistics { accepted: 5 * 32, ..first });
 }
+
+/// A pulse of nanoseconds next to an end of an interval of 10 s is not skipped either. The triangle brings
+/// `4e9 K/s * 5e-9 s / 2 = 10 K`.
+#[test]
+fn a_tiny_pulse_at_an_end_is_not_skipped() {
+    let pulses = [
+        [(0.0, 0.0), (2.5e-9, 4e9), (5e-9, 0.0)],
+        [(10.0 - 5e-9, 0.0), (10.0 - 2.5e-9, 4e9), (10.0, 0.0)],
+        [(10.0, 0.0), (10.0 + 2.5e-9, 4e9), (10.0 + 5e-9, 0.0)],
+    ];
+    for pulse in pulses {
+        let mut last = 0.0;
+        let result = insulated(Value::Table(&pulse), &[10.0, 20.0], 1e-3, |o| last = o.values[0]);
+        // Times near 10 s are 1.8e-15 s apart, which shifts the edges of the pulse by up to 1e-6 of its length.
+        assert_close(last, 310.0, 0.05, &format!("{pulse:?}, {result:?}"));
+    }
+}
+
+/// Pairs of a table that repeat a time, or differ from it only by rounding, are one kink, not two.
+#[test]
+fn repeated_times_of_a_table_do_not_stop_the_calculation() {
+    for second in [0.3, 0.1 + 0.2] {
+        let table = [(0.0, 0.0), (0.3, 1.0), (second, 1.0), (20.0, 1.0)];
+        let mut last = 0.0;
+        let result = insulated(Value::Table(&table), &[20.0], 1e-3, |o| last = o.values[0]);
+        // The integral of the source: 0.15 + 19.7 K.
+        assert_close(last, 319.85, 0.02, &format!("{second:?}, {result:?}"));
+        result.expect("solvable");
+    }
+}
+
+/// A jump is one also if its two times differ by rounding.
+#[test]
+fn a_jump_with_rounded_times_is_a_jump() {
+    let table = [(0.3, 0.0), (0.1 + 0.2, 100.0)];
+    let mut last = 0.0;
+    match insulated(Value::Table(&table), &[1.0], 1e-3, |_| ()) {
+        Err(ThermalError::Jump { quantity: "heat source", time, .. }) => assert_eq!(time, 0.3),
+        other => panic!("{other:?}"),
+    }
+    for end in [0.3, 0.1 + 0.2] {
+        insulated(Value::Table(&table), &[end, 1.0], 1e-3, |o| last = o.values[0]).expect("solvable");
+        assert_close(last, 370.0, 1e-9, "100 K/s for 0.7 s");
+    }
+}
+
+/// Pulses that are short compared with the whole interval, directly after its start and before its end. Each brings 10 K. The
+/// steps follow its edges, which lie on numbers next to `end` and are rounded by up to 1e-5 of the pulse.
+#[test]
+fn pulses_beside_the_ends_of_long_intervals_are_not_skipped() {
+    for (end, width) in [(100.0, 1e-7), (3600.0, 1e-6), (86_400.0, 1e-5), (3e7, 1e-7), (3e7, 1e-3)] {
+        let power = 20.0 / width;
+        let at_start = [(0.0, 0.0), (0.5 * width, power), (width, 0.0)];
+        let at_end = [(end - width, 0.0), (end - 0.5 * width, power), (end, 0.0)];
+        // Times near 3e7 s are 4e-9 s apart, too coarse for the shorter pulse.
+        let pulses = if width / end < 1e-13 { vec![at_start] } else { vec![at_start, at_end] };
+        for pulse in pulses {
+            let mut last = 0.0;
+            let result = insulated(Value::Table(&pulse), &[end], 1e-2, |o| last = o.values[0]);
+            assert_close(last, 310.0, 0.1, &format!("{pulse:?}, {result:?}"));
+        }
+    }
+}
+
+/// A continuous course is no jump, also if the first steps are shorter than the distance from time 0 at which functions are
+/// read. The jump at time 0 and the rate 2·10⁷ 1/s of node 3 need steps of nanoseconds in an interval of a year.
+#[test]
+fn a_continuous_function_is_no_jump_in_the_shortest_steps() {
+    let mesh = one_element();
+    let (model, _) = one_free_node();
+    let capacities = named([("body", 1.2e-5)]);
+    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let history = |_: [f64; 3], t: f64| 400.0 + 100.0 * (1.0 - (-t / 1e-3).exp());
+    let loads = ThermalLoads {
+        temperatures: named([("bottom", Value::History(&history))]),
+        ambient: named([("front", Value::History(&history))]),
+        ..Default::default()
+    };
+    let mut last = 0.0;
+    let result = problem.solve_adaptive(Value::Uniform(300.0), &loads, &[3e7], 1e-2, |o| last = o.values[3]);
+    result.expect("solvable");
+    assert_close(last, 500.0, 0.02, "final temperature");
+}
