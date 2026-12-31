@@ -16,7 +16,7 @@ Modules of `thermo-fem`, each depending only on those above it:
 
 ```text
 element     shape functions, quadrature, geometry mapping (Tet4, Tet10, Tri3, Tri6)
-mesh        nodes, element blocks, named regions / surfaces / node sets
+mesh        nodes, elements, named regions / surfaces / node sets
 material    conductivity, elasticity and expansion tensors with orientation
 assembly    sparsity pattern, parallel assembly, block structure
 constraint  prescribed values, supports, elimination
@@ -58,9 +58,12 @@ Region and surface names are the only link between mesh and problem. An unknown 
 
 ## Design rules
 
-1. **The mesh is conforming.** Regions share nodes, so perfect bonding needs nothing. An interface with finite
-   conductance is made by duplicating nodes along a named internal surface; by default displacement stays continuous.
-   Non-matching meshes are out of scope.
+1. **The mesh is conforming and checked once**, when it is built, so later stages need no checks. It has one
+   element type (all Tet4 or all Tet10), and every element has exactly one region. A surface triangle is stored as
+   the element face it lies on, two for an internal surface; normals come from the element, never from the file.
+   Regions share nodes, so perfect bonding needs nothing. An interface with finite conductance is made by
+   duplicating nodes along a named internal surface; by default displacement stays continuous. Non-matching meshes
+   are out of scope.
 2. **Global matrices are symmetric positive definite.** Constraints are eliminated, never penalized or enforced with
    multipliers. Nearly incompressible regions use the 3D Crouzeix-Raviart element (quadratic plus face and cell bubbles,
    discontinuous linear pressure), with pressure and cell bubble condensed out. The simpler quadratic / constant-pressure

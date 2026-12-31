@@ -1,0 +1,161 @@
+use crate::element::GeometryError;
+
+/// The mesh is not usable. Elements and nodes are named by their file tags.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MeshError {
+    /// The mesh has no volume elements.
+    #[error("mesh has no volume elements")]
+    NoElements,
+    /// Two arrays that describe the same items differ in length.
+    #[error("{found} {what} given for {expected} items")]
+    LengthMismatch {
+        /// What the tags or indices describe.
+        what: &'static str,
+        /// Number of items described.
+        expected: usize,
+        /// Number of entries given.
+        found: usize,
+    },
+    /// A tag occurs twice.
+    #[error("{what} tag {tag} occurs twice")]
+    DuplicateTag {
+        /// "node" or "element".
+        what: &'static str,
+        /// The repeated tag.
+        tag: u64,
+    },
+    /// A coordinate is infinite or not a number.
+    #[error("node {node} has a coordinate that is not finite")]
+    CoordinateNotFinite {
+        /// Node tag.
+        node: u64,
+    },
+    /// An index points outside the array it refers to.
+    #[error("{context} refers to {what} index {index}, but there are only {count}")]
+    IndexOutOfRange {
+        /// The element or group holding the index.
+        context: String,
+        /// "node" or "element".
+        what: &'static str,
+        /// The invalid index.
+        index: usize,
+        /// Number of valid indices.
+        count: usize,
+    },
+    /// No element uses the node, so its unknowns would have no equation.
+    #[error("node {node} belongs to no element")]
+    UnusedNode {
+        /// Node tag.
+        node: u64,
+    },
+    /// An element is flat, inverted or has misplaced nodes.
+    #[error("element {element} in region `{region}`: {source}")]
+    BadElement {
+        /// Element tag.
+        element: u64,
+        /// Region name.
+        region: String,
+        /// The failing mapping.
+        source: GeometryError,
+    },
+    /// Neighbouring elements do not share their nodes.
+    #[error("element {element} does not match its neighbours at node {node}: {reason}")]
+    NotConforming {
+        /// Element tag.
+        element: u64,
+        /// Node tag.
+        node: u64,
+        /// What is wrong at the node.
+        reason: &'static str,
+    },
+    /// Three or more elements share one face.
+    #[error("elements {elements:?} share one face, so at least two of them overlap")]
+    OverlappingElements {
+        /// Tags of three elements at the face.
+        elements: [u64; 3],
+    },
+    /// A group has no name.
+    #[error("a {kind} has an empty name")]
+    EmptyName {
+        /// Kind of group.
+        kind: GroupKind,
+    },
+    /// Two groups of the same kind share a name.
+    #[error("{kind} `{name}` is defined twice")]
+    DuplicateName {
+        /// Kind of group.
+        kind: GroupKind,
+        /// The repeated name.
+        name: String,
+    },
+    /// A group has no members.
+    #[error("{kind} `{name}` is empty")]
+    EmptyGroup {
+        /// Kind of group.
+        kind: GroupKind,
+        /// Name of the group.
+        name: String,
+    },
+    /// A group lists the same member twice, which would count its load twice.
+    #[error("{kind} `{name}` contains {member} more than once")]
+    DuplicateMember {
+        /// Kind of group.
+        kind: GroupKind,
+        /// Name of the group.
+        name: String,
+        /// The repeated member.
+        member: String,
+    },
+    /// An element has no region and therefore no material.
+    #[error("element {element} belongs to no region")]
+    NoRegion {
+        /// Element tag.
+        element: u64,
+    },
+    /// An element has two regions and therefore two materials.
+    #[error("element {element} belongs to both region `{first}` and region `{second}`")]
+    TwoRegions {
+        /// Element tag.
+        element: u64,
+        /// First region.
+        first: String,
+        /// Second region.
+        second: String,
+    },
+    /// Surface triangles and volume elements differ in polynomial degree.
+    #[error("surface `{surface}` has triangles of a different degree than the volume elements")]
+    MixedDegree {
+        /// Surface name.
+        surface: String,
+    },
+    /// A surface triangle is not a face of any element.
+    #[error("surface `{surface}`: the triangle with nodes {nodes:?} is not a face of any element")]
+    FacetNotOnElement {
+        /// Surface name.
+        surface: String,
+        /// Node tags of the triangle.
+        nodes: Vec<u64>,
+    },
+}
+
+/// Kind of a named group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupKind {
+    /// Elements sharing a material.
+    Region,
+    /// Triangles carrying boundary conditions.
+    Surface,
+    /// Individual nodes.
+    NodeSet,
+}
+
+impl std::fmt::Display for GroupKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Region => "region",
+            Self::Surface => "surface",
+            Self::NodeSet => "node set",
+        })
+    }
+}
