@@ -21,8 +21,10 @@ is usually fitted with Zernike polynomials or interpolated to a regular grid. Kn
 - **Low-order fits can miss most of the error.** In a published lightweight mirror, 66 terms captured only 4 to 5 % of the RMS
   error {{#cite doyle2005optical}}. Always report the residual.
 
-For flat six-node triangles, the integral of each corner shape function over the element is zero. Lumped nodal areas are
-therefore unusable as fit weights on Tet10 meshes; sample at quadrature points instead.
+Fits need area weights, because nodes are denser where the mesh is finer. The natural weight of a node is the integral of its
+shape function over the surface. On flat six-node triangles, this is zero for corners and a third of the area for mid-edge nodes.
+Such weights are sufficient for the mean and for a rigid-body fit. Fits of higher order should sample the surface at quadrature
+points instead.
 
 ## Refractive elements
 

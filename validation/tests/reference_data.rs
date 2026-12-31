@@ -16,11 +16,12 @@ fn free_gradient_block_matches_exact_expansion() {
         let [x, y, z] = n.position;
         let t = 293.15 + GRADIENT * x;
         // Single-precision output resolves about 1.5e-5 K at 300 K.
-        assert!((n.temperature - t).abs() < 5e-5, "node {}: T {}", n.node, n.temperature);
+        let computed = n.temperature.expect("temperature");
+        assert!((computed - t).abs() < 5e-5, "node {}: T {computed}", n.node);
 
         let c = EXPANSION * GRADIENT;
         let u = [c * (x * x - y * y - z * z) / 2.0, c * x * y, c * x * z];
-        for (computed, exact) in n.displacement.iter().zip(u) {
+        for (computed, exact) in n.displacement.expect("displacement").iter().zip(u) {
             assert!((computed - exact).abs() < 1e-6 * u_max, "node {}", n.node);
         }
     }

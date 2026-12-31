@@ -9,8 +9,12 @@ Each case directory holds `mesh.geo` and `job.inp`. In `job.inp`:
   @FACES group, X{n}, args...   expands to one line per element face of a surface
                                 group, e.g. `@FACES hot, F{n}, 300., 25.` in *FILM
 
-Without --update the result is compared with the committed reference. With it, the
-reference (mesh.msh and nodal.csv) is rewritten.
+Without --update, CalculiX solves on the committed mesh and the result is compared with
+the committed values. With it, the case is meshed again and the reference (mesh.msh and
+nodal.csv) is rewritten. Gmsh meshes differ between platforms, so never compare results
+from two separately generated meshes.
+
+nodal.csv has one row per output time and node; T or u stay empty if not computed.
 """
 import argparse
 import concurrent.futures
@@ -94,9 +98,9 @@ def expand_job(src, dst, faces):
 
 
 def read_frd(path):
-    """Read nodes and the last value of every nodal field from a binary .frd file."""
+    """Read a binary .frd file into nodes and {time: {field: {node: values}}}."""
     data, pos = path.read_bytes(), 0
-    nodes, fields = {}, {}
+    nodes, steps = {}, {}
 
     def next_line():
         nonlocal pos
@@ -126,6 +130,7 @@ def read_frd(path):
                 pos += 16 + 4 * {3: 4, 6: 10}[etype]
         elif line.startswith("  100C"):
             count, fmt = int(line[24:36]), int(line.split()[-1])
+            fields = steps.setdefault(float(line[12:24]), {})
         elif line.startswith(" -4"):
             name, ncomp = line[5:13].strip(), int(line[13:18])
             stored = 0
@@ -134,10 +139,10 @@ def read_frd(path):
             fields[name] = dict(records(count, stored, "f" if fmt == 2 else "d"))
         elif line.startswith(" 9999"):
             break
-    return nodes, fields
+    return nodes, steps
 
 
-def solve(case, work):
+def solve(case, work, remesh):
     src = HERE / "cases" / case
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
@@ -149,7 +154,10 @@ def solve(case, work):
         if r.returncode or "*ERROR" in r.stdout:
             raise RuntimeError(f"{case}: {cmd[0]} failed\n" + (r.stdout + r.stderr)[-2000:])
 
-    run("gmsh", "-3", "-format", "msh41", "-o", "mesh.msh", str(src / "mesh.geo"))
+    if remesh:
+        run("gmsh", "-3", "-format", "msh41", "-o", "mesh.msh", str(src / "mesh.geo"))
+    else:
+        shutil.copy(HERE / "reference" / case / "mesh.msh", work / "mesh.msh")
     run("gmsh", "mesh.msh", "-save", "-format", "inp", "-setnumber", "Mesh.SaveGroupsOfNodes", "1", "-o", "raw.inp")
     faces = convert_mesh(work / "raw.inp", work / "mesh.inp")
     expand_job(src / "job.inp", work / "job.inp", faces)
@@ -157,18 +165,20 @@ def solve(case, work):
     return read_frd(work / "job.frd")
 
 
-def write_csv(path, nodes, fields):
-    t, u = fields.get("NDTEMP", {}), fields.get("DISP", {})
+def write_csv(path, nodes, steps):
     with path.open("w", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
-        w.writerow(["node", "x", "y", "z", "T", "ux", "uy", "uz"])
-        for n, xyz in sorted(nodes.items()):
-            w.writerow([n, *map(repr, xyz), *(f"{v:.8e}" for v in [*t.get(n, []), *u.get(n, [])])])
+        w.writerow(["time", "node", "x", "y", "z", "T", "ux", "uy", "uz"])
+        for time, fields in sorted(steps.items()):
+            t, u = fields.get("NDTEMP", {}), fields.get("DISP", {})
+            for n, xyz in sorted(nodes.items()):
+                values = [*t.get(n, [None]), *u.get(n, [None] * 3)]
+                w.writerow([time, n, *map(repr, xyz), *("" if v is None else f"{v:.8e}" for v in values)])
 
 
 def read_csv(path):
     with path.open() as f:
-        return [[float(v) for v in row] for row in list(csv.reader(f))[1:]]
+        return [[float(v) if v else None for v in row] for row in list(csv.reader(f))[1:]]
 
 
 def deviation(a, b, cols):
@@ -184,21 +194,18 @@ def deviation(a, b, cols):
 
 def process(case, update):
     work, ref = HERE / "out" / case, HERE / "reference" / case
-    nodes, fields = solve(case, work)
-    write_csv(work / "nodal.csv", nodes, fields)
+    nodes, steps = solve(case, work, remesh=update)
+    write_csv(work / "nodal.csv", nodes, steps)
     if update:
         ref.mkdir(parents=True, exist_ok=True)
         shutil.copy(work / "nodal.csv", ref / "nodal.csv")
         shutil.copy(work / "mesh.msh", ref / "mesh.msh")
-        return True, f"{case}: reference updated ({len(nodes)} nodes)"
+        return True, f"{case}: reference updated ({len(nodes)} nodes, {len(steps)} output times)"
     a, b = read_csv(work / "nodal.csv"), read_csv(ref / "nodal.csv")
-    if len(a) != len(b):
-        return False, f"{case}: {len(a)} nodes, reference has {len(b)}"
-    dev = {}
-    if "NDTEMP" in fields:
-        dev["T"] = deviation(a, b, [4])
-    if "DISP" in fields:
-        dev["u"] = deviation(a, b, [5, 6, 7])
+    # Same times, nodes, coordinates and set of computed fields.
+    if [(r[:5], [v is None for v in r]) for r in a] != [(r[:5], [v is None for v in r]) for r in b]:
+        return False, f"{case}: output times, nodes, coordinates or fields differ from the reference"
+    dev = {name: deviation(a, b, cols) for name, cols in (("T", [5]), ("u", [6, 7, 8])) if b[0][cols[0]] is not None}
     ok = all(v <= REPRODUCIBILITY_TOL for v in dev.values())
     return ok, f"{case}: {'ok' if ok else 'MISMATCH'} " + " ".join(f"{k}={v:.1e}" for k, v in dev.items())
 

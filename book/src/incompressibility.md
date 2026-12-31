@@ -43,7 +43,7 @@ flow through a single face.
 
 The design uses the third row, the element of Crouzeix and Raviart. It adds one cubic bubble per face and one quartic bubble per cell to the quadratic
 displacement. It is stable, second-order accurate in strain, and keeps the global matrix positive definite. Face bubbles are shared between neighbours and add unknowns,
-about 2.7 times as many as standard Tet10, but only within the regions that need them.
+about 2.5 times as many in total as standard Tet10, but only within the regions that need them.
 
 ## Using it
 

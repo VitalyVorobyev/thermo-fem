@@ -36,11 +36,14 @@ Internal order is **VTK's**. Corners 0-3 have positive volume: `(x1-x0) × (x2-x
 Tri6 is the same everywhere: 0-1, 1-2, 0-2. Swapped mid-edge nodes still give a plausible solution, so the reader has a
 dedicated test. Gmsh `.inp` export already uses CalculiX order.
 
-CalculiX tetrahedron faces (1-based labels, zero-based corners): 1 = 0-1-2, 2 = 0-3-1, 3 = 1-3-2, 4 = 2-3-0.
+| Tetrahedron face | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| CalculiX label and order (right-hand normal points **inward**) | 0-1-2 | 0-3-1 | 1-3-2 | 2-3-0 |
+| Internal order (right-hand normal points outward) | 0-2-1 | 0-1-3 | 1-2-3 | 0-3-2 |
 
 ## Tensors
 
-- Voigt order **xx, yy, zz, yz, xz, xy** with **engineering** shear strain `γ = 2ε`. CalculiX and VTK list shear as
+- Voigt order **xx, yy, zz, yz, xz, xy** with **engineering** shear strain `γ = 2ε`. CalculiX `.frd` and VTK list shear as
   xy, yz, xz: reorder at the boundary.
 - Orthotropic data are given in material axes. The orientation matrix `R` has the material axes as **columns** in
   global coordinates: `v_global = R v_material`.
@@ -48,5 +51,6 @@ CalculiX tetrahedron faces (1-based labels, zero-based corners): 1 = 0-1-2, 2 = 
 
 ## Degrees of freedom
 
-Displacements are interleaved per node (`3 node + component`), so matrices keep 3×3 blocks. Internal indices are
+Displacements are interleaved per node (`3 node + component`), so matrices keep 3×3 blocks. Unknowns on
+faces follow after all nodes. Internal indices are
 zero-based and contiguous; mesh file tags are kept separately for output and parity.

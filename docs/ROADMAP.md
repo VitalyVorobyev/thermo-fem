@@ -17,13 +17,14 @@ Design notes: check whether `mshio` handles current files before writing a parse
 - [ ] Volume, surface areas and outward normals exact on a straight-sided mesh; curved Tet10 sphere volume converges
 - [ ] Shape functions: partition of unity, nodal interpolation, gradients against finite differences
 - [ ] Tet10 node order: `.msh` of `free_gradient_block` agrees with node coordinates; swapped order is caught by a test
-- [ ] VTU opens in an independent reader with correct Tet10 geometry
+- [ ] VTU read back by `meshio` (in the pixi environment) with correct Tet10 geometry
 - [ ] Malformed files give errors naming the line or section, never a panic
 
 ## 2. Steady heat conduction
 
 Parallel assembly, constraint elimination, solver trait with faer Cholesky, isotropic and orthotropic conductivity,
-prescribed temperature, flux, volumetric source, convection, energy balance report. Problem manifest and CLI `solve`.
+prescribed temperature, flux, volumetric source, convection, energy balance report. Several load cases per problem. Problem
+manifest and CLI `solve`.
 
 - [ ] Patch test on a distorted mesh, Tet4 and Tet10
 - [ ] Manufactured solution with rotated orthotropic k: L2 order 2 (Tet4) and 3 (Tet10)
@@ -31,6 +32,7 @@ prescribed temperature, flux, volumetric source, convection, energy balance repo
 - [ ] Two-material block with source and convection: CalculiX parity 1e-4
 - [ ] Global heat balance closes to 1e-9 of the total flux
 - [ ] Same matrix bit for bit with 1 and 8 threads
+- [ ] Several load cases use one factorization; superposition of cases holds to solver precision
 
 ## 3. Transient heat conduction
 
@@ -45,19 +47,21 @@ factor-of-two step ladder, time-dependent boundary values, output times. Reasons
 ## 4. Interface conductance and radiation
 
 Zero-thickness interface elements on duplicated nodes of a named internal surface; radiation to ambient; Newton
-iteration with convergence report; both steady and transient.
+iteration with convergence report; both steady and transient. Linear response at the converged state, per unit load.
 
 - [ ] Two-layer wall with conductance: exact temperature jump
-- [ ] Limits: very large conductance approaches perfect bonding, zero gives insulation, without loss of accuracy
+- [ ] Two-layer wall exact to 1e-8 for h_c ℓ / k from 1e-3 to 1e6 (ℓ: element size); zero conductance insulates
 - [ ] NAFEMS T2 within 0.01 K of the exact 927.008 K
 - [ ] Newton converges quadratically on a radiating block; heat balance closes
-- [ ] Interface and radiation case: CalculiX parity 1e-4
+- [ ] Radiation: CalculiX parity 1e-4. Interface: within 1e-3 of a CalculiX model with a thin layer of conductivity h_c t,
+      a different discretization of the same joint
+- [ ] Linear response of a radiating problem agrees with finite differences of the nonlinear solution
 
 ## 5. Thermo-elasticity and supports
 
 Isotropic and orthotropic elasticity with orientation, thermal strain, pressure, traction, nodal force, gravity,
 prescribed displacements also along arbitrary directions, 3-2-1 supports, rigid-body-mode detection, reactions, evaluation
-of T and u at points of a named surface. Interfaces of milestone 4 carry
+of T and u at points of a named surface, area weights of a surface, supports listed in the result. Interfaces of milestone 4 carry
 displacement continuity.
 
 - [ ] Constant-strain patch test on a distorted mesh; six rigid-body modes give zero force
@@ -70,6 +74,8 @@ displacement continuity.
 - [ ] NAFEMS LE10 (−5.38 MPa, within 3 %) and LE11 (−105 MPa, within 2 %)
 - [ ] Orthotropic board and a housing-like part: CalculiX parity 1e-4
 - [ ] Each missing support is reported as the right free motion
+- [ ] Area weights sum to the surface area; the rigid motion fitted to a warped face differs by less
+      than 1 % between a uniform and a graded mesh
 
 ## 6. Nearly incompressible bonds and stress recovery
 

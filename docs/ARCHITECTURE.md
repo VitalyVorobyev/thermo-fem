@@ -33,14 +33,26 @@ External tools must be able to swap CalculiX and `thermo-fem` without changing d
 
 **Problem** = mesh with named regions, surfaces and node sets, plus:
 - material per region: k (isotropic or orthotropic), ρ, c_p, elasticity (isotropic E, ν or orthotropic), α (same),
-  optional orientation, optional stress-free temperature, element formulation (standard or nearly incompressible);
-- thermal: prescribed T, flux, volumetric source, convection, radiation to ambient, interface conductance;
+  optional orientation, optional stress-free temperature (default: one global value), element formulation (standard or nearly incompressible);
+- thermal (constant or tabulated in time): prescribed T, flux, volumetric source, convection, radiation to ambient, interface conductance;
 - mechanical: prescribed components of u, pressure, traction, nodal force, gravity, 3-2-1 supports;
-- analysis: steady or transient (initial temperature, end time, output times), then optionally elastic.
+- analysis: thermal, elastic, or both. Thermal is steady or transient (initial temperature, end time, output times). Elastic
+  takes the computed temperature at every output time, a given nodal temperature field, or none;
+- load cases: any number of named cases that differ only in loads and prescribed values, not in which unknowns are prescribed or
+  in film coefficients. They share one matrix and one factorization; with radiation,
+  each case has its own Newton iteration.
 
-**Result** = nodal T and u by mesh tag, optional flux, strain, stress and reactions, and a report with solver, residuals,
-energy or force balance, and iteration counts. Named surfaces can be evaluated at any face point with shape functions,
+**Result** = nodal T and u by mesh tag (nodes duplicated at an interface: by mesh tag and region), optional flux, strain, stress and reactions, and a report with solver, residuals,
+energy or force balance, iteration counts, and the supports used. One result per load case. Named surfaces can be evaluated at any face point with shape functions,
 because optical post-processing needs it (`book/src/optics.md`). Zernike fits and optical formats stay downstream.
+
+**Files.** The manifest is TOML with a format version; unknown keys are errors. Results are a binary VTU with all fields, a
+`report.json`, and optionally `nodal.csv` with the columns of the reference data (`docs/VERIFICATION.md`) plus `case` and
+`region`. These formats may still change before release 0.1; the first implementation settles the details here.
+
+**Linear response.** `thermo-vision` uses the library to reduce an assembly to the motion of mounting faces and the
+temperature of a few points per unit load. It needs the load cases above, the integral of each shape function over a named
+surface (area weights), and for radiating problems the solution of the system linearized at the converged state.
 
 Region and surface names are the only link between mesh and problem. An unknown or unused name is an error.
 
@@ -96,5 +108,6 @@ Measured with faer 0.24 on Tet10 elasticity, 8 threads of an Apple M4 Pro:
 
 ## Dependencies
 
-Pure Rust and permissive licences, enforced by `deny.toml`. `faer` for sparse Cholesky, `rayon` for parallelism, `serde`
+Pure Rust and permissive licences, enforced by `deny.toml`. `faer` for sparse Cholesky
+(without default features, with `std`, `rayon` and `sparse-linalg`: the default `npy` feature pulls in a C compiler), `rayon` for parallelism, `serde`
 for manifests. Gmsh and CalculiX (both GPL) are separate programs used only to produce reference data.

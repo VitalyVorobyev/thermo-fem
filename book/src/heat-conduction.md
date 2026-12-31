@@ -62,7 +62,7 @@ solved with Newton iteration {{#cite liu2009numerical}}. Residual and tangent mu
 convergence is lost.
 
 Replacing radiation by the constant film coefficient $4\varepsilon\sigma T_\infty^3$, about 5.7 W/(m² K) for a black surface at
-20 °C, is common. It underestimates the flux by about 5 % at 10 K above ambient, 11 % at 20 K and 29 % at 50 K. The coefficient itself is comparable to
+20 °C, is common. At 20 °C ambient, it underestimates the flux by about 5 % at 10 K above ambient, 10 % at 20 K and 22 % at 50 K. The coefficient itself is comparable to
 natural convection in air, so radiation is not negligible for painted or anodized housings.
 
 **Limit.** Surfaces that see each other at different temperatures, such as the inside of a lens barrel, exchange radiation directly. That needs view

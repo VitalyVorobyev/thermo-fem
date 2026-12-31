@@ -33,7 +33,8 @@ Pointwise relative error is never used: it is meaningless near zero.
 ## Reference data
 
 `validation/cases/<name>` holds inputs and `validation/reference/<name>` the committed mesh and nodal values, so
-tests need no external tools. Tool versions are pinned by `validation/pixi.lock`; after changing them, regenerate all
+tests need no external tools. `nodal.csv` has the columns `time, node, x, y, z, T, ux, uy, uz`; fields not computed
+stay empty. Gmsh meshes differ between platforms, so both programs always use the committed mesh. Tool versions are pinned by `validation/pixi.lock`; after changing them, regenerate all
 references and explain any difference above the reproducibility tolerance.
 
 CalculiX facts that affect comparisons:

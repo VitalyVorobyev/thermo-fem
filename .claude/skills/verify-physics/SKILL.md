@@ -36,7 +36,8 @@ the finer must meet the tolerance and be closer to the target.
 2. Request `*NODE OUTPUT` and `*ELEMENT OUTPUT`. The `FILE` variants switch the result to 6-digit ASCII.
 3. `just parity-update <name>`, inspect `validation/out/<name>/ccx.log`, and commit `reference/<name>`.
 4. Where an exact solution exists, also check the reference itself in `validation/tests/reference_data.rs`.
-5. Compare on the same mesh, node by node, by node tag.
+5. Compare on the committed mesh, node by node, by node tag. Interface conductance has no direct counterpart: model it in
+   CalculiX as a thin meshed layer of conductivity `h_c t`, and compare away from the layer.
 
 ## If parity fails
 

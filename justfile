@@ -9,7 +9,7 @@ verify: check test book
 
 # Static checks, in parallel
 [parallel]
-check: fmt-check clippy deny wording bib-offline
+check: fmt-check clippy doc deny wording bib-offline
 
 fmt-check:
     cargo fmt --all --check
