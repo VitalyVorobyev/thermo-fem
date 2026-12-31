@@ -36,4 +36,5 @@ debug = "line-tables-only"
 
 [workspace.dependencies]
 thermo-fem = { path = "crates/thermo-fem" }
+thermo-fem-io = { path = "crates/thermo-fem-io" }
 thiserror = "2"

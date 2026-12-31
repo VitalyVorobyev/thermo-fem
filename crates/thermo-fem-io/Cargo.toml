@@ -12,3 +12,7 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+thermo-fem.workspace = true
+thiserror.workspace = true

@@ -11,3 +11,6 @@ workspace = true
 
 [dependencies]
 thermo-fem.workspace = true
+
+[dev-dependencies]
+thermo-fem-io.workspace = true

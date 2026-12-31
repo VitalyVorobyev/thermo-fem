@@ -45,6 +45,10 @@ version = "0.0.0"
 [[package]]
 name = "thermo-fem-io"
 version = "0.0.0"
+dependencies = [
+ "thermo-fem",
+ "thiserror",
+]
 
 [[package]]
 name = "thiserror"
@@ -78,4 +82,5 @@ name = "validation"
 version = "0.0.0"
 dependencies = [
  "thermo-fem",
+ "thermo-fem-io",
 ]
