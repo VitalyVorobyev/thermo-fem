@@ -115,3 +115,6 @@ Measured with faer 0.24 on Tet10 elasticity, 8 threads of an Apple M4 Pro:
 Pure Rust and permissive licences, enforced by `deny.toml`. `faer` for sparse Cholesky
 (without default features, with `std`, `rayon` and `sparse-linalg`: the default `npy` feature pulls in a C compiler), `rayon` for parallelism, `serde`
 for manifests, `thiserror` for error types. Gmsh and CalculiX (both GPL) are separate programs used only to produce reference data.
+
+The `.msh` reader is our own: `mshio` ignores physical group names, which are the only link between mesh and problem, and gives
+no line numbers.

@@ -5,17 +5,41 @@ around and the reasons for choosing them; a method is available only if it appea
 
 | Area | Available |
 |---|---|
-| Mesh input | None yet |
+| Mesh input | Gmsh `.msh` 4.1, ASCII and binary, see [below](#mesh-files) |
 | Heat conduction | None yet |
 | Thermo-elasticity | None yet |
 | Result output | None yet |
 
 The library is in early development and has no stable release. Its interface will change.
 
+## Mesh files
+
+Meshes consist of linear (Tet4) or quadratic (Tet10) tetrahedra, not both, with coordinates in metres. In Gmsh, save them with
+`-format msh41`. Physical groups give the parts of the model their names:
+
+| Physical group | Becomes |
+|---|---|
+| Volume | Region with one material. Every meshed volume needs exactly one |
+| Surface | Surface for boundary conditions, on the boundary or inside the body |
+| Curve, point | Set of nodes, for example for supports |
+
+Neighbouring parts must share their nodes, which in Gmsh takes `BooleanFragments` or `Coherence`. The mesh is checked when it is read.
+Reported with their line, tag or name are:
+
+- inverted, flat or folded elements, and neighbours that overlap at a common face;
+- unconnected nodes at the same place;
+- volumes without a physical group or without elements, and unnamed or empty groups;
+- damaged files.
+
+Two parts that touch or overlap without any common node positions are *not* detected and stay unconnected.
+
 ## Verified so far
 
 The reference tool chain (Gmsh and CalculiX) that the library will be compared with reproduces the exact solution of
 a [freely expanding block](benchmarks.md#freely-expanding-block).
+
+Volumes, surface areas and normals of generated and Gmsh meshes agree with exact geometry to rounding error. On a ball with curved
+quadratic elements, volume and area converge with the fourth power of the element size, as theory predicts.
 
 ## Outside the scope
 
