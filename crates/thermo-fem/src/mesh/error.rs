@@ -146,6 +146,18 @@ pub enum MeshError {
         /// Node tags of the triangle.
         nodes: Vec<u64>,
     },
+    /// The mesh cannot be split at a surface that does not exist.
+    #[error("the mesh has no surface `{0}` at which it could be split")]
+    NoSuchSurface(String),
+    /// The mesh cannot be split at the boundary of the body.
+    #[error("surface `{0}` lies on the boundary of the body, so there is nothing to split")]
+    SplitAtBoundary(String),
+    /// Every node of the surface, or of a separate patch of it, lies at an edge inside the body, where nodes stay shared, so that
+    /// its sides cannot separate.
+    #[error(
+        "surface `{0}` or a separate patch of it has no node away from its edge at which the mesh could be split; use smaller elements there"
+    )]
+    CannotOpen(String),
 }
 
 /// Kind of a named group.

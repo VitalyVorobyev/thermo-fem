@@ -489,7 +489,7 @@ impl<'a> TransientConduction<'a> {
         load: &[f64],
         mut heat: HeatBalance,
     ) -> Result<Flows, ThermalError> {
-        self.system.add_convection(case, time, temperature, &mut heat)?;
+        self.system.add_exchange(case, time, temperature, &mut heat)?;
         let conducted = self.system.matrix.multiply(temperature);
         Ok(Flows { residual: load.iter().zip(conducted).map(|(f, k)| f - k).collect(), heat })
     }

@@ -73,8 +73,8 @@ $$ \eta = \frac{\lVert \mathbf f - \mathbf K \mathbf x \rVert}{\lVert \mathbf K 
 Comparing the residual with $\mathbf f$ alone would reject correct results. Errors in the last digit of the solution,
 $\varepsilon \approx 10^{-16}$, already leave a residual of the order $\varepsilon \lVert \mathbf K \rVert \lVert \mathbf x \rVert$,
 which can be far larger than $\varepsilon \lVert \mathbf f \rVert$. Take a copper bar with a uniform temperature of 293.15 K, divided into 25 600 cells of
-0.1 mm and cooled at one end with 10 W/(m² K). Errors in the last digit of the temperatures give $\lVert \mathbf f - \mathbf K \mathbf x \rVert / \lVert \mathbf f \rVert \approx 2 \cdot 10^{-8}$,
-but $\eta = 10^{-16}$. The library accepts a direct solution if $\eta \le 10^{-14}$ in the maximum norm, which detects a broken factorization.
+0.1 mm and cooled at one end with 10 W/(m² K), and solve for absolute temperatures. Errors in the last digit of the temperatures give $\lVert \mathbf f - \mathbf K \mathbf x \rVert / \lVert \mathbf f \rVert \approx 2 \cdot 10^{-8}$,
+but $\eta = 10^{-16}$. The library reduces this effect by solving relative to the middle of the given temperatures, but it remains wherever the solution is far from this value. It accepts a direct solution if $\eta \le 10^{-14}$ in the maximum norm, which detects a broken factorization.
 
 A body that nothing holds needs a separate check. Rounding can leave a tiny positive last pivot, and the huge solution that follows has a small $\eta$.
 The library therefore rejects a pivot below $10^{-11}$ of its diagonal entry. In exact arithmetic this ratio is at least the inverse condition number

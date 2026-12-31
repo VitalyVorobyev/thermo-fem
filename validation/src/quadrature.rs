@@ -64,6 +64,15 @@ fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
 /// # Panics
 /// If `values` does not have one entry per node.
 pub fn l2_error(mesh: &Mesh, values: &[f64], exact: impl Fn([f64; 3]) -> f64) -> f64 {
+    l2_error_by_region(mesh, values, |_, x| exact(x))
+}
+
+/// Like [`l2_error`], for an exact field that also depends on the index of the region. A field that jumps between two
+/// regions needs this, because the elements at a curved surface contain points on its other side.
+///
+/// # Panics
+/// If `values` does not have one entry per node.
+pub fn l2_error_by_region(mesh: &Mesh, values: &[f64], exact: impl Fn(usize, [f64; 3]) -> f64) -> f64 {
     assert_eq!(values.len(), mesh.nodes().len(), "one value per node");
     match mesh.elements() {
         Elements::Tet4(elements) => squared_error::<Tet4, 4>(mesh, elements, values, exact),
@@ -76,17 +85,17 @@ fn squared_error<E: ReferenceElement<3, N>, const N: usize>(
     mesh: &Mesh,
     elements: &[[usize; N]],
     values: &[f64],
-    exact: impl Fn([f64; 3]) -> f64,
+    exact: impl Fn(usize, [f64; 3]) -> f64,
 ) -> f64 {
     let rule: Vec<_> = tetrahedron(ERROR_DEGREE).into_iter().map(|p| (p, E::values(p.xi))).collect();
     let mut sum = 0.0;
-    for nodes in elements {
+    for (nodes, &region) in elements.iter().zip(mesh.element_regions()) {
         let corners = nodes.map(|n| mesh.nodes()[n]);
         for (point, shape) in &rule {
             let map = map_volume::<E, N>(&corners, point.xi).expect("elements of a checked mesh");
             let x = std::array::from_fn(|d| shape.iter().zip(&corners).map(|(n, x)| n * x[d]).sum());
             let value: f64 = shape.iter().zip(nodes).map(|(shape, &n)| shape * values[n]).sum();
-            sum += point.weight * map.determinant * (value - exact(x)).powi(2);
+            sum += point.weight * map.determinant * (value - exact(region, x)).powi(2);
         }
     }
     sum

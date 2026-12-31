@@ -87,6 +87,46 @@ pub fn divide(
     mesh
 }
 
+/// Grid like [`grid`], whose nodes are moved by up to the fraction `distortion` of the size of their cells, without
+/// leaving the faces and edges of the block. Nodes at the coordinates `flat` across the x axis also stay in their plane.
+pub fn distorted_grid(degree: Degree, planes: [&[f64]; 3], distortion: f64, flat: &[f64]) -> MeshData {
+    let mut random = 0_u64;
+    lattice(degree, planes.map(|p| p.len() - 1), |grid| {
+        std::array::from_fn(|d| {
+            let (i, p) = (grid[d], planes[d]);
+            // Drawn for every coordinate, so that `flat` does not change the other ones.
+            let shift = distortion * noise(&mut random);
+            if i == 0 || i == p.len() - 1 || (d == 0 && flat.contains(&p[i])) {
+                return p[i];
+            }
+            p[i] + shift * (p[i + 1] - p[i]).min(p[i] - p[i - 1])
+        })
+    })
+}
+
+/// Adds the surface `name`: every element face, inside the body or on its boundary, whose three corners `select`
+/// accepts.
+pub fn add_faces(mesh: &mut MeshData, name: &str, select: impl Fn([f64; 3]) -> bool) {
+    let mut found = std::collections::HashSet::new();
+    let mut is_new =
+        |corners: [usize; 3]| corners.iter().all(|&n| select(mesh.nodes[n])) && found.insert(sorted(corners));
+    let triangles = match &mesh.elements {
+        Elements::Tet4(tets) => Triangles::Tri3(
+            tets.iter()
+                .flat_map(|tet| TET4_FACES.map(|face| face.map(|n| tet[n])))
+                .filter(|&t| is_new(t))
+                .collect(),
+        ),
+        Elements::Tet10(tets) => Triangles::Tri6(
+            tets.iter()
+                .flat_map(|tet| TET10_FACES.map(|face| face.map(|n| tet[n])))
+                .filter(|&[a, b, c, ..]| is_new([a, b, c]))
+                .collect(),
+        ),
+    };
+    mesh.surfaces.push((name.to_owned(), triangles));
+}
+
 /// Adds the surface `name`: the triangles of the surface `whole` whose centroid (of the corners) `select` accepts.
 ///
 /// # Panics
@@ -190,6 +230,79 @@ pub fn ball(degree: Degree, level: usize) -> MeshData {
     }
     let boundary = mesh.boundary();
     mesh.finish(degree, "ball", vec![("sphere", boundary)], project)
+}
+
+/// The part of the ball of radius 1 with positive coordinates, around a core of radius 1/2, with `cells` elements along
+/// the radius: two thirds in the core and one third in the shell.
+///
+/// The regions are `core` and `shell`, and `joint` lies between them. `core_base` and `shell_base` are their faces at
+/// z = 0, and `outer` lies on the sphere. Corners on both spheres, and for quadratic elements also mid-edge nodes, are
+/// exactly there; all other edges are straight.
+///
+/// # Panics
+/// If `cells` is not a multiple of 3.
+pub fn cored_octant(degree: Degree, cells: usize) -> MeshData {
+    assert!(cells.is_multiple_of(3), "the core ends between two layers of elements");
+    // The lattice also divides the simplex x ≥ y ≥ z of the cube. With a = x - y, b = y - z and c = z, this becomes the
+    // simplex a, b, c ≥ 0, a + b + c ≤ cells, and the lattice planes across x become layers a + b + c = const.
+    let cube = lattice(Degree::Linear, [cells; 3], |grid| grid.map(|i| i as f64));
+    let Elements::Tet4(tets) = cube.elements else { unreachable!("linear elements requested") };
+    let mut index = HashMap::new();
+    let mut simplex = Corners::default();
+    for tet in tets {
+        let [x, y, z] = centroid(&cube.nodes, &tet);
+        if x > y && y > z {
+            simplex.tets.push(tet.map(|n| {
+                *index.entry(n).or_insert_with(|| {
+                    let [x, y, z] = cube.nodes[n];
+                    simplex.nodes.push([x - y, y - z, z]);
+                    simplex.nodes.len() - 1
+                })
+            }));
+        }
+    }
+    let layer = |x: [f64; 3]| x[0] + x[1] + x[2];
+    let (middle, last) = ((2 * cells / 3) as f64, cells as f64);
+    let boundary = simplex.boundary();
+    let surfaces = [("base", 2, 0.0), ("outer", 3, last)].map(|(name, axis, value)| {
+        let coordinate = |n: usize| if axis == 3 { layer(simplex.nodes[n]) } else { simplex.nodes[n][axis] };
+        (name, boundary.iter().filter(|t| t.iter().all(|&n| coordinate(n) == value)).copied().collect())
+    });
+    let mesh = simplex.finish(degree, "body", surfaces.to_vec(), |x| x);
+    let mut mesh = divide(mesh, ["core", "shell"], "joint", |x| layer(x) > middle);
+    add_part(&mut mesh, "base", "core_base", |x| layer(x) < middle);
+    add_part(&mut mesh, "base", "shell_base", |x| layer(x) > middle);
+    mesh.surfaces.retain(|(name, _)| name != "base");
+
+    // Moves the layers onto spheres. Those of the shell are twice as thick, because elements that stand on the curved
+    // joint would fold over if they were much lower than wide.
+    let place = |x: [f64; 3], layer: f64| {
+        let radius =
+            if layer <= middle { 0.5 * layer / middle } else { 1.0 - 0.5 * (last - layer) / (last - middle) };
+        let length = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+        x.map(|v| if length == 0.0 { 0.0 } else { v / length * radius })
+    };
+    let layers: Vec<_> = mesh.nodes.iter().map(|&x| layer(x)).collect();
+    if let Elements::Tet10(tets) = &mesh.elements {
+        for tet in tets {
+            for (edge, &n) in EDGES.iter().zip(&tet[4..]) {
+                let [a, b] = edge.map(|c| tet[c]);
+                let [p, q] = [a, b].map(|n| place(mesh.nodes[n], layers[n]));
+                let straight = std::array::from_fn(|d| 0.5 * (p[d] + q[d]));
+                let on_sphere = layers[a] == layers[b] && [middle, last].contains(&layers[a]);
+                mesh.nodes[n] = if on_sphere { place(straight, layers[a]) } else { straight };
+            }
+        }
+        let corners: std::collections::HashSet<_> = tets.iter().flat_map(|tet| tet[..4].to_vec()).collect();
+        for n in corners {
+            mesh.nodes[n] = place(mesh.nodes[n], layers[n]);
+        }
+    } else {
+        for (x, &layer) in mesh.nodes.iter_mut().zip(&layers) {
+            *x = place(*x, layer);
+        }
+    }
+    mesh
 }
 
 /// Linear tetrahedra during construction.

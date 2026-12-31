@@ -59,6 +59,7 @@ pub(super) fn build(data: MeshData) -> Result<Mesh, MeshError> {
         regions: regions.into_iter().map(|(name, elements)| Region { name, elements }).collect(),
         surfaces,
         node_sets: node_sets.into_iter().map(|(name, nodes)| NodeSet { name, nodes }).collect(),
+        split: Vec::new(),
     })
 }
 

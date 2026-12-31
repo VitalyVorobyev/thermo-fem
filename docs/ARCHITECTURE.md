@@ -89,6 +89,7 @@ manifest lists surfaces and node sets that are deliberately unused.
    name ("free rotation about x"); a failed factorization is not a reliable test, since rounding can hide a zero pivot. Supports of a free assembly are 3-2-1 so that they add no stress.
    For conduction, every part joined by faces needs a prescribed temperature, convection or an interface to a part that has it.
    As a second line of defence, the solver rejects pivots at rounding level.
+   Heat conduction is solved relative to a temperature close to the solution, not to absolute zero, so that rounding follows the temperature differences.
 6. **Assembly is parallel and deterministic**: the same input gives bitwise equal matrices for any thread count.
    Solutions may differ in the last digits, because faer's parallel kernels sum in a different order.
 7. **Invalid input gives a typed error** naming the region, surface or element.

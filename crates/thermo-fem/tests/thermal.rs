@@ -34,6 +34,7 @@ fn model<const K: usize, const F: usize, const P: usize>(
         conductivities: named(conductivities.map(|(name, k)| (name, isotropic(k)))),
         film_coefficients: named(films),
         prescribed: prescribed.into_iter().map(str::to_owned).collect(),
+        conductances: BTreeMap::new(),
     }
 }
 
@@ -235,6 +236,7 @@ fn balance_adds_all_flows() {
         convection: named([("a", -4.0)]),
         fluxes: named([("c", 3.0), ("d", -1.0)]),
         sources: named([("body", 8.0)]),
+        interfaces: BTreeMap::new(),
     };
     assert_eq!(heat.imbalance(), 1.0);
     assert_eq!(heat.total_inflow(), 13.0);

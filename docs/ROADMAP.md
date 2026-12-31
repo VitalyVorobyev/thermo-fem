@@ -31,7 +31,7 @@ manifest and CLI `solve`.
 - [x] Manufactured solution with rotated orthotropic k: L2 order 2 (Tet4) and 3 (Tet10). *1.98 and 3.02*
 - [x] NAFEMS T4 as an extruded slab, graded towards the corner: within 0.5 % of the exact 18.254 °C. *0.02 % (Tet10), 0.20 % (Tet4)*
 - [x] Two-material block with source and convection: CalculiX parity 1e-4. *2.2e-5; 2.0e-7 with the 3-point film integration of CalculiX*
-- [x] Global heat balance closes to 1e-9 of the total flux. *Below 1e-12 in the verification cases; rounding reaches 3e-9 for metals with h = 5 W/(m² K)*
+- [x] Global heat balance closes to 1e-9 of the total flux. *Below 1e-12 in the verification cases; rounding reaches 4e-11 for copper with h = 5 W/(m² K), and 5e-9 with 0.05*
 - [x] Same matrix bit for bit with 1 and 8 threads
 - [x] Several load cases use one factorization; superposition of cases holds to solver precision. *1e-14 of the range*
 
@@ -51,12 +51,14 @@ factor-of-two step ladder, time-dependent boundary values, output times. Reasons
 Zero-thickness interface elements on duplicated nodes of a named internal surface; radiation to ambient; Newton
 iteration with convergence report; both steady and transient. Linear response at the converged state, per unit load.
 
-- [ ] Two-layer wall with conductance: exact temperature jump
-- [ ] Two-layer wall exact to 1e-8 for h_c ℓ / k from 1e-3 to 1e6 (ℓ: element size); zero conductance insulates
+- [x] Two-layer wall with conductance: exact temperature jump. *Error below 1e-11 of the temperature difference*
+- [ ] Two-layer wall exact to 1e-8 for h_c ℓ / k from 1e-3 to 1e6 (ℓ: element size); zero conductance insulates. *1e-11 of the temperature
+      difference, 1.2e-10 of the heat, for differences from 0.01 to 100 K*
 - [ ] NAFEMS T2 within 0.01 K of the exact 927.008 K
 - [ ] Newton converges quadratically on a radiating block; heat balance closes
 - [ ] Radiation: CalculiX parity 1e-4. Interface: within 1e-3 of a CalculiX model with a thin layer of conductivity h_c t,
-      a different discretization of the same joint
+      a different discretization of the same joint. *Interface: 1.2e-4 of the range; the layer thickness accounts for 1.6e-5, the rest
+      shrinks with the elements*
 - [ ] Linear response of a radiating problem agrees with finite differences of the nonlinear solution
 
 ## 5. Thermo-elasticity and supports

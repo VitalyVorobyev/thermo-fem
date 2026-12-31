@@ -51,6 +51,8 @@ The heat stored is computed from the temperatures alone. Its difference from the
 keep this small, the calculation uses temperatures relative to the mean initial temperature, weighted with the heat capacity: with absolute values, rounding errors of $\mathbf K \mathbf T$ would act
 as heat sources in thin layers with large conductance. In an insulated copper bar with layers of 0.5 µm that warms by 10 K in 1000 steps of one day, the remaining
 error is 2·10⁻⁵ of the warming with TR-BDF2 and 7·10⁻⁴ with backward Euler, and the difference shows the same values.
+A thin part behind a joint with zero conductance warms on its own. Its error is then small compared with the heat in the whole body, so the difference
+hides it: such a layer of 1 µm showed 1.5·10⁻³ of its warming after 10⁶ s.
 
 ## Long steps after a sudden change
 

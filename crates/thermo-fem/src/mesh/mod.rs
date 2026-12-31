@@ -10,6 +10,7 @@
 //! nodes are not recognized and stay unconnected.
 
 mod error;
+mod split;
 mod validate;
 
 use std::collections::HashSet;
@@ -172,12 +173,33 @@ pub struct Mesh {
     regions: Vec<Region>,
     surfaces: Vec<Surface>,
     node_sets: Vec<NodeSet>,
+    /// Names of the surfaces at which the mesh is split.
+    split: Vec<String>,
 }
 
 impl Mesh {
     /// Checks the data and builds the mesh. The checks are listed in [`MeshError`].
     pub fn new(data: MeshData) -> Result<Self, MeshError> {
         validate::build(data)
+    }
+
+    /// Splits the mesh at internal surfaces, so that each side has its own nodes there. This makes room for a jump of the
+    /// temperature between parts that only touch.
+    ///
+    /// The new nodes follow the existing ones, with the same coordinates and the same [tag](Self::node_tags). Elements,
+    /// surfaces, node sets and regions keep their numbers and names; a node set contains all copies of its nodes. At an edge
+    /// where a surface ends inside the body, the nodes stay shared, and the temperature cannot jump. Where several split surfaces meet, each part has its own
+    /// copy.
+    ///
+    /// Give surfaces that adjoin each other in one call. One after the other gives the same mesh, but a surface that is too small to
+    /// open without its neighbour is refused.
+    pub fn split(&self, surfaces: &[&str]) -> Result<Self, MeshError> {
+        split::split(self, surfaces)
+    }
+
+    /// Whether the mesh is [split](Self::split) at a surface.
+    pub fn is_split(&self, surface: &Surface) -> bool {
+        self.split.contains(&surface.name)
     }
 
     /// Node coordinates in metres.
@@ -241,6 +263,20 @@ impl Mesh {
     /// If `face` does not belong to this mesh.
     pub fn face_nodes(&self, face: Face) -> impl ExactSizeIterator<Item = usize> + '_ {
         face_nodes(&self.elements, face)
+    }
+
+    /// Nodes on the other side of an internal facet, in the order in which [`face_nodes`](Self::face_nodes) gives those of its
+    /// first side. They differ only where the mesh is split.
+    pub(crate) fn opposite_nodes(&self, facet: Facet) -> Option<Vec<usize>> {
+        let opposite: Vec<_> = self.face_nodes(facet.opposite?).collect();
+        let tag = |node: usize| self.node_tags[node];
+        let partner = |node| opposite.iter().copied().find(|&other| tag(other) == tag(node));
+        self.face_nodes(facet.face).map(partner).collect()
+    }
+
+    /// Whether the two sides of a facet have different nodes, at least in part.
+    pub(crate) fn is_open(&self, facet: Facet) -> bool {
+        self.opposite_nodes(facet).is_some_and(|nodes| self.face_nodes(facet.face).ne(nodes))
     }
 
     /// Volume of a region in m³. The rule is exact for curved elements, whose Jacobian determinant is

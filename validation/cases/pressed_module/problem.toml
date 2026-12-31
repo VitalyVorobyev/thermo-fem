@@ -1,0 +1,24 @@
+# The problem of job.inp with a conductance between base and module instead of the thin layer. The mesh contains the layer. Here it
+# conducts so well from one side to the other that it adds no resistance of its own, and as little along its plane as in job.inp.
+format = 1
+mesh = "../../reference/pressed_module/mesh.msh"
+
+[materials.steel]
+conductivity = 15.0
+[materials.bronze]
+conductivity = 50.0
+[materials.shim]
+conductivity = [0.2, 0.2, 1e5]
+
+[regions]
+base = { material = "steel" }
+module = { material = "bronze" }
+layer = { material = "shim" }
+
+[conductance]
+seat = 2000.0
+
+[cases.operation]
+temperature = { cold = "20 °C" }
+flux = { lit = 2e4 }
+source = { module = 1e6 }

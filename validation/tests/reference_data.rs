@@ -72,3 +72,42 @@ fn warmup_assembly_approaches_its_heat_balance() {
     let uniform = 57.7608 / 0.2055;
     assert!((1.0..1.1).contains(&(time_constant / uniform)), "{time_constant} s, uniform {uniform} s");
 }
+
+/// Heat through the thin layer of the pressed module. The module receives `1e6 W/m³ · 2.88e-6 m³ + 2e4 W/m² · 1.6e-4 m²`
+/// = 6.08 W, all of which crosses the layer, because everything else is insulated. In each height `s` of the layer,
+/// `∫ -k ∂T/∂s dA` is this heat, so the mean difference of temperature between its faces is `6.08 W · t / (k A)`, with
+/// `k / t` = 2000 W/(m² K) and `A` = 2.88e-4 m². This holds for the finite element solution too, which contains the
+/// function `s`.
+#[test]
+fn pressed_module_conducts_its_heat_through_the_layer() {
+    const CASE: &str = "pressed_module";
+    const THICKNESS: f64 = 1e-4;
+    let mesh = read_msh(reference_path(CASE, "mesh.msh")).expect("mesh");
+    let temperatures: HashMap<_, _> = read_nodal(CASE)
+        .expect("reference data")
+        .into_iter()
+        .map(|record| (record.node, record.temperature.expect("temperature")))
+        .collect();
+    let seat = mesh.surface("seat").expect("surface");
+    let area = mesh.area(seat);
+    assert!((area / 2.88e-4 - 1.0).abs() < 1e-9, "{area}");
+    let place = |x: f64, y: f64| [x, y].map(|v| (v * 1e8).round() as i64);
+    let above: HashMap<_, _> = (0..mesh.nodes().len())
+        .filter(|&n| (mesh.nodes()[n][2] - 0.008 - THICKNESS).abs() < 1e-9)
+        .map(|n| (place(mesh.nodes()[n][0], mesh.nodes()[n][1]), n))
+        .collect();
+    let mut heat = 0.0;
+    for facet in seat.facets() {
+        let nodes: Vec<_> = mesh.face_nodes(facet.face).collect();
+        let [a, b, c] = [0, 1, 2].map(|i| mesh.nodes()[nodes[i]]);
+        let area = 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+        // The mean of the three mid-edge values is exact for a quadratic function on a flat triangle.
+        for &n in &nodes[3..] {
+            let [x, y, _] = mesh.nodes()[n];
+            let [below, above] = [n, above[&place(x, y)]].map(|n| temperatures[&mesh.node_tags()[n]]);
+            heat += 2000.0 * area / 3.0 * (above - below);
+        }
+    }
+    // Single precision resolves about 1.5e-5 K, and the mean difference is 10.6 K.
+    assert!((heat / 6.08 - 1.0).abs() < 3e-6, "{heat} W");
+}

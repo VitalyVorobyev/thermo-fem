@@ -1,0 +1,30 @@
+** Module on a base, with a thin layer for the resistance of the joint between them. One end of the base is
+** held at a temperature, the module is heated inside and on one side, and everything else is insulated.
+*INCLUDE, INPUT=mesh.inp
+*MATERIAL, NAME=STEEL
+*CONDUCTIVITY
+15.
+*MATERIAL, NAME=BRONZE
+*CONDUCTIVITY
+50.
+** Conductance of the joint times the thickness of the layer: 2000 W/(m2 K) * 0.1 mm.
+*MATERIAL, NAME=FILM
+*CONDUCTIVITY
+0.2
+*SOLID SECTION, ELSET=base, MATERIAL=STEEL
+*SOLID SECTION, ELSET=module, MATERIAL=BRONZE
+*SOLID SECTION, ELSET=layer, MATERIAL=FILM
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+Nall, 293.15
+*STEP
+*HEAT TRANSFER, STEADY STATE
+1., 1.
+*BOUNDARY
+cold, 11, 11, 293.15
+** Source in W/m3 and heat flux in W/m2.
+*DFLUX
+module, BF, 1.E6
+@FACES lit, S{n}, 2.E4
+*NODE OUTPUT
+NT
+*END STEP

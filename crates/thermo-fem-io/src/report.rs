@@ -87,6 +87,8 @@ struct HeatReport {
     convection: BTreeMap<String, f64>,
     flux: BTreeMap<String, f64>,
     source: BTreeMap<String, f64>,
+    /// Through joints, out of the side of the region that comes first in the mesh. It stays in the body.
+    conductance: BTreeMap<String, f64>,
     /// Heat that entered but is not stored.
     imbalance: f64,
 }
@@ -98,6 +100,7 @@ impl HeatReport {
             convection: heat.convection.clone(),
             flux: heat.fluxes.clone(),
             source: heat.sources.clone(),
+            conductance: heat.interfaces.clone(),
             imbalance: heat.imbalance() - stored,
         }
     }

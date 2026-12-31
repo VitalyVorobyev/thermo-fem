@@ -41,10 +41,20 @@ Two parts that touch or overlap without any common node positions are *not* dete
 - Every result reports the net heat flow of each surface with a condition and each region with a source. The sum is zero up to rounding, which confirms
   the solution of the equations but not the mesh or the input. Between adjacent surfaces with prescribed temperature, the division is approximate.
 
-The system is solved directly with sparse Cholesky factorization. Conductivity does not depend on temperature, and parts that share faces are perfectly bonded.
-Parts that share only an edge or a node should be separated by a gap: heat crossing such a contact depends on the mesh and is not reported.
-A hot and a cold surface cannot share an edge. A part without a prescribed temperature or convection of its own is reported by the name of its region before anything is solved. It is
+The system is solved directly with sparse Cholesky factorization. Conductivity does not depend on temperature. Parts that share faces are perfectly bonded, unless the surface between them has a [conductance](#joints).
+Parts that share only an edge or a node should be separated by a gap: heat crossing such a contact depends on the mesh and is not reported. A part that touches a [joint](#joints) only along the edge of the joint is separated from both sides.
+A hot and a cold surface cannot share an edge. A part without a prescribed temperature, convection or a joint to a part that has them is reported by the name of its region before anything is solved. It is
 used from Rust or with a [problem file](usage.md) and the program `thermo-fem`. Values that depend on position are available only from Rust.
+
+### Joints
+
+A named surface between two parts can have a [finite conductance](heat-conduction.md#interfaces-with-finite-conductance), steady or transient, constant over the surface. Then the temperature jumps there, and results
+have two values at each of its nodes. Several joints can meet or cross, but not share faces. The heat through each joint is reported. Zero conductance separates the parts.
+
+- In a problem file, a joint must lie between two regions. From Rust, a cut inside one region is possible too, but the heat reported for it has no meaning.
+- Conductance does not depend on temperature, pressure or time. The faces of both parts must match, as everywhere in the mesh.
+- A joint cannot have a heat flux or convection of its own. A prescribed temperature applies to both sides.
+- Temperatures given as functions of position are the same on both sides, so an initial temperature that jumps at a joint cannot be described.
 
 ## Transient heat conduction
 

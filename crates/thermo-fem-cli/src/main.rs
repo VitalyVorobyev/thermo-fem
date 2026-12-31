@@ -12,7 +12,7 @@ use thermo_fem::mesh::Mesh;
 use thermo_fem::thermal::{SteadyConduction, ThermalError, TransientConduction, Value};
 use thermo_fem_io::{
     Field, FieldValues, MshError, NodalRecord, NodalWriter, OutputReport, Problem, ProblemError, Report,
-    read_msh, read_problem, write_collection, write_vtu,
+    nodal_rows, read_msh, read_problem, write_collection, write_vtu,
 };
 
 const USAGE: &str = "\
@@ -93,7 +93,12 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         _ => format!("{}: {error}", problem.mesh.display()),
     })?;
     problem.check_names(&mesh).map_err(|error| format!("{}: {error}", path.display()))?;
-    calculate(&mesh, &problem, &output, csv)
+    let joints: Vec<_> = problem.model.conductances.keys().map(String::as_str).collect();
+    let mesh = mesh.split(&joints).map_err(|error| format!("{}: conductance: {error}", path.display()))?;
+    let rows = csv.then(|| nodal_rows(&mesh)).transpose();
+    let rows =
+        rows.map_err(|error| format!("{}: {error}, or solve without --csv", problem.mesh.display()))?;
+    calculate(&mesh, &problem, &output, rows)
 }
 
 /// Why a load case ended early.
@@ -121,9 +126,16 @@ impl Display for Failure {
 
 /// Solves all load cases and writes temperatures as soon as they are known. A case that fails keeps the results it has, and does
 /// not stop the others.
-fn calculate(mesh: &Mesh, problem: &Problem, output: &Path, csv: bool) -> Result<(), Box<dyn Error>> {
+///
+/// With `rows`, also writes `nodal.csv`.
+fn calculate(
+    mesh: &Mesh,
+    problem: &Problem,
+    output: &Path,
+    rows: Option<Rows<'_>>,
+) -> Result<(), Box<dyn Error>> {
     let no_access = |error: Box<dyn Error>| format!("cannot write to {}: {error}", output.display());
-    let open = || Results::create(output, mesh, problem, csv).map_err(no_access);
+    let open = || Results::create(output, mesh, problem, rows).map_err(no_access);
     let mut failed = 0;
     // At once, because an error of the output can follow.
     let mut check = |name: &str, failure: Option<Failure>| match failure {
@@ -204,11 +216,20 @@ fn vtu_name(case: &str, output: Option<usize>) -> String {
     }
 }
 
+/// Node and region of every row of an output in `nodal.csv`, see [`nodal_rows`].
+type Rows<'a> = Vec<(usize, Option<&'a str>)>;
+
+/// The file `nodal.csv`.
+struct Nodal<'a> {
+    file: NodalWriter,
+    rows: Rows<'a>,
+}
+
 /// Files with the results.
 struct Results<'a> {
     directory: &'a Path,
     mesh: &'a Mesh,
-    nodal: Option<NodalWriter>,
+    nodal: Option<Nodal<'a>>,
     report: Report,
     messages: Vec<String>,
 }
@@ -219,7 +240,7 @@ impl<'a> Results<'a> {
         directory: &'a Path,
         mesh: &'a Mesh,
         problem: &Problem,
-        csv: bool,
+        rows: Option<Rows<'a>>,
     ) -> Result<Self, Box<dyn Error>> {
         std::fs::create_dir_all(directory)?;
         // First, so that no report describes files that are gone.
@@ -240,7 +261,10 @@ impl<'a> Results<'a> {
                 }
             }
         }
-        let nodal = csv.then(|| NodalWriter::create(directory.join("nodal.csv"))).transpose()?;
+        let nodal = match rows {
+            Some(rows) => Some(Nodal { file: NodalWriter::create(directory.join("nodal.csv"))?, rows }),
+            None => None,
+        };
         Ok(Self { directory, mesh, nodal, report, messages: Vec::new() })
     }
 
@@ -258,16 +282,15 @@ impl<'a> Results<'a> {
         };
         let temperature = Field { name: "T", values: FieldValues::Scalar(values) };
         write_vtu(self.directory.join(&file), self.mesh, &[temperature], &[])?;
-        if let Some(nodal) = &mut self.nodal {
-            let nodes = self.mesh.node_tags().iter().zip(self.mesh.nodes()).zip(values);
-            nodal.write(nodes.map(|((&node, &position), &temperature)| NodalRecord {
+        if let Some(Nodal { file, rows }) = &mut self.nodal {
+            file.write(rows.iter().map(|&(node, region)| NodalRecord {
                 time,
-                node,
-                position,
-                temperature: Some(temperature),
+                node: self.mesh.node_tags()[node],
+                position: self.mesh.nodes()[node],
+                temperature: Some(values[node]),
                 displacement: None,
                 case: Some(case.to_owned()),
-                region: None,
+                region: region.map(str::to_owned),
             }))?;
         }
         let [low, high] = [f64::min, f64::max].map(|f| values.iter().copied().reduce(f).unwrap_or(f64::NAN));

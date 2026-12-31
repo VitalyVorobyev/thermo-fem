@@ -223,6 +223,92 @@ fn an_old_report_does_not_outlive_the_start() {
     assert_eq!(std::fs::read_to_string(output.join("link")).expect("own file"), "old");
 }
 
+/// Two parts with a conductance between them, against CalculiX with a thin layer. Limit as in the parity test in `validation`.
+#[test]
+fn a_joint_with_a_conductance_is_solved_and_written() {
+    let output = directory("joint");
+    let problem = format!("{VALIDATION}/cases/pressed_module/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+
+    let read = |path: &Path| thermo_fem_io::read_nodal(path).expect("nodal values");
+    let expected: HashMap<_, _> = read(&Path::new(VALIDATION).join("reference/pressed_module/nodal.csv"))
+        .iter()
+        .map(|r| (r.node, r.temperature.expect("a temperature")))
+        .collect();
+    let found = read(&output.join("nodal.csv"));
+    // Between z = 8 mm and 8.1 mm is the layer. The reference extends over 55.5 K. Nodes of the joint, and only these, have a region.
+    let mut joint = HashMap::new();
+    for r in &found {
+        let in_joint = (r.position[2] - 0.008).abs() < 1e-9 && r.region.is_some();
+        assert_eq!(r.region.is_some(), in_joint, "node {}", r.node);
+        if in_joint {
+            joint.entry(r.node).or_insert_with(Vec::new).push(r.region.clone().unwrap_or_default());
+        }
+        let in_layer = r.position[2] > 0.008 + 1e-9 && r.position[2] < 0.0081 - 1e-9;
+        if !in_layer && r.region.as_deref() != Some("layer") {
+            let difference = r.temperature.expect("a temperature") - expected[&r.node];
+            assert!(difference.abs() <= 1e-3 * 55.5, "node {}: {difference} K", r.node);
+        }
+    }
+    assert!(!joint.is_empty());
+    for (node, mut regions) in joint {
+        regions.sort();
+        assert_eq!(regions, ["base", "layer"], "node {node}");
+    }
+
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let heat = &report["cases"]["operation"]["heat"];
+    // 1e6 W/m³ in 18 x 16 x 10 mm³ and 2e4 W/m² on 16 x 10 mm² flow into the base.
+    let through = heat["conductance"]["seat"].as_f64().expect("a number");
+    assert!((through / -6.08 - 1.0).abs() < 1e-8, "{heat}");
+    assert!(heat["imbalance"].as_f64().is_some_and(|value| value.abs() < 1e-7), "{heat}");
+}
+
+/// Four elements around a line, in the regions a, b, a and b, with joints between them. Both copies of `a` at the line look the same in
+/// `nodal.csv`, but not in the other files.
+#[test]
+fn joints_that_nodal_results_cannot_describe_are_reported_first() {
+    let mut mesh = String::from(
+        "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n$PhysicalNames\n3\n2 1 \"joint\"\n3 2 \"a\"\n3 3 \"b\"\n",
+    );
+    mesh += "$EndPhysicalNames\n$Entities\n0 0 1 2\n1 -1 -1 0 1 1 1 1 1 0\n";
+    mesh += "1 -1 -1 0 1 1 1 1 2 0\n2 -1 -1 0 1 1 1 1 3 0\n$EndEntities\n";
+    mesh +=
+        "$Nodes\n1 6 1 6\n3 1 0 6\n1\n2\n3\n4\n5\n6\n0 0 0\n0 0 1\n1 0 0\n0 1 0\n-1 0 0\n0 -1 0\n$EndNodes\n";
+    mesh += "$Elements\n3 8 1 8\n2 1 2 4\n1 1 2 3\n2 1 2 4\n3 1 2 5\n4 1 2 6\n";
+    mesh += "3 1 4 2\n5 1 3 4 2\n6 1 5 6 2\n3 2 4 2\n7 1 4 5 2\n8 1 6 3 2\n$EndElements\n";
+    let output = directory("ambiguous");
+    std::fs::create_dir_all(&output).expect("own directory");
+    std::fs::write(output.join("mesh.msh"), mesh).expect("own file");
+    let problem = output.join("problem.toml");
+    let text = r#"
+format = 1
+mesh = "mesh.msh"
+[materials.metal]
+conductivity = 10.0
+[regions]
+a = { material = "metal" }
+b = { material = "metal" }
+[conductance]
+joint = 100.0
+[cases.operation]
+temperature = { joint = 300.0 }
+"#;
+    std::fs::write(&problem, text).expect("own file");
+    let [problem, results] = [problem, output.join("results")].map(|path| path.display().to_string());
+    let result = run(&["solve", &problem, "--output", &results, "--csv"]);
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{message}");
+    assert!(message.contains("mesh.msh: node ") && message.contains("without --csv"), "{message}");
+    assert!(!message.contains("cannot write") && !Path::new(&results).exists(), "{message}");
+
+    let result = run(&["solve", &problem, "--output", &results]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(Path::new(&results).join("operation.vtu").exists());
+}
+
 /// Reading only the first lines of the messages, as `head` does, must not cost any results.
 #[test]
 fn results_do_not_depend_on_a_reader_of_the_messages() {
