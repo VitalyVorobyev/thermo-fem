@@ -1,0 +1,113 @@
+# Architecture
+
+## Workspace
+
+| Crate | Responsibility | Must not |
+|---|---|---|
+| `crates/thermo-fem` | Library: mesh, elements, materials, assembly, physics, solvers | Read or write files, print |
+| `crates/thermo-fem-io` | Gmsh `.msh` 4.1, problem manifest, VTU and nodal results; unit and ordering conversion | Contain physics |
+| `crates/thermo-fem-cli` | Thin `thermo-fem` binary over the two | Contain logic worth testing alone |
+| `validation` (unpublished) | Reference cases, benchmarks, CalculiX harness | Be a dependency of the others |
+
+One numerical crate instead of several: elements, assembly and solvers change together, and module visibility is a
+sufficient boundary. Split only when a consumer needs a part alone.
+
+Modules of `thermo-fem`, each depending only on those above it:
+
+```text
+mesh        nodes, element blocks, named regions / surfaces / node sets
+element     shape functions, quadrature, geometry mapping (Tet4, Tet10, Tri3, Tri6)
+material    conductivity, elasticity and expansion tensors with orientation
+assembly    sparsity pattern, parallel assembly, block structure
+constraint  prescribed values, supports, elimination
+linsolve    solver trait, direct and iterative solvers, orderings
+thermal     steady, nonlinear and transient conduction
+elastic     thermo-elastic statics
+recover     fluxes, strains, stresses, reactions
+```
+
+## Data contract
+
+External tools must be able to swap CalculiX and `thermo-fem` without changing downstream code. Conventions:
+`docs/CONVENTIONS.md`.
+
+**Problem** = mesh with named regions, surfaces and node sets, plus:
+- material per region: k (isotropic or orthotropic), ρ, c_p, elasticity (isotropic E, ν or orthotropic), α (same),
+  optional orientation, optional stress-free temperature (default: one global value), element formulation (standard or nearly incompressible);
+- thermal (constant or tabulated in time): prescribed T, flux, volumetric source, convection, radiation to ambient, interface conductance;
+- mechanical: prescribed components of u, pressure, traction, nodal force, gravity, 3-2-1 supports;
+- analysis: thermal, elastic, or both. Thermal is steady or transient (initial temperature, end time, output times). Elastic
+  takes the computed temperature at every output time, a given nodal temperature field, or none;
+- load cases: any number of named cases that differ only in loads and prescribed values, not in which unknowns are prescribed or
+  in film coefficients. They share one matrix and one factorization; with radiation,
+  each case has its own Newton iteration.
+
+**Result** = nodal T and u by mesh tag (nodes duplicated at an interface: by mesh tag and region), optional flux, strain, stress and reactions, and a report with solver, residuals,
+energy or force balance, iteration counts, and the supports used. One result per load case. Named surfaces can be evaluated at any face point with shape functions,
+because optical post-processing needs it (`book/src/optics.md`). Zernike fits and optical formats stay downstream.
+
+**Files.** The manifest is TOML with a format version; unknown keys are errors. Results are a binary VTU with all fields, a
+`report.json`, and optionally `nodal.csv` with the columns of the reference data (`docs/VERIFICATION.md`) plus `case` and
+`region`. These formats may still change before release 0.1; the first implementation settles the details here.
+
+**Linear response.** `thermo-vision` uses the library to reduce an assembly to the motion of mounting faces and the
+temperature of a few points per unit load. It needs the load cases above, the integral of each shape function over a named
+surface (area weights), and for radiating problems the solution of the system linearized at the converged state.
+
+Region and surface names are the only link between mesh and problem. An unknown or unused name is an error.
+
+## Design rules
+
+1. **The mesh is conforming.** Regions share nodes, so perfect bonding needs nothing. An interface with finite
+   conductance is made by duplicating nodes along a named internal surface; by default displacement stays continuous.
+   Non-matching meshes are out of scope.
+2. **Global matrices are symmetric positive definite.** Constraints are eliminated, never penalized or enforced with
+   multipliers. Nearly incompressible regions use the 3D Crouzeix-Raviart element (quadratic plus face and cell bubbles,
+   discontinuous linear pressure), with pressure and cell bubble condensed out. The simpler quadratic / constant-pressure
+   element (B-bar) is unstable in 3D; do not use it (`book/src/incompressibility.md`). One Cholesky or CG path
+   then serves all physics.
+3. **Physics never names a solver.** `linsolve` offers a trait with separate analyse, factorize and solve steps, so
+   time stepping and Newton iterations reuse work. The solver receives a problem description, not a bare matrix: the
+   matrix, a map from each unknown to (entity, component), entity coordinates, near-nullspace vectors (rigid-body modes) and
+   the parents of mid-edge nodes. Orderings and multigrid need these; adding them later would break the API. A block size
+   alone is not enough, because a roller support removes one component of a node. Entities are nodes or faces: the nearly
+   incompressible element has unknowns on faces. Every solve returns a report with the
+   true residual; not converging is an error.
+4. **Thermal strain uses the full quadratic temperature at the four stiffness points** of Tet10. Interpolating linearly from
+   the corners looks more consistent but costs one order of displacement accuracy and biases expansion. Report stress at
+   those points or extrapolated linearly from them, never evaluated directly at nodes. CalculiX `C3D10` does the same;
+   its `C3D10T` uses the linear variant, so never compare with `C3D10T`.
+5. **Supports are checked** geometrically for each connected part before factorizing. Free rigid-body modes are reported by
+   name ("free rotation about x"); a failed factorization is not a reliable test, since rounding can hide a zero pivot. Supports of a free assembly are 3-2-1 so that they add no stress.
+6. **Assembly is parallel and deterministic**: the same input gives bitwise equal matrices for any thread count.
+7. **Invalid input gives a typed error** naming the region, surface or element.
+
+## Linear solvers
+
+Measured with faer 0.24 on Tet10 elasticity, 8 threads of an Apple M4 Pro:
+
+| Model | DoF | Ordering | Factor size | Factorization |
+|---|---|---|---|---|
+| Cube (worst case) | 202k | faer AMD | 4.1 GB | 18.5 s |
+| Cube | 202k | geometric nested dissection | 2.5 GB | 8.8 s |
+| Plate 8:8:1 | 214k | faer AMD | 2.3 GB | 6.8 s |
+| Plate 8:8:1 | 214k | geometric nested dissection | 1.8 GB | 4.2 s |
+| Cube | 971k | geometric nested dissection | 22 GB (predicted) | not feasible on 24 GB |
+
+- **Sparse Cholesky is the default** up to a few hundred thousand DoF. A solve takes about 0.2 s once factorized, which
+  suits transient runs.
+- **Nested dissection from node coordinates** is worth its small size (recursive bisection along the longest axis,
+  smallest separator among a few cuts near the median, passed to faer as a custom permutation). It takes under 0.1 s. Order
+  nodes, then expand to unknowns. Compare with `feral-metis` (pure Rust, MIT) on irregular assemblies before settling.
+- **Decide by predicted factor size**, which the symbolic step gives before numeric work, not by the number of unknowns.
+- **faer details**: supernodes are factorized one after another (only dense kernels are parallel), pivot indices in errors refer
+  to the permuted matrix, and its built-in CG has no iteration limit by default.
+- **CG with block-Jacobi is not a general fallback.** It needed 1200 iterations on the cube and did not converge on the
+  plate within 2100 (relative residual 0.17). Thin bending parts are the main use case, so large elasticity problems
+  need multigrid with rigid-body modes. For conduction, simple preconditioners remain reasonable.
+
+## Dependencies
+
+Pure Rust and permissive licences, enforced by `deny.toml`. `faer` for sparse Cholesky
+(without default features, with `std`, `rayon` and `sparse-linalg`: the default `npy` feature pulls in a C compiler), `rayon` for parallelism, `serde`
+for manifests. Gmsh and CalculiX (both GPL) are separate programs used only to produce reference data.

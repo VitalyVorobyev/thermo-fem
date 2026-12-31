@@ -1,0 +1,30 @@
+** Linear temperature along x, 3-2-1 supports: stress-free expansion.
+** Exact, with g = dT/L and a = expansion coefficient:
+**   T = T0 + g x,  ux = a g (x^2 - y^2 - z^2)/2,  uy = a g x y,  uz = a g x z
+*INCLUDE, INPUT=mesh.inp
+*MATERIAL, NAME=ALU
+*ELASTIC
+70.E9, 0.33
+*EXPANSION, ZERO=293.15
+23.E-6
+*CONDUCTIVITY
+167.
+*SOLID SECTION, ELSET=body, MATERIAL=ALU
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+Nall, 293.15
+*STEP
+*UNCOUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE
+*BOUNDARY
+cold, 11, 11, 293.15
+p_origin, 1, 3, 0.
+p_y, 1, 1, -9.2E-7
+p_y, 3, 3, 0.
+p_z, 1, 1, -9.2E-7
+** Inward flux k g drives the hot face.
+*DFLUX
+@FACES hot, S{n}, 33400.
+*NODE OUTPUT
+NT, U
+*ELEMENT OUTPUT
+S
+*END STEP

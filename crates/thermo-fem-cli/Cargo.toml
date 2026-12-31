@@ -1,0 +1,19 @@
+[package]
+name = "thermo-fem-cli"
+description = "Command-line interface for thermo-fem"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+keywords.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "thermo-fem"
+path = "src/main.rs"
+doc = false # same name as the library, whose documentation it would overwrite

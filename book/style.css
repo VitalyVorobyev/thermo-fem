@@ -1,0 +1,5 @@
+/* Let wide equations scroll instead of widening the page. */
+.katex-display { overflow-x: auto; overflow-y: hidden; padding: 0.2em 0; }
+
+/* Bibliography: separate entries with a hanging indent. */
+.csl-entry { margin: 0 0 0.6em 0; padding-left: 1.5em; text-indent: -1.5em; }

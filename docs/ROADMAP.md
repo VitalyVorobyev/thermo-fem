@@ -1,0 +1,116 @@
+# Roadmap
+
+Milestones run in order. Each is done when every gate item is checked **with its measured value**. Error measures and
+default tolerances: `docs/VERIFICATION.md`. Benchmark definitions: `book/src/benchmarks.md`.
+
+Every milestone also delivers: an updated book chapter and capabilities page, typed errors for invalid input, and API
+documentation.
+
+## 1. Mesh, elements, file formats
+
+Mesh with named regions, surfaces and node sets; Tet4, Tet10, Tri3, Tri6; quadrature; `.msh` 4.1 reader (ASCII and
+binary); VTU writer; nodal result format.
+
+Design notes: check whether `mshio` handles current files before writing a parser (last released 2020, old `nom`).
+
+- [ ] Quadrature integrates every monomial up to its stated degree; all weights positive
+- [ ] Volume, surface areas and outward normals exact on a straight-sided mesh; curved Tet10 sphere volume converges
+- [ ] Shape functions: partition of unity, nodal interpolation, gradients against finite differences
+- [ ] Tet10 node order: `.msh` of `free_gradient_block` agrees with node coordinates; swapped order is caught by a test
+- [ ] VTU read back by `meshio` (in the pixi environment) with correct Tet10 geometry
+- [ ] Malformed files give errors naming the line or section, never a panic
+
+## 2. Steady heat conduction
+
+Parallel assembly, constraint elimination, solver trait with faer Cholesky, isotropic and orthotropic conductivity,
+prescribed temperature, flux, volumetric source, convection, energy balance report. Several load cases per problem. Problem
+manifest and CLI `solve`.
+
+- [ ] Patch test on a distorted mesh, Tet4 and Tet10
+- [ ] Manufactured solution with rotated orthotropic k: L2 order 2 (Tet4) and 3 (Tet10)
+- [ ] NAFEMS T4 as an extruded slab, graded towards the corner: within 0.5 % of the exact 18.254 °C
+- [ ] Two-material block with source and convection: CalculiX parity 1e-4
+- [ ] Global heat balance closes to 1e-9 of the total flux
+- [ ] Same matrix bit for bit with 1 and 8 threads
+- [ ] Several load cases use one factorization; superposition of cases holds to solver precision
+
+## 3. Transient heat conduction
+
+Consistent capacity matrix, TR-BDF2 (default) and backward Euler, one factorization per step size, error control on a
+factor-of-two step ladder, time-dependent boundary values, output times. Reasons: `book/src/time-integration.md`.
+
+- [ ] Temporal order 2 (TR-BDF2) and 1 (backward Euler) on a manufactured solution
+- [ ] NAFEMS T3 within 0.5 % of the exact 36.603 °C
+- [ ] Step change in boundary temperature: no growing or persistent oscillation
+- [ ] Warm-up curve of a multi-material part: CalculiX parity 1e-3 at every output time, both converged in time
+
+## 4. Interface conductance and radiation
+
+Zero-thickness interface elements on duplicated nodes of a named internal surface; radiation to ambient; Newton
+iteration with convergence report; both steady and transient. Linear response at the converged state, per unit load.
+
+- [ ] Two-layer wall with conductance: exact temperature jump
+- [ ] Two-layer wall exact to 1e-8 for h_c ℓ / k from 1e-3 to 1e6 (ℓ: element size); zero conductance insulates
+- [ ] NAFEMS T2 within 0.01 K of the exact 927.008 K
+- [ ] Newton converges quadratically on a radiating block; heat balance closes
+- [ ] Radiation: CalculiX parity 1e-4. Interface: within 1e-3 of a CalculiX model with a thin layer of conductivity h_c t,
+      a different discretization of the same joint
+- [ ] Linear response of a radiating problem agrees with finite differences of the nonlinear solution
+
+## 5. Thermo-elasticity and supports
+
+Isotropic and orthotropic elasticity with orientation, thermal strain, pressure, traction, nodal force, gravity,
+prescribed displacements also along arbitrary directions, 3-2-1 supports, rigid-body-mode detection, reactions, evaluation
+of T and u at points of a named surface, area weights of a surface, supports listed in the result. Interfaces of milestone 4 carry
+displacement continuity.
+
+- [ ] Constant-strain patch test on a distorted mesh; six rigid-body modes give zero force
+- [ ] `free_gradient_block`: exact displacement, stress below 1e-8 of `E α ΔT`
+- [ ] Manufactured solution: displacement L2 order 3 (Tet10)
+- [ ] Slender cantilever: Tet10 within 1 % of beam theory; Tet4 locking shown for comparison
+- [ ] Bimetallic strip, equal Poisson ratios: mid-length curvature within 0.5 % of Timoshenko's formula (not tip
+      deflection, which includes end effects); with suppressed lateral strain, larger by the factor 1 + ν
+- [ ] Hollow cylinder with radial conduction, solved end to end: hoop stress against the exact solution
+- [ ] NAFEMS LE10 (−5.38 MPa, within 3 %) and LE11 (−105 MPa, within 2 %)
+- [ ] Orthotropic board and a housing-like part: CalculiX parity 1e-4
+- [ ] Each missing support is reported as the right free motion
+- [ ] Area weights sum to the surface area; the rigid motion fitted to a warped face differs by less
+      than 1 % between a uniform and a graded mesh
+
+## 6. Nearly incompressible bonds and stress recovery
+
+Crouzeix-Raviart element selectable per region: face bubbles are global unknowns, so elements touching the region carry them
+on shared faces; pressure and cell bubble are condensed. Material input also as (E, bulk modulus), because a rounded ν changes
+the answer. Nodal stress recovery per material region.
+
+- [ ] No spurious pressure modes, including on the eight-tetrahedra counterexample to the constant-pressure element
+- [ ] Pressurized thick cylinder, ν = 0.3 to 0.4999: error independent of ν; standard Tet10 shown for comparison
+- [ ] Global matrix stays symmetric positive definite
+- [ ] Thin bonded layer (width 10 x thickness, one element layer): apparent stiffness within 7 % of the converged value at
+      ν = 0.499; standard Tet10 is 3.4 times too stiff there
+- [ ] Recovered stress converges faster than raw stress on a smooth manufactured solution
+
+## 7. Performance and release 0.1
+
+Nested dissection ordering, preconditioned CG for conduction, benchmarks, examples, API audit (`rust-api-revision`,
+`rust-workspace-review`), embedding guide.
+
+- [ ] 200k DoF Tet10 elasticity from mesh to result in under 15 s and 4 GB on an Apple M4 Pro
+- [ ] Assembly speed-up at least 5 on 8 threads
+- [ ] Ordering fill within 10 % of the figures in `docs/ARCHITECTURE.md`
+- [ ] Repeated right-hand sides reuse the factorization
+- [ ] API review findings resolved; crates ready to publish (publishing itself needs the owner)
+
+## 8. Multigrid for a million unknowns
+
+Smoothed aggregation with rigid-body modes as a CG preconditioner, block matrices, a two-level step from quadratic to
+linear elements.
+
+- [ ] 1M DoF elasticity within 16 GB
+- [ ] Iteration count grows by less than 1.5 times from 100k to 1M DoF
+- [ ] Converges on the thin plate where block-Jacobi CG fails
+
+## Later candidates
+
+Temperature-dependent properties, enclosure radiation with view factors, inertia relief, Python bindings, WASM demo,
+non-matching interfaces.

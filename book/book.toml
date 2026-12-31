@@ -1,0 +1,26 @@
+[book]
+title = "thermo-fem"
+description = "Theory, algorithms and verification of the thermo-fem finite element library"
+authors = ["Vitaly Vorobyev"]
+language = "en"
+src = "src"
+
+[build]
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/VitalyVorobyev/thermo-fem"
+edit-url-template = "https://github.com/VitalyVorobyev/thermo-fem/edit/main/book/{path}"
+site-url = "/thermo-fem/"
+additional-css = ["style.css"]
+
+[preprocessor.katex]
+after = ["links"]
+
+[preprocessor.bib]
+bibliography = "references.bib"
+title = "Bibliography"
+render-bib = "cited"
+backend = "csl"
+csl-style = "chicago-author-date"
+before = ["katex"]

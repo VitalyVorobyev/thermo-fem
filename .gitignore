@@ -1,0 +1,9 @@
+/target
+/.tools
+/book/book
+/validation/.pixi
+/validation/out
+.DS_Store
+.claude/settings.local.json
+.claude/worktrees
+__pycache__/

@@ -1,0 +1,14 @@
+[package]
+name = "thermo-fem-io"
+description = "Mesh, problem and result file formats for thermo-fem"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+keywords.workspace = true
+publish = false
+
+[lints]
+workspace = true
