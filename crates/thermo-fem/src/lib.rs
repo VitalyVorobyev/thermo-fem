@@ -9,3 +9,4 @@ pub mod element;
 pub mod linsolve;
 pub mod material;
 pub mod mesh;
+pub mod thermal;

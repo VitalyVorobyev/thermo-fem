@@ -6,7 +6,7 @@ around and the reasons for choosing them; a method is available only if it appea
 | Area | Available |
 |---|---|
 | Mesh input | Gmsh `.msh` 4.1, ASCII and binary, see [below](#mesh-files) |
-| Heat conduction | None yet |
+| Heat conduction | Steady, linear: see [below](#steady-heat-conduction) |
 | Thermo-elasticity | None yet |
 | Result output | VTU files with node and element fields; nodal values as CSV, see [below](#result-files) |
 
@@ -33,6 +33,17 @@ Reported with their line, tag or name are:
 
 Two parts that touch or overlap without any common node positions are *not* detected and stay unconnected.
 
+## Steady heat conduction
+
+- Isotropic or orthotropic conductivity per region, orthotropic with any orientation of the material axes.
+- Prescribed temperature on surfaces and node sets, heat flux and convection on surfaces, heat sources in regions. Values may depend on position.
+- Any number of load cases that differ in their values share one factorization of the matrix.
+- Every result reports the heat flow of each named surface and region, whose sum shows how well the balance closes.
+
+The system is solved directly with sparse Cholesky factorization. Conductivity does not depend on temperature, and parts that share nodes are perfectly bonded.
+A part that touches no known temperature is reported by the name of its region before anything is solved. The library is used from Rust; a
+command line program does not exist yet.
+
 ## Result files
 
 **VTU** files hold the mesh and any number of scalar and vector fields in double precision, for ParaView and other programs based on VTK.
@@ -49,6 +60,10 @@ a [freely expanding block](benchmarks.md#freely-expanding-block).
 
 Volumes, surface areas and normals of generated and Gmsh meshes agree with exact geometry to rounding error. On a ball with curved
 quadratic elements, volume and area converge with the fourth power of the element size, as theory predicts.
+
+Steady conduction reproduces linear and quadratic temperature fields on distorted meshes to rounding error. With smooth solutions, the error
+decreases with the second (Tet4) and third (Tet10) power of the element size. The [NAFEMS case T4](benchmarks.md#thermal-nafems-cases) and a
+[comparison with CalculiX](benchmarks.md#two-bonded-materials-with-a-heat-source) are described with the benchmarks.
 
 VTU files are read back with [meshio](https://github.com/nschloe/meshio), which must return the same coordinates, elements and fields bit for bit.
 

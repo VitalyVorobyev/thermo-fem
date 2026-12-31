@@ -5,7 +5,7 @@
 //! surface triangle is a face of an element. Indices are zero-based; the tags of the mesh file are
 //! kept for output.
 //!
-//! Parts are connected only through shared nodes. Coincident nodes that are not shared are an error; parts
+//! Parts are connected by the nodes of common faces. Coincident nodes that are not shared are an error; parts
 //! that are meant to be separate need a real gap. Parts that touch or overlap without any coincident
 //! nodes are not recognized and stay unconnected.
 

@@ -3,6 +3,7 @@
 //! Case inputs live in `cases/`, committed reference data in `reference/`.
 
 pub mod meshes;
+pub mod quadrature;
 
 use std::path::{Path, PathBuf};
 
