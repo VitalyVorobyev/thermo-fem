@@ -48,18 +48,51 @@ source = { board = 6e5 }        # W/m³
 | `ambient` | Ambient temperature for every surface in `convection` |
 | `flux` | Heat flux through surfaces, positive into the body |
 | `source` | Heat released per volume of a region |
+| `transient` | Time axis, see [below](#transient-problems). Without it, the problem is steady |
 
 Temperatures are numbers in kelvin or texts with a unit, such as `"15 °C"`, `"15 degC"` or `"288.15 K"`. All other values are in SI units.
 
 Regions, surfaces and node sets are the physical groups of the [mesh](capabilities.md#mesh-files). Surfaces without a condition are insulated, but they must
 be listed in `unused`. A misspelt name or a forgotten condition is therefore an error, not a wrong result.
 
+### Transient problems
+
+A problem with the section `[transient]` is integrated in time. It needs the density and specific heat of every material. This shows only what is added to a steady problem:
+
+```toml
+[transient]
+initial = "20 °C"                       # of the whole body
+output_times = [60.0, 600.0, 3600.0]    # s
+tolerance = 0.01                        # K
+
+[materials.board]
+conductivity = [20.0, 5.0, 0.4]
+density = 1850.0                        # kg/m³
+specific_heat = 1000.0                  # J/(kg K)
+
+[cases.warmup]
+source = { board = [[0.0, 0.0], [30.0, 6e5], [900.0, 6e5], [900.0, 2e5]] }
+```
+
+| Entry | Meaning |
+|---|---|
+| `initial` | Temperature at time 0. Prescribed temperatures replace it at once |
+| `output_times` | Times of the results, ascending. The first one can be 0, the last one ends the calculation |
+| `tolerance` | Largest estimated error of one time step. The [steps](time-integration.md#step-size) follow from it. The errors of many steps add up, so repeat the calculation with a smaller value to judge the result |
+
+Prescribed and ambient temperatures, fluxes and sources can be a list of pairs of time and value. Between the pairs the value is linear, before the first and after the last pair it is constant.
+Two pairs with the same time make a jump. In the example, the power rises for 30 s, and drops to a third at 900 s.
+
 ## Results
 
 | File | Content |
 |---|---|
-| `<case>.vtu` | Mesh and temperature `T` in K, for ParaView |
-| `report.json` | Per case: lowest and highest temperature, net heat in W into the body through each surface and from each region, and the accuracy of the solution |
-| `nodal.csv` | Temperature at every node, all cases in one file. The time of a steady solution is 0 |
+| `<case>.vtu` | Steady: mesh and temperature `T` in K, for ParaView |
+| `<case>-0001.vtu`, … | Transient: the same for each output time |
+| `<case>.pvd` | Transient: list of these files with their times. Open it in ParaView to see all of them as an animation |
+| `report.json` | Per case: lowest and highest temperature, heat into the body through each surface and from each region, and the accuracy of the solution. Transient: these values for each output time, and the number of steps |
+| `nodal.csv` | Temperature at every node, all cases and output times in one file. The time of a steady solution is 0 |
+
+Heat is in W for a steady problem. For a transient one it is the heat in J since time 0, and `stored` is the part that remained in the body.
 
 Existing files of the same name are replaced. If anything goes wrong, the program prints the reason and ends with exit code 1.

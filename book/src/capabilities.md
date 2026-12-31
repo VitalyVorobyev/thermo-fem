@@ -8,7 +8,7 @@ around and the reasons for choosing them; a method is available only if it appea
 | Mesh input | Gmsh `.msh` 4.1, ASCII and binary, see [below](#mesh-files) |
 | Heat conduction | Linear, [steady](#steady-heat-conduction) or [transient](#transient-heat-conduction) |
 | Thermo-elasticity | None yet |
-| Result output | VTU files with node and element fields; nodal values as CSV, see [below](#result-files) |
+| Result output | VTU files with node and element fields; nodal values as CSV; collections of output times for ParaView, see [below](#result-files) |
 
 The library is in early development and has no stable release. Its interface will change.
 
@@ -48,19 +48,19 @@ used from Rust or with a [problem file](usage.md) and the program `thermo-fem`. 
 
 ## Transient heat conduction
 
-From Rust, not yet with a problem file. Everything said about steady conduction applies, and in addition:
+Used from Rust or with a [problem file](usage.md#transient-problems). Everything said about steady conduction applies, and in addition:
 
-- Heat capacity per region. The initial temperature may depend on position.
-- Loads, ambient and prescribed temperatures may depend on time, as tables or functions. Film coefficients are constant.
+- Heat capacity per region. The initial temperature may depend on position, from Rust only.
+- Loads, ambient and prescribed temperatures may depend on time, as tables or, from Rust, functions. Film coefficients are constant.
 - Integration with [TR-BDF2](time-integration.md#tr-bdf2-for-the-heat-equation) and automatic [step sizes](time-integration.md#step-size), which keep the estimated error of each step below a
   tolerance in kelvin and meet given output times exactly. The errors of many steps add up: repeat the calculation with a smaller tolerance to judge the result.
   Short pulses must be given as tables or lie between ends of intervals, otherwise steps can pass over them.
-- Alternatively TR-BDF2 or backward Euler with step sizes you choose for each part of the time axis.
+- Alternatively, from Rust only, TR-BDF2 or backward Euler with step sizes you choose for each part of the time axis.
 - Each result reports the heat that entered the body through each surface and from each region since the start, and the heat stored. Their difference
   shows the influence of rounding.
 - A part may be fully insulated.
 
-Loads may jump where two parts of the time axis meet. Automatic steps are short after a jump. If you choose the steps, take several per time constant of the body: with TR-BDF2, much
+Loads may jump where two parts of the time axis meet; in a problem file, jumps are found in the tables. Automatic steps are short after a jump. If you choose the steps, take several per time constant of the body: with TR-BDF2, much
 [longer steps overshoot](time-integration.md#long-steps-after-a-sudden-change) by 20 % to 30 % of the jump in unfavourable cases before the solution settles. Very short steps can cause
 [small overshoots](time-integration.md#steps-can-also-be-too-small) next to a surface whose temperature jumps.
 
@@ -68,6 +68,8 @@ Loads may jump where two parts of the time axis meet. Automatic steps are short 
 
 **VTU** files hold the mesh and any number of scalar and vector fields in double precision, for ParaView and other programs based on VTK.
 They also contain the tags of the mesh file (`node`, `element`) and the number of each element's region (`region`, counted from 0).
+
+**PVD** files list the VTU files of a transient calculation with their times, so that ParaView opens them as one animation.
 
 **CSV** files with one row per node serve to compare results between programs. The columns are
 `time,node,x,y,z,T,ux,uy,uz,case,region`, in SI units with absolute temperatures. `node` is the tag in the mesh file, and values that were not

@@ -57,6 +57,66 @@ fn a_problem_is_solved_and_written() {
     assert!(number(&case["backward_error"]) < 1e-14);
 }
 
+/// The warm-up of an assembly from its problem file, against CalculiX on the same mesh. Limits as in the parity test in
+/// `validation`: fractions of the temperature range at each time.
+#[test]
+fn a_transient_problem_is_solved_and_written() {
+    let output = directory("transient");
+    let problem = format!("{VALIDATION}/cases/warmup_assembly/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+
+    let read = |path: &Path| thermo_fem_io::read_nodal(path).expect("nodal values");
+    let expected = read(&Path::new(VALIDATION).join("reference/warmup_assembly/nodal.csv"));
+    let found: HashMap<_, _> = read(&output.join("nodal.csv"))
+        .iter()
+        .map(|r| ((r.time.to_bits(), r.node), r.temperature.expect("a temperature")))
+        .collect();
+    assert_eq!(found.len(), expected.len());
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let case = &report["cases"]["warmup"];
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    assert!(number(&case["steps"]["accepted"]) >= 7.0, "{case}");
+    let outputs = case["outputs"].as_array().expect("outputs");
+    let collection = std::fs::read_to_string(output.join("warmup.pvd")).expect("a collection");
+
+    let times = [5.0, 20.0, 60.0, 200.0, 600.0, 800.0, 2400.0];
+    assert_eq!(outputs.len(), times.len());
+    for (i, time) in times.into_iter().enumerate() {
+        let expected: Vec<_> = expected.iter().filter(|r| r.time == time).collect();
+        let values = expected.iter().map(|r| r.temperature.expect("a temperature"));
+        let [low, high] = [values.clone().fold(f64::MAX, f64::min), values.fold(f64::MIN, f64::max)];
+        let limit = if time == 5.0 { 1e-3 } else { 1e-4 } * (high - low);
+        for r in &expected {
+            let difference = found[&(time.to_bits(), r.node)] - r.temperature.expect("a temperature");
+            assert!(difference.abs() <= limit, "{time} s, node {}: {difference} K", r.node);
+        }
+
+        let output_report = &outputs[i];
+        assert_eq!(number(&output_report["time"]), time);
+        assert!((number(&output_report["temperature"]["maximum"]) - high).abs() <= limit);
+        // Heat since time 0: 1e7 and later 3e6 W/m³ in 14 x 18 x 4 mm³, 5000 W/m² on 30 x 24 mm² after the ramp of 60 s.
+        let source = 1.008e-6 * (1e7 * time.min(600.0) + 3e6 * (time - 600.0).max(0.0));
+        let flux = 3.6 * if time < 60.0 { time * time / 120.0 } else { time - 30.0 };
+        let heat = &output_report["heat"];
+        assert!((number(&heat["source"]["module"]) / source - 1.0).abs() < 1e-9, "{heat}");
+        assert!((number(&heat["flux"]["lit"]) / flux - 1.0).abs() < 1e-9, "{heat}");
+        let entered =
+            source + flux + number(&heat["convection"]["mount"]) + number(&heat["convection"]["air"]);
+        assert!(
+            (entered - number(&output_report["stored"])).abs() < 1e-9 * (source + flux),
+            "{output_report}"
+        );
+        assert!(number(&heat["imbalance"]).abs() < 1e-9 * (source + flux), "{heat}");
+
+        let file = format!("warmup-{:04}.vtu", i + 1);
+        assert!(output.join(&file).exists(), "{file}");
+        assert!(collection.contains(&format!("timestep=\"{time:?}\" file=\"{file}\"")), "{collection}");
+    }
+    assert!(!output.join("warmup.vtu").exists());
+}
+
 /// Reading only the first lines of the messages, as `head` does, must not cost any results.
 #[test]
 fn results_do_not_depend_on_a_reader_of_the_messages() {

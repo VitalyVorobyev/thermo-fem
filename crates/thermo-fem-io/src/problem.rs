@@ -26,6 +26,24 @@
 //! source = { board = 6e5 }        # W/m³
 //! ```
 //!
+//! A transient problem has a section for the time axis and heat capacities, and its loads may be lists of pairs of time
+//! and value, linear in between. Two pairs with the same time make a jump:
+//!
+//! ```toml
+//! [transient]
+//! initial = "20 °C"
+//! output_times = [60.0, 600.0]    # s; the calculation ends at the last one
+//! tolerance = 0.01                # K, for the error of one time step
+//!
+//! [materials.aluminium]
+//! conductivity = 167.0
+//! density = 2700.0                # kg/m³
+//! specific_heat = 900.0           # J/(kg K)
+//!
+//! [cases.warmup]
+//! source = { board = [[0.0, 0.0], [30.0, 6e5], [300.0, 6e5], [300.0, 0.0]] }
+//! ```
+//!
 //! Every case prescribes temperatures for the same names, because all cases share one matrix. Every region,
 //! surface and node set of the mesh is used or listed in `unused`, so that a misspelt name or a forgotten condition
 //! cannot go unnoticed; surfaces without a condition are insulated.
@@ -48,7 +66,63 @@ pub struct Problem {
     /// Conductivities, film coefficients and prescribed names.
     pub model: ConductionModel,
     /// Load cases by name, in alphabetical order. There is at least one.
-    pub cases: Vec<(String, ThermalLoads<'static>)>,
+    pub cases: Vec<(String, LoadCase)>,
+    /// Time axis and heat capacities of a transient problem, None for a steady one.
+    pub transient: Option<Transient>,
+}
+
+/// Loads and prescribed values of one case. Keys are names in the mesh.
+#[derive(Debug, Clone, Default)]
+pub struct LoadCase {
+    /// Prescribed temperatures in K.
+    pub temperatures: BTreeMap<String, Course>,
+    /// Ambient temperatures in K.
+    pub ambient: BTreeMap<String, Course>,
+    /// Heat fluxes in W/m² into the body.
+    pub fluxes: BTreeMap<String, Course>,
+    /// Heat sources in W/m³.
+    pub sources: BTreeMap<String, Course>,
+}
+
+/// Course of a load in time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Course {
+    /// The same at all times.
+    Constant(f64),
+    /// Pairs of time in s and value, as in [`Value::Table`]. Only in transient problems.
+    Table(Vec<(f64, f64)>),
+}
+
+/// What a transient problem has in addition to a steady one.
+#[derive(Debug, Clone)]
+pub struct Transient {
+    /// Heat capacity per volume in J/(m³ K) of every region.
+    pub capacities: BTreeMap<String, f64>,
+    /// Temperature in K of the whole body at time 0.
+    pub initial: f64,
+    /// Times of the results in s, ascending. The first one can be 0, the last one ends the calculation.
+    pub output_times: Vec<f64>,
+    /// Largest estimated error in K of one time step.
+    pub tolerance: f64,
+}
+
+impl LoadCase {
+    /// The loads in the form of the solver.
+    pub fn loads(&self) -> ThermalLoads<'_> {
+        fn values(courses: &BTreeMap<String, Course>) -> BTreeMap<String, Value<'_>> {
+            let value = |course| match course {
+                &Course::Constant(value) => Value::Uniform(value),
+                Course::Table(pairs) => Value::Table(pairs),
+            };
+            courses.iter().map(|(name, course)| (name.clone(), value(course))).collect()
+        }
+        ThermalLoads {
+            temperatures: values(&self.temperatures),
+            ambient: values(&self.ambient),
+            fluxes: values(&self.fluxes),
+            sources: values(&self.sources),
+        }
+    }
 }
 
 /// A problem file cannot be used.
@@ -127,13 +201,24 @@ struct File {
     regions: BTreeMap<String, RegionEntry>,
     #[serde(default)]
     convection: BTreeMap<String, f64>,
+    transient: Option<TransientEntry>,
     cases: BTreeMap<String, Case>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransientEntry {
+    initial: Temperature,
+    output_times: Vec<f64>,
+    tolerance: f64,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Material {
     conductivity: PrincipalValues,
+    density: Option<f64>,
+    specific_heat: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -155,13 +240,13 @@ struct RegionEntry {
 #[serde(deny_unknown_fields)]
 struct Case {
     #[serde(default)]
-    temperature: BTreeMap<String, Temperature>,
+    temperature: BTreeMap<String, TemperatureCourse>,
     #[serde(default)]
-    ambient: BTreeMap<String, Temperature>,
+    ambient: BTreeMap<String, TemperatureCourse>,
     #[serde(default)]
-    flux: BTreeMap<String, f64>,
+    flux: BTreeMap<String, NumberCourse>,
     #[serde(default)]
-    source: BTreeMap<String, f64>,
+    source: BTreeMap<String, NumberCourse>,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +254,26 @@ struct Case {
 enum Temperature {
     Kelvin(f64),
     WithUnit(String),
+}
+
+// The pairs are lists, because the TOML reader would drop surplus entries of a tuple without an error.
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected a number in K or a text such as \"20 °C\", or a list of pairs [time, temperature]"
+)]
+enum TemperatureCourse {
+    Constant(Temperature),
+    /// Times are read like temperatures.
+    Table(Vec<Vec<Temperature>>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "expected a number or a list of pairs [time, value]")]
+enum NumberCourse {
+    Constant(f64),
+    Table(Vec<Vec<f64>>),
 }
 
 /// Reads a problem file.
@@ -204,13 +309,27 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
     {
         return Err(invalid(format!("materials.{name}"), "no region has this material"));
     }
+    for (name, material) in &file.materials {
+        for (key, value) in [("density", material.density), ("specific_heat", material.specific_heat)] {
+            let at = || format!("materials.{name}.{key}");
+            match value {
+                Some(value) if !(value > 0.0 && value.is_finite()) => {
+                    return Err(invalid(at(), format!("must be positive and finite, not {value}")));
+                }
+                None if file.transient.is_some() => {
+                    return Err(invalid(at(), "missing, but needed for a transient problem"));
+                }
+                _ => {}
+            }
+        }
+    }
     for (name, &value) in &file.convection {
         if !(value > 0.0 && value.is_finite()) {
             let problem = format!("a film coefficient must be positive and finite, not {value}");
             return Err(invalid(format!("convection.{name}"), problem));
         }
     }
-    model.film_coefficients = file.convection;
+    model.film_coefficients = file.convection.clone();
 
     let Some((first_name, first)) = file.cases.first_key_value() else {
         return Err(invalid("cases", "there is no load case"));
@@ -242,16 +361,18 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
         if let Some(region) = case.source.keys().find(|r| !file.regions.contains_key(*r)) {
             return Err(invalid(format!("{at}.source.{region}"), "there is no such region in `regions`"));
         }
-        let loads = ThermalLoads {
-            temperatures: temperatures(&format!("{at}.temperature"), &case.temperature)?,
-            ambient: temperatures(&format!("{at}.ambient"), &case.ambient)?,
-            fluxes: finite(&format!("{at}.flux"), &case.flux)?,
-            sources: finite(&format!("{at}.source"), &case.source)?,
+        let is_steady = file.transient.is_none();
+        let case = LoadCase {
+            temperatures: courses(&format!("{at}.temperature"), &case.temperature, is_steady)?,
+            ambient: courses(&format!("{at}.ambient"), &case.ambient, is_steady)?,
+            fluxes: courses(&format!("{at}.flux"), &case.flux, is_steady)?,
+            sources: courses(&format!("{at}.source"), &case.source, is_steady)?,
         };
-        cases.push((name.clone(), loads));
+        cases.push((name.clone(), case));
     }
+    let transient = file.transient.as_ref().map(|entry| transient(entry, &file)).transpose()?;
 
-    let problem = Problem { mesh: file.mesh, unused: file.unused, model, cases };
+    let problem = Problem { mesh: file.mesh, unused: file.unused, model, cases, transient };
     let used = problem.used_groups();
     if let Some(name) = problem.unused.iter().find(|name| used.contains_key(name.as_str())) {
         return Err(invalid("unused", format!("`{name}` is used in {}", used[name.as_str()])));
@@ -343,24 +464,116 @@ fn conductivity(name: &str, region: &RegionEntry, material: &Material) -> Result
     .map_err(|error| invalid(format!("materials.{}.conductivity", region.material), error.to_string()))
 }
 
-fn temperatures(
-    at: &str,
-    values: &BTreeMap<String, Temperature>,
-) -> Result<BTreeMap<String, Value<'static>>, ProblemError> {
-    let convert = |(name, temperature): (&String, &Temperature)| {
-        let kelvin = match temperature {
+fn transient(entry: &TransientEntry, file: &File) -> Result<Transient, ProblemError> {
+    let error = |key: &str, problem: String| invalid(format!("transient.{key}"), problem);
+    let initial = entry.initial.kelvin().map_err(|problem| error("initial", problem))?;
+    let times = &entry.output_times;
+    let is_ascending = times.windows(2).all(|pair| pair[0] < pair[1]);
+    let is_valid = times.first().is_some_and(|&first| first >= 0.0)
+        && times.last().is_some_and(|&last| last > 0.0 && last.is_finite());
+    if !(is_ascending && is_valid) {
+        return Err(error("output_times", "expected ascending times from 0 on, the last one after 0".into()));
+    }
+    if !(entry.tolerance > 0.0 && entry.tolerance.is_finite()) {
+        return Err(error("tolerance", format!("must be positive and finite, not {}", entry.tolerance)));
+    }
+    let capacity = |region: &RegionEntry| {
+        let material = file.materials.get(&region.material)?;
+        Some(material.density? * material.specific_heat?)
+    };
+    let capacities = file.regions.iter().filter_map(|(name, region)| Some((name.clone(), capacity(region)?)));
+    Ok(Transient {
+        capacities: capacities.collect(),
+        initial,
+        output_times: times.clone(),
+        tolerance: entry.tolerance,
+    })
+}
+
+impl Temperature {
+    /// Absolute temperature in K, or what is wrong.
+    fn kelvin(&self) -> Result<f64, String> {
+        let kelvin = match self {
             Temperature::Kelvin(value) => Some(*value),
             Temperature::WithUnit(text) => parse_temperature(text),
         };
         match kelvin {
-            None => Err(invalid(format!("{at}.{name}"), "expected a number followed by `°C`, `degC` or `K`")),
-            Some(value) if value > 0.0 && value.is_finite() => Ok((name.clone(), Value::Uniform(value))),
-            Some(value) => {
-                Err(invalid(format!("{at}.{name}"), format!("{value} K is not an absolute temperature")))
-            }
+            None => Err("expected a number followed by `°C`, `degC` or `K`".into()),
+            Some(value) if value > 0.0 && value.is_finite() => Ok(value),
+            Some(value) => Err(format!("{value} K is not an absolute temperature")),
+        }
+    }
+}
+
+/// Entry of a load in the file, as a constant or as pairs of time and value.
+trait CourseEntry {
+    fn read(&self) -> Result<Course, String>;
+}
+
+impl CourseEntry for TemperatureCourse {
+    fn read(&self) -> Result<Course, String> {
+        let pairs = match self {
+            Self::Constant(value) => return value.kelvin().map(Course::Constant),
+            Self::Table(pairs) => pairs,
+        };
+        let pair = |pair: &Vec<Temperature>| match &pair[..] {
+            [Temperature::Kelvin(time), value] => Ok((*time, value.kelvin()?)),
+            _ => Err("expected pairs of a time in s and a temperature".into()),
+        };
+        table(pairs.iter().map(pair).collect::<Result<_, String>>()?)
+    }
+}
+
+impl CourseEntry for NumberCourse {
+    fn read(&self) -> Result<Course, String> {
+        let finite = |value: f64| {
+            if value.is_finite() { Ok(value) } else { Err(format!("{value} is not a finite number")) }
+        };
+        let pairs = match self {
+            Self::Constant(value) => return finite(*value).map(Course::Constant),
+            Self::Table(pairs) => pairs,
+        };
+        let pair = |pair: &Vec<f64>| match pair[..] {
+            [time, value] => Ok((time, finite(value)?)),
+            _ => Err("expected pairs of a time in s and a value".into()),
+        };
+        table(pairs.iter().map(pair).collect::<Result<_, String>>()?)
+    }
+}
+
+/// Checks the times here and not only in the solver, which would find an error in the last load case after solving the others.
+fn table(pairs: Vec<(f64, f64)>) -> Result<Course, String> {
+    if pairs.is_empty() {
+        return Err("the list is empty".into());
+    }
+    if let Some((time, _)) = pairs.iter().find(|(time, _)| !time.is_finite()) {
+        return Err(format!("the time {time} is not a finite number"));
+    }
+    if let Some(pair) = pairs.windows(2).find(|pair| pair[0].0 > pair[1].0) {
+        return Err(format!("the time {} comes after {}", pair[1].0, pair[0].0));
+    }
+    match pairs.windows(3).find(|three| three[0].0 == three[2].0) {
+        Some(three) => Err(format!("the time {} occurs more than twice", three[0].0)),
+        None => Ok(Course::Table(pairs)),
+    }
+}
+
+fn courses(
+    at: &str,
+    entries: &BTreeMap<String, impl CourseEntry>,
+    is_steady: bool,
+) -> Result<BTreeMap<String, Course>, ProblemError> {
+    let read = |(name, entry): (&String, _)| {
+        let course = CourseEntry::read(entry).and_then(|course| match course {
+            Course::Table(_) if is_steady => Err("a list of times needs the section `[transient]`".into()),
+            course => Ok(course),
+        });
+        match course {
+            Ok(course) => Ok((name.clone(), course)),
+            Err(problem) => Err(invalid(format!("{at}.{name}"), problem)),
         }
     };
-    values.iter().map(convert).collect()
+    entries.iter().map(read).collect()
 }
 
 /// Temperature in K from a number with its unit.
@@ -369,16 +582,4 @@ fn parse_temperature(text: &str) -> Option<f64> {
     let (number, zero) =
         units.iter().find_map(|(unit, zero)| Some((text.trim().strip_suffix(unit)?, zero)))?;
     Some(number.trim().parse::<f64>().ok()? + zero)
-}
-
-fn finite(
-    at: &str,
-    values: &BTreeMap<String, f64>,
-) -> Result<BTreeMap<String, Value<'static>>, ProblemError> {
-    match values.iter().find(|(_, value)| !value.is_finite()) {
-        Some((name, value)) => {
-            Err(invalid(format!("{at}.{name}"), format!("{value} is not a finite number")))
-        }
-        None => Ok(values.iter().map(|(name, &value)| (name.clone(), Value::Uniform(value))).collect()),
-    }
 }
