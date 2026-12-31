@@ -441,7 +441,7 @@ impl<'a> TransientConduction<'a> {
         let initial: Vec<f64> = initial.iter().map(|value| value - reference).collect();
         let heat = self.system.no_heat(loads);
         let state = TransientTemperature { time: 0.0, values: initial.clone(), heat, stored: 0.0 };
-        Ok((Case { loads, reference }, initial, state))
+        Ok((Case { loads, reference, is_change: false }, initial, state))
     }
 
     /// Step size whose error meets the tolerance after the flows have jumped from `before` to `after`, infinite if they

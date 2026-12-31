@@ -3,6 +3,7 @@
 //!
 //! Heat flow is positive into the body, temperatures are absolute, and boundaries without a condition are insulated.
 
+mod radiation;
 mod transient;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -169,7 +170,15 @@ fn move_to_ends(pairs: &[(f64, f64)], ends: &[f64]) -> Vec<(f64, f64)> {
 /// Assembled and factorized conduction problem, ready for any number of load cases.
 pub struct SteadyConduction<'a> {
     system: System<'a>,
-    factorization: Box<dyn Factorization>,
+    solver: SteadySolver,
+}
+
+/// Prepared solution of steady problems.
+enum SteadySolver {
+    /// The matrix is the same for all load cases.
+    Linear(Box<dyn Factorization>),
+    /// With radiation, the matrix depends on the temperature, but not its pattern.
+    Newton(Box<dyn Analysis>),
 }
 
 /// What steady and transient problems share: `K T = f` with its loads and heat flows.
@@ -177,6 +186,8 @@ struct System<'a> {
     mesh: &'a Mesh,
     /// Surfaces with convection and their film coefficients.
     films: BTreeMap<String, (&'a Surface, f64)>,
+    /// Surfaces with radiation and their emissivities.
+    radiators: BTreeMap<String, (&'a Surface, f64)>,
     /// Surfaces at which the mesh is split and their conductances.
     interfaces: BTreeMap<String, (&'a Surface, f64)>,
     /// Nodes with a prescribed temperature by name; a node can have several names.
@@ -192,6 +203,25 @@ struct Case<'l> {
     loads: &'l ThermalLoads<'l>,
     /// In K. [`System`] takes and returns all temperatures relative to this one.
     reference: f64,
+    /// Whether the loads are changes of a state. Then temperatures can be zero or negative.
+    is_change: bool,
+}
+
+impl Case<'_> {
+    fn temperature(
+        &self,
+        quantity: &'static str,
+        name: &str,
+        value: &Value<'_>,
+        at: [f64; 3],
+        time: Instant,
+    ) -> Result<f64, ThermalError> {
+        let value = match self.is_change {
+            true => value.at(quantity, name, at, time)?,
+            false => value.temperature_at(quantity, name, at, time)?,
+        };
+        Ok(value - self.reference)
+    }
 }
 
 /// When a value is needed.
@@ -451,6 +481,7 @@ impl HeatBalance {
             (&mut self.fluxes, &other.fluxes),
             (&mut self.sources, &other.sources),
             (&mut self.interfaces, &other.interfaces),
+            (&mut self.radiation, &other.radiation),
         ] {
             for (name, flow) in flows {
                 *total.entry(name.clone()).or_default() += factor * flow;
@@ -459,7 +490,7 @@ impl HeatBalance {
     }
 
     fn flows(&self) -> impl Iterator<Item = f64> + '_ {
-        [&self.prescribed, &self.convection, &self.fluxes, &self.sources]
+        [&self.prescribed, &self.convection, &self.radiation, &self.fluxes, &self.sources]
             .into_iter()
             .flat_map(|m| m.values())
             .copied()
@@ -476,18 +507,36 @@ impl<'a> SteadyConduction<'a> {
         let system = System::new(mesh, model)?;
         check_connected(&system, &model.prescribed)?;
         let reduced = system.elimination.reduce_matrix(&system.matrix);
-        let factorization = system.analyse(&reduced, solver)?.factorize(reduced)?;
-        Ok(Self { system, factorization })
+        let analysis = system.analyse(&reduced, solver)?;
+        let solver = match system.radiators.is_empty() {
+            true => SteadySolver::Linear(analysis.factorize(reduced)?),
+            false => SteadySolver::Newton(analysis),
+        };
+        Ok(Self { system, solver })
     }
 
-    /// Solves one load case.
+    /// Solves one load case. With radiation, this takes a few steps of Newton's method, each with a factorization of its own.
     pub fn solve(&self, loads: &ThermalLoads<'_>) -> Result<SteadyTemperature, ThermalError> {
-        let System { matrix, elimination, .. } = &self.system;
         self.system.check_names(loads)?;
-        let case = Case { loads, reference: self.system.reference(loads)? };
+        match &self.solver {
+            SteadySolver::Linear(factorization) => {
+                let [low, high] = self.system.given_temperatures(loads)?;
+                let case = Case { loads, reference: low.midpoint(high), is_change: false };
+                self.solve_linear(case, factorization.as_ref())
+            }
+            SteadySolver::Newton(analysis) => self.system.solve_radiating(loads, analysis.as_ref()),
+        }
+    }
+
+    fn solve_linear(
+        &self,
+        case: Case<'_>,
+        factorization: &dyn Factorization,
+    ) -> Result<SteadyTemperature, ThermalError> {
+        let System { matrix, elimination, .. } = &self.system;
         let (load, mut heat) = self.system.load(case, Instant::Steady)?;
         let (values, owners) = self.system.prescribed_values(case, Instant::Steady)?;
-        let solution = self.factorization.solve(&elimination.reduce_load(matrix, &load, &values))?;
+        let solution = factorization.solve(&elimination.reduce_load(matrix, &load, &values))?;
         let mut temperature = elimination.expand(&solution.values, &values);
         heat.add_prescribed(&owners, &elimination.reactions(matrix, &load, &temperature));
         self.system.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
@@ -504,7 +553,7 @@ impl<'a> SteadyConduction<'a> {
     /// of the change: temperatures, ambient temperatures and surroundings in K, fluxes in W/m² and sources in W/m³. Every name of
     /// the model must have a value, which can be zero or negative.
     ///
-    /// `state` is the solution for `loads`. Without radiation the response does not depend on it. With radiation it is the derivative at this
+    /// `state` is the solution for `loads` on the same mesh. Without radiation the response does not depend on it. With radiation it is the derivative at this
     /// state, `∫ 4 ε σ T³ N N dA` being the conductance to the surroundings.
     pub fn respond(
         &self,
@@ -512,8 +561,17 @@ impl<'a> SteadyConduction<'a> {
         state: &SteadyTemperature,
         change: &ThermalLoads<'_>,
     ) -> Result<SteadyTemperature, ThermalError> {
-        let _ = (loads, change);
-        Ok(SteadyTemperature { values: vec![0.0; state.values.len()], ..state.clone() })
+        self.system.check_names(loads)?;
+        self.system.check_names(change)?;
+        match &self.solver {
+            SteadySolver::Linear(factorization) => {
+                let case = Case { loads: change, reference: 0.0, is_change: true };
+                self.solve_linear(case, factorization.as_ref())
+            }
+            SteadySolver::Newton(analysis) => {
+                self.system.respond(loads, &state.values, change, analysis.as_ref())
+            }
+        }
     }
 }
 
@@ -539,6 +597,17 @@ impl<'a> System<'a> {
                 return Err(ThermalError::InternalSurface(name.clone()));
             }
             films.insert(name.clone(), (surface, value));
+        }
+        let mut radiators = BTreeMap::new();
+        for (name, &value) in &model.emissivities {
+            let surface = find_surface(mesh, name)?;
+            if !(value > 0.0 && value <= 1.0) {
+                return Err(ThermalError::Emissivity { name: name.clone(), value });
+            }
+            if surface.facets().iter().any(|facet| facet.opposite.is_some()) {
+                return Err(ThermalError::InternalRadiation(name.clone()));
+            }
+            radiators.insert(name.clone(), (surface, value));
         }
         let mut interfaces = BTreeMap::new();
         for (name, &value) in &model.conductances {
@@ -589,7 +658,7 @@ impl<'a> System<'a> {
         };
         let all: Vec<_> = prescribed.values().flatten().copied().collect();
         let elimination = Elimination::new(matrix.size(), &all);
-        Ok(Self { mesh, films, interfaces, prescribed, matrix, elimination })
+        Ok(Self { mesh, films, radiators, interfaces, prescribed, matrix, elimination })
     }
 
     /// Prepares the solver for `reduced`, the free part of a matrix with the pattern of [`matrix`](Self::matrix).
@@ -605,7 +674,8 @@ impl<'a> System<'a> {
 
     fn check_names(&self, loads: &ThermalLoads<'_>) -> Result<(), ThermalError> {
         check_names("temperature", self.prescribed.keys(), &loads.temperatures)?;
-        check_names("ambient temperature", self.films.keys(), &loads.ambient)
+        check_names("ambient temperature", self.films.keys(), &loads.ambient)?;
+        check_names("temperature of the surroundings", self.radiators.keys(), &loads.surroundings)
     }
 
     /// Checks that no prescribed temperature given as a function jumps by more than `tolerance` in K between two times.
@@ -644,46 +714,50 @@ impl<'a> System<'a> {
         HeatBalance {
             prescribed: zeros(self.prescribed.keys()),
             convection: zeros(self.films.keys()),
-            radiation: BTreeMap::new(),
+            radiation: zeros(self.radiators.keys()),
             fluxes: zeros(loads.fluxes.keys()),
             sources: zeros(loads.sources.keys()),
             interfaces: zeros(self.interfaces.keys()),
         }
     }
 
-    /// Middle between the lowest and the highest prescribed or ambient temperature of a steady load case.
+    /// Lowest and highest temperature that a steady load case prescribes or surrounds the body with.
     ///
-    /// Only differences of temperature drive heat. Relative to a value close to the solution, rounding errors of `K T` follow
-    /// these differences; relative to absolute zero, they would be the same for a difference of 100 K and of 0.01 K.
-    fn reference(&self, loads: &ThermalLoads<'_>) -> Result<f64, ThermalError> {
+    /// Calculations count from their middle. Only differences of temperature drive heat. Relative to a value close to the solution,
+    /// rounding errors of `K T` follow these differences; relative to absolute zero, they would be the same for a difference of
+    /// 100 K and of 0.01 K.
+    fn given_temperatures(&self, loads: &ThermalLoads<'_>) -> Result<[f64; 2], ThermalError> {
         let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
         let mut include = |value: f64| (low, high) = (low.min(value), high.max(value));
         for (name, value) in &loads.temperatures {
-            for node in named_nodes(self.mesh, name)? {
-                let at = self.mesh.nodes()[node];
-                include(value.temperature_at("temperature", name, at, Instant::Steady)?);
-            }
-        }
-        for (name, value) in &loads.ambient {
-            integrate_surface(self.mesh, self.films[name].0, |point| {
+            for &node in &self.prescribed[name] {
                 include(value.temperature_at(
-                    "ambient temperature",
+                    "temperature",
                     name,
-                    point.position,
+                    self.mesh.nodes()[node],
                     Instant::Steady,
                 )?);
-                Ok(())
-            })?;
+            }
         }
-        Ok(if low <= high { low.midpoint(high) } else { 0.0 })
+        let exchanging = [
+            ("ambient temperature", &loads.ambient, &self.films),
+            ("temperature of the surroundings", &loads.surroundings, &self.radiators),
+        ];
+        for (quantity, values, surfaces) in exchanging {
+            for (name, value) in values {
+                integrate_surface(self.mesh, surfaces[name].0, |point| {
+                    include(value.temperature_at(quantity, name, point.position, Instant::Steady)?);
+                    Ok(())
+                })?;
+            }
+        }
+        // Every part of a valid model has at least one of them.
+        Ok(if low <= high { [low, high] } else { [0.0, 0.0] })
     }
 
     /// Load vector, and the heat flows that do not depend on the temperature. The others are zero.
-    fn load(
-        &self,
-        Case { loads, reference }: Case<'_>,
-        time: Instant,
-    ) -> Result<(Vec<f64>, HeatBalance), ThermalError> {
+    fn load(&self, case: Case<'_>, time: Instant) -> Result<(Vec<f64>, HeatBalance), ThermalError> {
+        let loads = case.loads;
         let mut heat = self.no_heat(loads);
         let mut load = vec![0.0; self.mesh.nodes().len()];
         for (name, value) in &loads.sources {
@@ -715,8 +789,8 @@ impl<'a> System<'a> {
         for (name, value) in &loads.ambient {
             let (surface, film) = self.films[name];
             integrate_surface(self.mesh, surface, |point| {
-                let ambient = value.temperature_at("ambient temperature", name, point.position, time)?;
-                point.add_to(&mut load, film * (ambient - reference) * point.measure);
+                let ambient = case.temperature("ambient temperature", name, value, point.position, time)?;
+                point.add_to(&mut load, film * ambient * point.measure);
                 Ok(())
             })?;
         }
@@ -726,17 +800,17 @@ impl<'a> System<'a> {
     /// Adds the heat flows that depend on the temperature: through surfaces with convection and through interfaces.
     fn add_exchange(
         &self,
-        Case { loads, reference }: Case<'_>,
+        case: Case<'_>,
         time: Instant,
         temperature: &[f64],
         heat: &mut HeatBalance,
     ) -> Result<(), ThermalError> {
-        for (name, value) in &loads.ambient {
+        for (name, value) in &case.loads.ambient {
             let (surface, film) = self.films[name];
             let mut total = 0.0;
             integrate_surface(self.mesh, surface, |point| {
-                let ambient = value.at("ambient temperature", name, point.position, time)?;
-                total += film * (ambient - reference - point.interpolate(temperature)) * point.measure;
+                let ambient = case.temperature("ambient temperature", name, value, point.position, time)?;
+                total += film * (ambient - point.interpolate(temperature)) * point.measure;
                 Ok(())
             })?;
             *heat.convection.entry(name.clone()).or_default() += total;
@@ -761,7 +835,7 @@ impl<'a> System<'a> {
     /// Prescribed temperature of every node, zero for free ones, and the name that prescribes it.
     fn prescribed_values(
         &self,
-        Case { loads, reference }: Case<'_>,
+        case: Case<'_>,
         time: Instant,
     ) -> Result<(Vec<f64>, Vec<Option<&str>>), ThermalError> {
         let mut values = vec![0.0; self.mesh.nodes().len()];
@@ -769,11 +843,12 @@ impl<'a> System<'a> {
         for (name, nodes) in &self.prescribed {
             for &node in nodes {
                 let position = self.mesh.nodes()[node];
-                let value = loads.temperatures[name].temperature_at("temperature", name, position, time)?;
+                let value = &case.loads.temperatures[name];
+                let value = case.temperature("temperature", name, value, position, time)?;
                 match owners[node] {
                     None => (values[node], owners[node]) = (value, Some(name.as_str())),
                     // Functions may differ in the last digits where they should agree.
-                    Some(first) if (values[node] - value).abs() > 1e-9 * value => {
+                    Some(first) if (values[node] - value).abs() > 1e-9 * (value + case.reference).abs() => {
                         let node = self.mesh.node_tags()[node];
                         let (first, second) = (first.into(), name.clone());
                         return Err(ThermalError::ConflictingTemperatures { first, second, node });
@@ -781,9 +856,6 @@ impl<'a> System<'a> {
                     Some(_) => {}
                 }
             }
-        }
-        for (value, _) in values.iter_mut().zip(&owners).filter(|(_, owner)| owner.is_some()) {
-            *value -= reference;
         }
         Ok((values, owners))
     }
@@ -955,7 +1027,7 @@ fn check_names<'n>(
 /// temperature it would give depends on the mesh. For the same reason, a surface holds only the parts that have a
 /// face on it, while a node set is an explicit choice and holds every part at its nodes.
 fn check_connected(
-    System { mesh, films, interfaces, .. }: &System<'_>,
+    System { mesh, films, radiators, interfaces, .. }: &System<'_>,
     prescribed: &BTreeSet<String>,
 ) -> Result<(), ThermalError> {
     let elements = mesh.elements();
@@ -994,7 +1066,8 @@ fn check_connected(
     }
     let mut is_held = vec![false; elements.len()];
     let prescribed_surfaces = prescribed.iter().filter_map(|name| mesh.surface(name));
-    for facet in films.values().map(|film| film.0).chain(prescribed_surfaces).flat_map(|s| s.facets()) {
+    let exchanging = films.values().chain(radiators.values()).map(|(surface, _)| *surface);
+    for facet in exchanging.chain(prescribed_surfaces).flat_map(|s| s.facets()) {
         for face in [Some(facet.face), facet.opposite].into_iter().flatten() {
             is_held[representative(&mut parent, face.element)] = true;
         }
