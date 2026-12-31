@@ -7,6 +7,8 @@ Case-writing instructions are in the `verify-physics` skill; benchmark definitio
 
 - **Parity, displacement**: `max_i |u_i - v_i| / max_i |v_i|` over nodes, with Euclidean vector norms.
 - **Parity, temperature**: `max_i |T_i - S_i| / (max S - min S)`. Dividing by absolute temperature would hide errors.
+  In transient cases the range is that of each output time, so that later, larger differences in temperature cannot hide early errors.
+  `run_reference.py` instead divides by the range over all output times, because it only looks for rounding.
 - **Convergence**: L2 norm over the domain, by quadrature at least two degrees above the element's.
 
 Pointwise relative error is never used: it is meaningless near zero.
@@ -19,6 +21,7 @@ Pointwise relative error is never used: it is meaningless near zero.
 | Patch tests, exactly representable solutions | 1e-10 relative | Direct solver precision with margin |
 | Observed convergence order | within 0.15 of theory | Pre-asymptotic effects on affordable meshes |
 | CalculiX parity, T and u | 1e-4 | Same mesh and element; quadrature and solver differences only |
+| CalculiX parity, transient T while gradients are steep | 1e-3 | 4-point heat capacity of CalculiX, see below |
 | NAFEMS targets | Per case in the roadmap; against the exact value where the book gives one | Published targets have only 3 digits |
 | Solver backward error, `‖f − Kx‖ / (‖K‖ ‖x‖ + ‖f‖)`, maximum norm | 1e-14 | Checked after every direct solve to detect a broken factorization; about 1e-15 is normal. Not a statement about accuracy. Not relative to `‖f‖`: errors in the last digit of the temperatures alone can exceed 1e-8 when convection is weak (`book/src/linear-solvers.md`) |
 | Reference reproducibility | 1e-6 | Single-precision output: about 1.5e-5 K near 300 K |
@@ -47,5 +50,14 @@ CalculiX facts that affect comparisons:
   With the 3-point rule in our code, 2.0e-7 remains. Stronger films (25 and 80 instead of 12 and 40 W/(m² K)) raise it to 6.5e-5, too close to the
   tolerance to leave room for other differences.
 - The heat capacity of C3D10 is integrated with 4 points (rank 4 of 10). Transient results differ on coarse meshes; refine until
-  the difference is below the tolerance.
+  the difference is below the tolerance. It is largest soon after a sudden load: in `warmup_assembly` 8.1e-4 after 5 s, 4.0e-5 after 20 s and
+  1e-5 after 60 s. At 5 s it is 1.3e-3 with 563 elements and 3.8e-4 with 2492 instead of 1537, and
+  1.3e-2 on a mesh of 435 elements without layers in the heated module. With both
+  CalculiX rules in a separate program, 3.1e-5 remains at 5 s, the error in time of the reference.
+- `*HEAT TRANSFER` integrates in time with backward Euler and takes loads at the end of an increment. This was found by experiment: a separate
+  backward Euler program with the same increments and quadrature rules agrees to 9e-7, the rounding of the output. Plain results are therefore poor references: 280 increments
+  leave an error of 5.9e-3 in `warmup_assembly`. `@INCREMENTS` in `job.inp` makes `run_reference.py` solve twice and extrapolate, which leaves
+  at most 6e-5. The problem must be linear, and loads may jump only between steps.
+- Extrapolation triples the rounding error of the output. Keep the range over all output times of a case with `@INCREMENTS` near 100 K, so that
+  this stays below the reproducibility tolerance.
 - CalculiX has no locking-free quadratic tetrahedron, so it is not a reference for nearly incompressible materials. Use exact solutions.
