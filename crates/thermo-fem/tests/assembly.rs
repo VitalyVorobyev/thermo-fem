@@ -1,7 +1,7 @@
 //! Sparse assembly against dense sums. Integer data make every sum and product exact, so they are compared
 //! without a tolerance; only the determinism test uses data that round.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
@@ -239,17 +239,53 @@ fn values_do_not_depend_on_the_thread_count() {
     }
 }
 
+/// Work is split by groups and by rows once there are many of them; the other tests are too small for that.
+#[test]
+fn large_matrices_match_a_serial_sum() {
+    let size = 70_000;
+    let groups = irregular::<10>(size, 10_000);
+    let local = |position| symmetric::<10>(0, position, rounding);
+    let sum = |positions: &mut dyn Iterator<Item = usize>| {
+        let mut sum: HashMap<(usize, usize), f64> = (0..size).map(|i| ((i, i), 0.0)).collect();
+        for position in positions {
+            for (&i, row) in groups[position].iter().zip(local(position)) {
+                for (&j, value) in groups[position].iter().zip(row) {
+                    *sum.entry((i, j)).or_default() += value;
+                }
+            }
+        }
+        sum
+    };
+    let expected = sum(&mut (0..groups.len()));
+    let reversed = sum(&mut (0..groups.len()).rev());
+    let differing = expected.iter().filter(|(key, value)| reversed[key].to_bits() != value.to_bits()).count();
+    assert!(differing > 1000, "only {differing} entries depend on the order");
+
+    let empty = SymmetricMatrix::with_pattern(size, slices(&groups));
+    for threads in [1, 8] {
+        let mut matrix = empty.clone();
+        pool(threads).install(|| add(&mut matrix, &groups, local));
+        assert_eq!(matrix.values().len(), expected.len());
+        for (i, row) in matrix.row_starts().windows(2).enumerate() {
+            for k in row[0]..row[1] {
+                let (j, value) = (matrix.columns()[k], matrix.values()[k]);
+                assert_eq!(value.to_bits(), expected[&(i, j)].to_bits(), "({i}, {j}), {threads} threads");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_first_failing_group_is_reported() {
     /// Deliberately not `Clone`.
     #[derive(Debug, PartialEq)]
     struct Failed(usize);
 
-    let groups = irregular::<4>(200, 2000);
+    let groups = irregular::<4>(200, 10_000);
     let mut matrix = SymmetricMatrix::with_pattern(200, slices(&groups));
     for threads in [1, 2, 3, 8, 12] {
         let pool = pool(threads);
-        for failing in [&[0][..], &[1999], &[611, 612, 1200, 1999], &[5, 1000]] {
+        for failing in [&[0][..], &[9999], &[611, 612, 1200, 1999], &[5, 9000], &[5000, 5001]] {
             let result = pool.install(|| {
                 matrix.add(&groups, |position| {
                     if !failing.contains(&position) {
@@ -265,6 +301,15 @@ fn the_first_failing_group_is_reported() {
             assert_eq!(result, Err(Failed(failing[0])), "{threads} threads");
         }
     }
+}
+
+/// A direct solver may read one triangle and a residual both, so they must agree even if the local matrix is
+/// symmetric only up to round-off.
+#[test]
+fn the_upper_triangle_of_local_matrices_counts() {
+    let mut matrix = SymmetricMatrix::with_pattern(2, [&[0, 1][..]]);
+    add(&mut matrix, &[[1, 0]], |_| [[1.0, 5.0], [f64::NAN, 2.0]]);
+    assert_eq!(to_dense(&matrix), [2.0, 5.0, 5.0, 1.0]);
 }
 
 #[test]

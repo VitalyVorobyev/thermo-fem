@@ -49,7 +49,8 @@ fn conductivity_in_rotated_axes() {
     assert_close(orientation.matrix(), r);
     let k = Conductivity::orthotropic(VALUES, &orientation).expect("valid").tensor();
     assert_close(k, rotated());
-    assert_close(k, std::array::from_fn(|i| std::array::from_fn(|j| k[j][i])));
+    let transposed: Matrix = std::array::from_fn(|i| std::array::from_fn(|j| k[j][i]));
+    assert_eq!(k, transposed, "symmetric without round-off");
 
     // A gradient along a material axis gives a flux along that axis only: k r = value r.
     for (axis, value) in VALUES.into_iter().enumerate() {
@@ -88,10 +89,9 @@ fn unusable_conductivities_are_rejected() {
 #[test]
 fn only_rotations_are_accepted() {
     let r = rotation();
-    // Data written with 12 decimals.
-    let rounded = r.map(|row| row.map(|v| (v * 1e12).round() / 1e12));
-    assert_ne!(rounded, r);
-    for valid in [diagonal([1.0; 3]), r, rounded] {
+    let rounded = |scale: f64| r.map(|row| row.map(|v| (v * scale).round() / scale));
+    assert_ne!(rounded(1e12), r);
+    for valid in [diagonal([1.0; 3]), r, rounded(1e12), rounded(1e6)] {
         assert!(Orientation::from_matrix(valid).is_ok(), "{valid:?}");
     }
 
@@ -108,6 +108,11 @@ fn only_rotations_are_accepted() {
         ("volume preserved, axes stretched", diagonal([2.0, 0.5, 1.0])),
         ("unit axes, not perpendicular", [[1.0, 0.6, 0.0], [0.0, 0.8, 0.0], [0.0, 0.0, 1.0]]),
         ("sheared", changed(&|m| m.iter_mut().for_each(|row| row[2] += 1e-3 * row[0]))),
+        ("slightly sheared", changed(&|m| m.iter_mut().for_each(|row| row[2] += 3e-5 * row[0]))),
+        // The third axis is the cross product of the others, so only one condition is violated.
+        ("first and third axis long", diagonal([2.0, 1.0, 2.0])),
+        ("second and third axis long", diagonal([1.0, 2.0, 2.0])),
+        ("only the first two axes oblique", [[1.0, 0.6, 0.0], [0.0, 0.8, 0.0], [0.0, 0.0, 0.8]]),
         ("reflected", r.map(|row| row.map(|v| -v))),
         ("axes exchanged", changed(&|m| m.iter_mut().for_each(|row| row.swap(0, 1)))),
     ];

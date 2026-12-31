@@ -27,6 +27,7 @@ impl SymmetricMatrix {
     pub fn with_pattern<'a>(size: usize, groups: impl IntoIterator<Item = &'a [usize]>) -> Self {
         let mut rows: Vec<Vec<usize>> = (0..size).map(|row| vec![row]).collect();
         for group in groups {
+            assert!(group.iter().all(|&index| index < size), "index out of range");
             for &row in group {
                 rows[row].extend(group);
             }
@@ -38,7 +39,6 @@ impl SymmetricMatrix {
         let mut row_starts = vec![0];
         let mut columns = Vec::with_capacity(rows.iter().map(Vec::len).sum());
         for row in &rows {
-            assert!(row.last().is_none_or(|&last| last < size), "index out of range");
             columns.extend(row);
             row_starts.push(columns.len());
         }
@@ -70,6 +70,9 @@ impl SymmetricMatrix {
     /// result is the same bit for bit for any number of threads. Returns the error of the first group that
     /// fails.
     ///
+    /// Only the diagonal and the entries above it are read from a local matrix, so that round-off in `local`
+    /// cannot make the sum unsymmetric.
+    ///
     /// After an error the matrix holds an unspecified part of the contributions.
     ///
     /// # Panics
@@ -100,15 +103,15 @@ impl SymmetricMatrix {
             blocks.par_iter_mut().for_each(|(rows, values)| {
                 let offset = row_starts[rows.start];
                 for (group, matrix) in groups.iter().zip(&matrices) {
-                    for (&row, entries) in group.iter().zip(matrix) {
+                    for (a, &row) in group.iter().enumerate() {
                         if !rows.contains(&row) {
                             continue;
                         }
                         let range = row_starts[row]..row_starts[row + 1];
-                        for (column, entry) in group.iter().zip(entries) {
+                        for (b, column) in group.iter().enumerate() {
                             let position = columns[range.clone()].binary_search(column);
                             let position = position.expect("pair of indices in the pattern");
-                            values[range.start - offset + position] += entry;
+                            values[range.start - offset + position] += matrix[a.min(b)][a.max(b)];
                         }
                     }
                 }

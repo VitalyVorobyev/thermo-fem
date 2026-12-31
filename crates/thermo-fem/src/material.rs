@@ -41,8 +41,9 @@ impl Orientation {
 
     /// Orientation from a matrix, given by rows, whose columns are the material axes in global coordinates.
     ///
-    /// Deviations from a rotation up to 1e-5 are accepted, so that entries may be rounded to six decimals. They
-    /// change a material tensor by about the same relative amount, far less than its data are known to.
+    /// Lengths and products of the axes may deviate by 1e-5, so that entries may be rounded to six decimals. Such
+    /// rounding changes a conductivity by about 2e-6 of its largest value, and the largest accepted deviation by
+    /// about 3e-5, far less than material data are known to.
     pub fn from_matrix(matrix: [[f64; 3]; 3]) -> Result<Self, MaterialError> {
         let [a, b, c] = [0, 1, 2].map(|j| matrix.map(|row| row[j]));
         let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
