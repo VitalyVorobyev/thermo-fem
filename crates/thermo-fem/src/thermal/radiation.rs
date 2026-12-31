@@ -15,18 +15,15 @@ use crate::element::{ReferenceElement, Tri3, Tri6, map_surface};
 use crate::linsolve::Analysis;
 use crate::mesh::{Elements, Mesh, Surface};
 
-/// Steps of Newton's method before it gives up. From far above the solution, each step divides the temperature by 4/3 at
-/// least, and a few more steps reach full precision.
+/// Steps of Newton's method before it gives up. Far above the solution, a step reduces the temperature to about 3/4: from
+/// 10000 K to 4 K, that takes 27 steps, and a few more reach full precision.
 const MAX_ITERATIONS: usize = 60;
-
-/// Relative change of the temperature at which a step needs no check: the tangent changes by at most 1.1³ - 1 = 33 %
-/// along it, so that it cannot overshoot much.
-const SAFE_CHANGE: f64 = 0.1;
 
 /// Relative change after which the next one would be about its square, below the precision of the numbers.
 const CONVERGED_CHANGE: f64 = 1e-8;
 
-/// Relative change from which on only rounding can keep the changes from decreasing quickly.
+/// Relative change from which on only rounding can keep the changes from decreasing quickly. Such steps are not checked, because
+/// rounding could decide the check.
 const QUADRATIC_CHANGE: f64 = 1e-4;
 
 /// `ε σ (T_s⁴ - |T| T³)` in W/m². Both temperatures are given relative to `reference`, and their difference is not rounded.
@@ -144,9 +141,10 @@ impl System<'_> {
             let mut factor = 1.0;
             let mut next = moved(factor);
             let mut next_net = residual(&next)?;
-            if change > SAFE_CHANGE {
+            if change > QUADRATIC_CHANGE {
                 // `project` is minus the slope of the convex function along the step. It decreases from a positive value. Where it is
-                // clearly negative, the step is far beyond the minimum on its line.
+                // clearly negative, the step is far beyond the minimum on its line. A step that passes this test decreases the
+                // function (book chapter "Heat conduction").
                 let slope = project(&net, &direction);
                 while project(&next_net, &direction) < -0.5 * slope && factor > f64::MIN_POSITIVE {
                     factor *= 0.5;

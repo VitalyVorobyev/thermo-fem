@@ -1,6 +1,7 @@
 //! Problem files: values with their units, and an error that names the place for everything that cannot be used.
 
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
+use thermo_fem::thermal::Value;
 use thermo_fem_io::{Course, Problem, ProblemError, parse_problem, read_problem};
 
 const VALID: &str = r#"
@@ -333,6 +334,43 @@ fn joints_have_a_conductance() {
     problem.model.conductivities = [("body".into(), problem.model.conductivities["housing"])].into();
     let message = problem.check_names(&mesh("tip")).expect_err("a node set").to_string();
     assert!(message.contains("no surface `"), "{message}");
+}
+
+#[test]
+fn radiating_surfaces_have_an_emissivity_and_surroundings() {
+    let with = |emissivity: &str, warm: &str, cold: &str| {
+        let text = VALID
+            .replace("[convection]", &format!("[radiation]\n{emissivity}\n\n[convection]"))
+            .replace("[cases.warm]", &format!("[cases.warm]\n{warm}"))
+            .replace("[cases.cold]", &format!("[cases.cold]\n{cold}"));
+        parse_problem(&text)
+    };
+    let (warm, cold) = ("surroundings = { sink = \"20 °C\" }", "surroundings = { sink = 77.0 }");
+    // The same surface has convection to air of another temperature.
+    let problem = with("sink = 0.85", warm, cold).expect("valid");
+    assert_eq!(problem.model.emissivities["sink"], 0.85);
+    let [(_, cold_loads), (_, warm_loads)] = &problem.cases[..] else { panic!("{:?}", problem.cases) };
+    assert!((uniform(&warm_loads.surroundings["sink"]) - 293.15).abs() < 1e-12);
+    assert!((uniform(&warm_loads.ambient["sink"]) - 288.15).abs() < 1e-12);
+    assert_eq!(uniform(&cold_loads.surroundings["sink"]), 77.0);
+    let loads = warm_loads.loads();
+    assert!(matches!(loads.surroundings["sink"], Value::Uniform(t) if (t - 293.15).abs() < 1e-12));
+
+    for (emissivity, warm, start) in [
+        ("sink = 0.0", warm, "radiation.sink: "),
+        ("sink = 1.01", warm, "radiation.sink: "),
+        ("sink = nan", warm, "radiation.sink: "),
+        ("sink = 0.85", "", "cases.warm.surroundings: "),
+        ("sink = 0.85", "surroundings = { sink = 0.0 }", "cases.warm.surroundings.sink: "),
+        ("sink = 0.85", "surroundings = { sink = 300.0, top = 300.0 }", "cases.warm.surroundings.top: "),
+        ("joint = 0.85", warm, "cases.cold.surroundings.sink: "),
+    ] {
+        let message = with(emissivity, warm, cold).expect_err("not usable").to_string();
+        assert!(message.starts_with(start), "{emissivity}, {warm}: {message}");
+    }
+    let joint = "surroundings = { joint = 300.0 }";
+    let message = with("joint = 0.85", joint, joint).expect_err("used and unused").to_string();
+    assert_eq!(message, "unused: `joint` is used in radiation");
 }
 
 /// Inside one region nothing tells the two sides apart, neither in the nodal results nor for the direction of the heat.

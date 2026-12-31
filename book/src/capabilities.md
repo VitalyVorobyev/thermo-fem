@@ -36,15 +36,25 @@ Two parts that touch or overlap without any common node positions are *not* dete
 ## Steady heat conduction
 
 - Isotropic or orthotropic conductivity per region, orthotropic with any orientation of the material axes.
-- Prescribed temperature on surfaces and node sets, heat flux and convection on surfaces, heat sources in regions. Values may depend on position.
-- Any number of load cases that differ in their values share one factorization of the matrix.
+- Prescribed temperature on surfaces and node sets, heat flux, convection and [radiation to the surroundings](#radiation) on surfaces, heat sources in regions. Values may depend on position.
+- Any number of load cases that differ in their values share one factorization of the matrix. With radiation, every case has its own iteration.
 - Every result reports the net heat flow of each surface with a condition and each region with a source. The sum is zero up to rounding, which confirms
   the solution of the equations but not the mesh or the input. Between adjacent surfaces with prescribed temperature, the division is approximate.
 
 The system is solved directly with sparse Cholesky factorization. Conductivity does not depend on temperature. Parts that share faces are perfectly bonded, unless the surface between them has a [conductance](#joints).
 Parts that share only an edge or a node should be separated by a gap: heat crossing such a contact depends on the mesh and is not reported. A part that touches a [joint](#joints) only along the edge of the joint is separated from both sides.
-A hot and a cold surface cannot share an edge. A part without a prescribed temperature, convection or a joint to a part that has them is reported by the name of its region before anything is solved. It is
+A hot and a cold surface cannot share an edge. A part without a prescribed temperature, convection, radiation or a joint to a part that has them is reported by the name of its region before anything is solved. It is
 used from Rust or with a [problem file](usage.md) and the program `thermo-fem`. Values that depend on position are available only from Rust.
+
+### Radiation
+
+Surfaces can [radiate to surroundings](heat-conduction.md#radiation-to-the-surroundings) of a given temperature, in addition to convection. The surroundings can have another temperature than the air.
+The solution takes a few Newton steps, and the result lists how much each one changed the temperature. If they do not converge, this is an error.
+
+- Emissivity is constant over each surface and does not depend on temperature or wavelength.
+- Surfaces do not exchange radiation with each other. A cavity or two facing parts need view factors, which are not available.
+- Only steady problems can have radiation.
+- From Rust, the [linear response](heat-conduction.md#linear-response) to a small change of the loads can be calculated at the solution.
 
 ### Joints
 
@@ -53,7 +63,7 @@ have two values at each of its nodes. Several joints can meet or cross, but not 
 
 - In a problem file, a joint must lie between two regions. From Rust, a cut inside one region is possible too, but the heat reported for it has no meaning.
 - Conductance does not depend on temperature, pressure or time. The faces of both parts must match, as everywhere in the mesh.
-- A joint cannot have a heat flux or convection of its own. A prescribed temperature applies to both sides.
+- A joint cannot have a heat flux, convection or radiation of its own. A prescribed temperature applies to both sides.
 - Temperatures given as functions of position are the same on both sides, so an initial temperature that jumps at a joint cannot be described.
 
 ## Transient heat conduction

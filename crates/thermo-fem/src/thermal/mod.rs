@@ -348,6 +348,14 @@ pub enum ThermalError {
     /// Radiation in a transient problem.
     #[error("radiation of `{0}`: only steady problems can have radiation")]
     TransientRadiation(String),
+    /// The state given for a linear response does not belong to the mesh.
+    #[error("the state has {found} temperatures, but the mesh has {expected} nodes")]
+    StateSize {
+        /// Nodes of the mesh.
+        expected: usize,
+        /// Temperatures given.
+        found: usize,
+    },
     /// Newton's method did not reach the solution.
     #[error("the temperatures still change by {correction} K after {iterations} steps of Newton's method")]
     NoConvergence {
@@ -387,7 +395,7 @@ pub enum ThermalError {
     /// Nothing determines the temperature of a part of the mesh, that is, of elements joined by faces. A common
     /// edge or node does not join parts, and a surface holds only parts with a face on it. Names the region of one
     /// of its elements.
-    #[error("the part with region `{0}` has neither a prescribed temperature nor convection")]
+    #[error("the part with region `{0}` has no prescribed temperature, convection or radiation")]
     Floating(String),
     /// A steady problem has a value that depends on time.
     #[error("{quantity} of `{name}` depends on time, but the problem is steady")]
@@ -563,6 +571,10 @@ impl<'a> SteadyConduction<'a> {
     ) -> Result<SteadyTemperature, ThermalError> {
         self.system.check_names(loads)?;
         self.system.check_names(change)?;
+        let (expected, found) = (self.system.mesh.nodes().len(), state.values.len());
+        if found != expected {
+            return Err(ThermalError::StateSize { expected, found });
+        }
         match &self.solver {
             SteadySolver::Linear(factorization) => {
                 let case = Case { loads: change, reference: 0.0, is_change: true };

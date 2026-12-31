@@ -52,7 +52,7 @@ Zero-thickness interface elements on duplicated nodes of a named internal surfac
 iteration with convergence report; both steady and transient. Linear response at the converged state, per unit load.
 
 - [x] Two-layer wall with conductance: exact temperature jump. *Error below 1e-11 of the temperature difference*
-- [ ] Two-layer wall exact to 1e-8 for h_c ℓ / k from 1e-3 to 1e6 (ℓ: element size); zero conductance insulates. *1e-11 of the temperature
+- [x] Two-layer wall exact to 1e-8 for h_c ℓ / k from 1e-3 to 1e6 (ℓ: element size); zero conductance insulates. *1e-11 of the temperature
       difference, 1.2e-10 of the heat, for differences from 0.01 to 100 K*
 - [ ] NAFEMS T2 within 0.01 K of the exact 927.008 K
 - [ ] Newton converges quadratically on a radiating block; heat balance closes

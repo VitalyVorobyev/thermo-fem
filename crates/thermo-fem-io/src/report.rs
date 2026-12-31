@@ -42,6 +42,9 @@ enum CaseReport {
         /// Net heat into the body in W.
         heat: HeatReport,
         backward_error: f64,
+        /// Largest change of a temperature in K in each step of Newton's method. Only with radiation.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        corrections: Vec<f64>,
     },
     Transient {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,6 +88,7 @@ struct Range {
 struct HeatReport {
     temperature: BTreeMap<String, f64>,
     convection: BTreeMap<String, f64>,
+    radiation: BTreeMap<String, f64>,
     flux: BTreeMap<String, f64>,
     source: BTreeMap<String, f64>,
     /// Through joints, out of the side of the region that comes first in the mesh. It stays in the body.
@@ -98,6 +102,7 @@ impl HeatReport {
         Self {
             temperature: heat.prescribed.clone(),
             convection: heat.convection.clone(),
+            radiation: heat.radiation.clone(),
             flux: heat.fluxes.clone(),
             source: heat.sources.clone(),
             conductance: heat.interfaces.clone(),
@@ -154,6 +159,7 @@ impl Report {
                 temperature: Range::new(&result.values),
                 heat: HeatReport::new(&result.heat, 0.0),
                 backward_error: result.backward_error,
+                corrections: result.corrections.clone(),
             },
             Err(error) => CaseReport::Failed { error },
         };
