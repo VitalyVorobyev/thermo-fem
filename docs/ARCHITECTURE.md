@@ -15,8 +15,8 @@ sufficient boundary. Split only when a consumer needs a part alone.
 Modules of `thermo-fem`, each depending only on those above it:
 
 ```text
-mesh        nodes, element blocks, named regions / surfaces / node sets
 element     shape functions, quadrature, geometry mapping (Tet4, Tet10, Tri3, Tri6)
+mesh        nodes, element blocks, named regions / surfaces / node sets
 material    conductivity, elasticity and expansion tensors with orientation
 assembly    sparsity pattern, parallel assembly, block structure
 constraint  prescribed values, supports, elimination
@@ -110,4 +110,4 @@ Measured with faer 0.24 on Tet10 elasticity, 8 threads of an Apple M4 Pro:
 
 Pure Rust and permissive licences, enforced by `deny.toml`. `faer` for sparse Cholesky
 (without default features, with `std`, `rayon` and `sparse-linalg`: the default `npy` feature pulls in a C compiler), `rayon` for parallelism, `serde`
-for manifests. Gmsh and CalculiX (both GPL) are separate programs used only to produce reference data.
+for manifests, `thiserror` for error types. Gmsh and CalculiX (both GPL) are separate programs used only to produce reference data.

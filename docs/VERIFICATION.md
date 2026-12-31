@@ -15,6 +15,7 @@ Pointwise relative error is never used: it is meaningless near zero.
 
 | Test | Tolerance | Reason |
 |---|---|---|
+| Shape functions, mappings, exact integrals | 1e-12 relative, quadrature rules 1e-14 | Round-off only: nothing is solved |
 | Patch tests, exactly representable solutions | 1e-10 relative | Direct solver precision with margin |
 | Observed convergence order | within 0.15 of theory | Pre-asymptotic effects on affordable meshes |
 | CalculiX parity, T and u | 1e-4 | Same mesh and element; quadrature and solver differences only |
