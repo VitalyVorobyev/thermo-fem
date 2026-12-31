@@ -71,9 +71,10 @@ impl<'a> ThermalLoads<'a> {
         for (_, _, value) in self.all() {
             let Value::Table(pairs) = value else { continue };
             for pair in pairs.windows(2) {
-                let time = pair[0].0;
-                let is_jump = is_same_time(time, pair[1].0) && pair[0].1 != pair[1].1;
-                if is_jump && time > 0.0 && time < last && !ends.iter().any(|&end| is_same_time(end, time)) {
+                let [time, after] = [pair[0].0, pair[1].0];
+                let is_jump = is_same_time(time, after) && pair[0].1 != pair[1].1;
+                let is_end = ends.iter().any(|&end| is_same_time(end, time) || is_same_time(end, after));
+                if is_jump && !is_end && time > 0.0 && time < last {
                     ends.push(time);
                 }
             }
@@ -123,23 +124,20 @@ impl<'a> ThermalLoads<'a> {
     }
 }
 
-/// Table in which the times that differ from an end of an interval, or from the pair before, only by rounding are equal to
-/// it. After this, times can be compared exactly, and both sides of a jump are where the integration reads them.
+/// Table without rounding in its times: consecutive times that differ only by rounding become equal, and equal to the end of
+/// an interval if one of them differs from it only by rounding. After this, times can be compared exactly, and both sides
+/// of a jump are where the integration reads them.
 fn move_to_ends(pairs: &[(f64, f64)], ends: &[f64]) -> Vec<(f64, f64)> {
-    let mut before = f64::NEG_INFINITY;
-    let moved = pairs.iter().map(|&(time, value)| {
+    let end_at = |time: f64| {
         let next = ends.partition_point(|&end| end < time);
-        let beside = [next.checked_sub(1), Some(next)].into_iter().flatten().filter_map(|i| ends.get(i));
-        let closest = beside.copied().min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs()));
-        let time = match closest {
-            Some(end) if is_same_time(end, time) => end,
-            _ if is_same_time(before, time) => before,
-            _ => time,
-        };
-        before = time;
-        (time, value)
-    });
-    moved.collect()
+        ends[next.saturating_sub(1)..].iter().take(2).copied().find(|&end| is_same_time(end, time))
+    };
+    let mut moved = pairs.to_vec();
+    for group in moved.chunk_by_mut(|a, b| is_same_time(a.0, b.0)) {
+        let time = group.iter().find_map(|pair| end_at(pair.0)).unwrap_or(group[0].0);
+        group.iter_mut().for_each(|pair| pair.0 = time);
+    }
+    moved
 }
 
 /// Assembled and factorized conduction problem, ready for any number of load cases.

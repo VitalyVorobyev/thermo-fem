@@ -1167,8 +1167,8 @@ fn a_continuous_function_is_no_jump_in_the_shortest_steps() {
     assert_close(last, 500.0, 0.02, "final temperature");
 }
 
-/// Number of spacings of floating-point numbers after 0.3.
-fn after(spacings: u32) -> f64 {
+/// Time that is a number of spacings of floating-point numbers after 0.3, or before it.
+fn after(spacings: i32) -> f64 {
     0.3 + f64::from(spacings) * (0.3_f64.next_up() - 0.3)
 }
 
@@ -1183,7 +1183,7 @@ fn rounded_jumps_of_prescribed_temperatures_stay_at_the_end() {
         let (model, _) = one_free_node();
         let problem = TransientConduction::new(&mesh, &model, &named([("body", capacity)]), &SparseCholesky)
             .expect("valid model");
-        for times in [[0, 0], [0, 1], [1, 1], [0, 50], [50, 50], [30, 60]] {
+        for times in [[0, 0], [0, 1], [1, 1], [0, 50], [50, 50], [40, 100], [-100, -40], [-30, 30]] {
             let [first, second] = times.map(after);
             let table = [(first, 300.0), (second, 400.0)];
             let loads = ThermalLoads {
@@ -1210,7 +1210,7 @@ fn rounded_jumps_stay_at_the_end_with_fixed_steps() {
     let mesh = one_element();
     let (model, capacities) = one_free_node();
     let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
-    let run = |times: [u32; 2]| {
+    let run = |times: [i32; 2]| {
         let [first, second] = times.map(after);
         let table = [(first, 300.0), (second, 400.0)];
         let loads = ThermalLoads {
@@ -1228,7 +1228,7 @@ fn rounded_jumps_stay_at_the_end_with_fixed_steps() {
         outputs
     };
     let exact = run([0, 0]);
-    for times in [[0, 1], [1, 1], [0, 50], [50, 50]] {
+    for times in [[0, 1], [1, 1], [0, 50], [50, 50], [40, 100], [-100, -40], [-30, 30]] {
         assert_eq!(run(times), exact, "{times:?}");
     }
 }
@@ -1275,5 +1275,9 @@ fn jumps_of_tables_become_ends_of_intervals() {
     };
     assert_eq!(loads.interval_ends(&[0.0, 0.3, 60.0]), [0.3, 10.0, 60.0]);
     assert_eq!(loads.interval_ends(&[60.0]), [after(1), 10.0, 60.0]);
+    // One of the two times of the jump is that of the output, the other one is further away.
+    let ambient = [(after(-100), 300.0), (after(-40), 310.0)];
+    let loads = ThermalLoads { ambient: named([("front", Value::Table(&ambient))]), ..Default::default() };
+    assert_eq!(loads.interval_ends(&[0.3, 60.0]), [0.3, 60.0]);
     assert!(loads.interval_ends(&[]).is_empty());
 }
