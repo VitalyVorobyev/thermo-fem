@@ -6,16 +6,21 @@ use super::{Elements, Face, Mesh, MeshError, Surface};
 use crate::element::TET4_FACES;
 
 pub(super) fn split(mesh: &Mesh, names: &[&str]) -> Result<Mesh, MeshError> {
-    let mut cut_faces = HashSet::new();
     let mut split = mesh.split.clone();
     for &name in names {
-        let surface = mesh.surface(name).ok_or_else(|| MeshError::NoSuchSurface(name.into()))?;
-        for facet in &surface.facets {
-            let opposite = facet.opposite.ok_or_else(|| MeshError::SplitAtBoundary(name.into()))?;
-            cut_faces.extend([facet.face, opposite].map(|face| (face.element, face.local)));
+        if mesh.surface(name).is_none() {
+            return Err(MeshError::NoSuchSurface(name.into()));
         }
         if !split.iter().any(|known| known == name) {
             split.push(name.into());
+        }
+    }
+    // Also the surfaces split before. Facets of theirs that did not open must not become a way through the new ones.
+    let mut cut_faces = HashSet::new();
+    for surface in split.iter().filter_map(|name| mesh.surface(name)) {
+        for facet in &surface.facets {
+            let opposite = facet.opposite.ok_or_else(|| MeshError::SplitAtBoundary(surface.name.clone()))?;
+            cut_faces.extend([facet.face, opposite].map(|face| (face.element, face.local)));
         }
     }
     let mut mesh = Mesh { split, ..mesh.clone() };
@@ -92,45 +97,32 @@ fn every_patch_opens(mesh: &Mesh, surface: &Surface) -> bool {
 
 /// Divides the elements at a node into the parts that get a node of their own. The first one keeps the old node.
 ///
-/// Elements belong together if a chain of common faces at the node links them without crossing a split surface.
-/// Elements that touched only at an edge or at the node before were not separated by the surface: such pieces keep the old node.
+/// Elements belong together if a chain of common faces at the node links them without crossing a split surface. A piece that
+/// touches the others only at an edge or at the node gets its own node too: no side of the joint has a better claim to it than the other.
 fn parts_at(
     mesh: &Mesh,
     node: usize,
     elements: &[usize],
     cut_faces: &HashSet<(usize, usize)>,
 ) -> Vec<Vec<usize>> {
-    // Faces at the node with the elements on them, given by positions in `elements`.
-    let mut faces: HashMap<[usize; 3], Vec<(usize, bool)>> = HashMap::new();
+    // Elements on the faces at the node, given by positions in `elements`, without the faces that are cut.
+    let mut faces: HashMap<[usize; 3], Vec<usize>> = HashMap::new();
     for (position, &element) in elements.iter().enumerate() {
         for (local, corners) in TET4_FACES.iter().enumerate() {
-            if mesh.face_nodes(Face { element, local }).any(|other| other == node) {
+            let is_at_node = mesh.face_nodes(Face { element, local }).any(|other| other == node);
+            if is_at_node && !cut_faces.contains(&(element, local)) {
                 let mut corners = corners.map(|corner| mesh.elements.nodes(element)[corner]);
                 corners.sort_unstable();
-                faces.entry(corners).or_default().push((position, cut_faces.contains(&(element, local))));
+                faces.entry(corners).or_default().push(position);
             }
         }
     }
-    let pairs = |with_cut: bool| {
-        let pair = move |sides: &Vec<(usize, bool)>| match sides[..] {
-            [(a, is_cut), (b, _)] if with_cut || !is_cut => Some([a, b]),
-            _ => None,
-        };
-        faces.values().filter_map(pair)
-    };
-    let part_of = components(elements.len(), pairs(false));
-    let body_of = components(elements.len(), pairs(true));
+    let pairs = faces.values().filter_map(|sides| <[usize; 2]>::try_from(&sides[..]).ok());
     let mut parts: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    let mut kept = Vec::new();
-    for (position, &element) in elements.iter().enumerate() {
-        // A component is named after its first member, so this is the first part of its body.
-        if part_of[position] == body_of[position] {
-            kept.push(element);
-        } else {
-            parts.entry(part_of[position]).or_default().push(element);
-        }
+    for (&element, part) in elements.iter().zip(components(elements.len(), pairs)) {
+        parts.entry(part).or_default().push(element);
     }
-    std::iter::once(kept).chain(parts.into_values()).collect()
+    parts.into_values().collect()
 }
 
 /// For each of `count` items the smallest item that is linked to it by `pairs`.

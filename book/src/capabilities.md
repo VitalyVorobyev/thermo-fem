@@ -42,7 +42,7 @@ Two parts that touch or overlap without any common node positions are *not* dete
   the solution of the equations but not the mesh or the input. Between adjacent surfaces with prescribed temperature, the division is approximate.
 
 The system is solved directly with sparse Cholesky factorization. Conductivity does not depend on temperature. Parts that share faces are perfectly bonded, unless the surface between them has a [conductance](#joints).
-Parts that share only an edge or a node should be separated by a gap: heat crossing such a contact depends on the mesh and is not reported.
+Parts that share only an edge or a node should be separated by a gap: heat crossing such a contact depends on the mesh and is not reported. A part that touches a [joint](#joints) only along the edge of the joint is separated from both sides.
 A hot and a cold surface cannot share an edge. A part without a prescribed temperature, convection or a joint to a part that has them is reported by the name of its region before anything is solved. It is
 used from Rust or with a [problem file](usage.md) and the program `thermo-fem`. Values that depend on position are available only from Rust.
 

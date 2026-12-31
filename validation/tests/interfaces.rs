@@ -110,8 +110,8 @@ fn wall_loads() -> ThermalLoads<'static> {
 /// temperature difference and of the heat.
 ///
 /// The equations of the nodes at a stiff interface contain terms `h_c A T`, which cancel up to some units of
-/// `ε h_c A T`. This much heat can get lost there: 3e-9 of the heat per unit for the largest conductance here, and in
-/// proportion for larger ones, so that 1e-8 is close to the limit of double precision.
+/// `ε h_c A T`. This much heat can get lost there, in proportion to the conductance. If `T` is absolute, one unit is 3e-9 of
+/// the heat for the largest conductance here.
 ///
 /// For a stiff interface the temperatures say little about the jump itself, which is 3e-7 of the difference there, so it is
 /// compared on its own: also to 1e-8, plus 16 units of `ε T` for the rounding just described. The heat through the
@@ -150,6 +150,40 @@ fn wall_is_exact_for_any_conductance() {
             // Positive from the layer listed first to the other one. Computed from the jump.
             let limit = 1e-8 * heat + conductance * SECTION * rounding;
             assert!((through - heat).abs() <= limit, "{case}: {through} of {heat} W through the joint");
+        }
+    }
+}
+
+/// The same wall with the small differences of precision instruments. Rounding must follow the difference and not the absolute
+/// temperature, which is up to 30000 times larger: the limits of 1e-8 are the same, with a few units of `ε T` for the
+/// temperatures as they are returned.
+#[test]
+fn wall_is_exact_for_small_differences() {
+    let [(l1, k1), (l2, k2)] = LAYERS;
+    let conductance = 1e6 * k1 / CELL;
+    for degree in DEGREES {
+        let mesh = wall(degree);
+        for difference in [1.0, 0.01] {
+            let hot = COLD + difference;
+            let temperatures = named([("x0", Value::Uniform(hot)), ("x1", Value::Uniform(COLD))]);
+            let loads = ThermalLoads { temperatures, ..Default::default() };
+            let found = solve(&mesh, &wall_model(conductance), &loads);
+            // The difference as the program sees it.
+            let flux = (hot - COLD) / (l1 / k1 + 1.0 / conductance + l2 / k2);
+            let error = largest_error(&mesh, &found.values, |region, x| match region {
+                0 => hot - flux * x[0] / k1,
+                _ => COLD + flux * (l1 + l2 - x[0]) / k2,
+            });
+            let heat = flux * SECTION;
+            let heats =
+                [found.heat.prescribed["x0"], -found.heat.prescribed["x1"], found.heat.interfaces["joint"]];
+            let errors = heats.map(|found| found / heat - 1.0);
+            println!("{degree:?}, {difference} K: temperature {error:.1e} K, heat {}", short(&errors));
+            assert!(
+                error <= 1e-8 * difference + 4.0 * f64::EPSILON * hot,
+                "{degree:?}, {difference} K: {error:e} K"
+            );
+            assert!(errors.iter().all(|error| error.abs() <= 1e-8), "{degree:?}, {difference} K: {errors:?}");
         }
     }
 }

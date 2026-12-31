@@ -567,3 +567,20 @@ fn parts_behind_insulating_interfaces_float() {
     let capacities = named([("lower", CAPACITY), ("upper", CAPACITY)]);
     assert!(TransientConduction::new(&mesh, &model(0.0, []), &capacities, &SparseCholesky).is_ok());
 }
+
+/// A temperature prescribed on the interface itself holds both sides, although they do not exchange heat.
+#[test]
+fn a_prescribed_temperature_holds_both_sides_of_an_interface() {
+    let mesh = split(two_elements());
+    let model = model(0.0, ["joint", "origin"]);
+    let loads = ThermalLoads {
+        temperatures: named([("joint", Value::Uniform(350.0)), ("origin", Value::Uniform(300.0))]),
+        ..Default::default()
+    };
+    let found = solve(&mesh, &model, &loads).expect("both parts are held");
+    for (node, tag) in mesh.node_tags().iter().enumerate() {
+        // Node 50 is the tip of the upper element, which nothing else holds.
+        let expected = if *tag == 10 { 300.0 } else { 350.0 };
+        assert_close(found.values[node], expected, 1.0, &format!("node {tag}"));
+    }
+}

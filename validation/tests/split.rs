@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use thermo_fem::element::TET4_FACES;
-use thermo_fem::mesh::{Mesh, MeshData, MeshError, Triangles};
+use thermo_fem::mesh::{Elements, Mesh, MeshData, MeshError, Triangles};
 use thermo_fem_io::{NodalError, nodal_rows};
 use validation::meshes::{Degree, add_faces, grid};
 
@@ -284,4 +284,86 @@ fn nodal_rows_that_look_the_same_are_an_error() {
     assert!(matches!(nodal_rows(&mesh), Err(NodalError::Ambiguous { .. })));
     let mesh = regions(&["a", "b", "c", "d"], &surfaces, |[x, z]| 2 * usize::from(x) + usize::from(z));
     assert!(nodal_rows(&mesh).is_ok());
+}
+
+/// A window in a plane, and the rest of the plane. The window alone leaves its rim shared, also at linear facets in its corners, whose nodes
+/// are all on the rim. The second surface must not find a way through them.
+#[test]
+fn a_window_and_the_plane_around_it() {
+    const WINDOW: std::ops::RangeInclusive<f64> = 0.25..=0.75;
+    let window: Select = |[x, y, z]| x == 0.5 && WINDOW.contains(&y) && WINDOW.contains(&z);
+    let mut data = cube(Degree::Linear, [2, 4, 4], &[("window", window), ("plane", |[x, ..]| x == 0.5)]);
+    // `rest` holds the faces of the plane that are not in the window.
+    let faces = |name: &str| match &data.surfaces.iter().find(|(n, _)| n == name).expect("a surface").1 {
+        Triangles::Tri3(all) => all.iter().map(|t| sorted(*t)).collect::<HashSet<_>>(),
+        Triangles::Tri6(_) => panic!("linear elements"),
+    };
+    let rest: Vec<_> = faces("plane").difference(&faces("window")).copied().collect();
+    data.surfaces[1] = ("rest".into(), Triangles::Tri3(rest));
+    let mesh = Mesh::new(data.clone()).expect("valid mesh");
+    for order in [["window", "rest"], ["rest", "window"]] {
+        let [first, second] = order;
+        let split = mesh.split(&[first]).and_then(|mesh| mesh.split(&[second])).expect("internal surfaces");
+        assert_split(&data, &split, &order, 25, &format!("{first}, then {second}"));
+    }
+    assert_split(
+        &data,
+        &mesh.split(&["window", "rest"]).expect("internal surfaces"),
+        &["window", "rest"],
+        25,
+        "at once",
+    );
+}
+
+/// Two parts on both sides of the plane x = 1/2 for y <= 1/2, and in each layer of cells one element that touches only
+/// their edge x = y = 1/2, with an edge of its own. It belongs to neither side, whatever the order of the elements.
+///
+/// The joint has 2 x 3 nodes, or 3 x 5 with those of the edges, each with one more copy. Each of the two elements adds a copy of
+/// its 2, or 3, nodes on the line.
+#[test]
+fn parts_at_the_edge_of_a_joint_belong_to_no_side() {
+    for (degree, added) in [(Degree::Linear, 6 + 4), (Degree::Quadratic, 15 + 6)] {
+        let whole = cube(degree, [2, 2, 2], &[]);
+        let is_kept = |e: &usize| {
+            let corners = whole.elements.nodes(*e)[..4].iter().map(|&n| whole.nodes[n]);
+            let is_at_joint = corners.clone().all(|[_, y, _]| y <= 0.5);
+            let on_line = corners.clone().filter(|p| p[..2] == [0.5, 0.5]).count();
+            let on_plane = corners.clone().filter(|p| p[1] == 0.5).count();
+            is_at_joint || on_line == 2 && on_plane == 2 && corners.clone().all(|[x, ..]| x >= 0.5)
+        };
+        let mut kept: Vec<_> = (0..whole.elements.len()).filter(is_kept).collect();
+        for reversed in [false, true] {
+            if reversed {
+                kept.reverse();
+            }
+            let mut index = HashMap::new();
+            let mut nodes = Vec::new();
+            let mut number = |n: usize| {
+                *index.entry(n).or_insert_with(|| {
+                    nodes.push(whole.nodes[n]);
+                    nodes.len() - 1
+                })
+            };
+            let elements = match &whole.elements {
+                Elements::Tet4(all) => {
+                    Elements::Tet4(kept.iter().map(|&e| all[e].map(&mut number)).collect())
+                }
+                Elements::Tet10(all) => {
+                    Elements::Tet10(kept.iter().map(|&e| all[e].map(&mut number)).collect())
+                }
+            };
+            let mut data = MeshData {
+                node_tags: (1..=nodes.len() as u64).collect(),
+                nodes,
+                elements,
+                element_tags: (1..=kept.len() as u64).collect(),
+                regions: vec![("body".into(), (0..kept.len()).collect())],
+                surfaces: vec![],
+                node_sets: vec![],
+            };
+            add_faces(&mut data, "joint", |[x, y, _]| x == 0.5 && y <= 0.5);
+            let split = Mesh::new(data.clone()).and_then(|mesh| mesh.split(&["joint"])).expect("valid mesh");
+            assert_split(&data, &split, &["joint"], added, &format!("{degree:?}, reversed: {reversed}"));
+        }
+    }
 }

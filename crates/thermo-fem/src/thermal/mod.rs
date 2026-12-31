@@ -447,13 +447,14 @@ impl<'a> SteadyConduction<'a> {
     pub fn solve(&self, loads: &ThermalLoads<'_>) -> Result<SteadyTemperature, ThermalError> {
         let System { matrix, elimination, .. } = &self.system;
         self.system.check_names(loads)?;
-        let case = Case { loads, reference: 0.0 };
+        let case = Case { loads, reference: self.system.reference(loads)? };
         let (load, mut heat) = self.system.load(case, Instant::Steady)?;
         let (values, owners) = self.system.prescribed_values(case, Instant::Steady)?;
         let solution = self.factorization.solve(&elimination.reduce_load(matrix, &load, &values))?;
-        let temperature = elimination.expand(&solution.values, &values);
+        let mut temperature = elimination.expand(&solution.values, &values);
         heat.add_prescribed(&owners, &elimination.reactions(matrix, &load, &temperature));
         self.system.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
+        temperature.iter_mut().for_each(|value| *value += case.reference);
         Ok(SteadyTemperature { values: temperature, heat, backward_error: solution.backward_error })
     }
 }
@@ -589,6 +590,33 @@ impl<'a> System<'a> {
             sources: zeros(loads.sources.keys()),
             interfaces: zeros(self.interfaces.keys()),
         }
+    }
+
+    /// Middle between the lowest and the highest prescribed or ambient temperature of a steady load case.
+    ///
+    /// Only differences of temperature drive heat. Relative to a value close to the solution, rounding errors of `K T` follow
+    /// these differences; relative to absolute zero, they would be the same for a difference of 100 K and of 0.01 K.
+    fn reference(&self, loads: &ThermalLoads<'_>) -> Result<f64, ThermalError> {
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut include = |value: f64| (low, high) = (low.min(value), high.max(value));
+        for (name, value) in &loads.temperatures {
+            for node in named_nodes(self.mesh, name)? {
+                let at = self.mesh.nodes()[node];
+                include(value.temperature_at("temperature", name, at, Instant::Steady)?);
+            }
+        }
+        for (name, value) in &loads.ambient {
+            integrate_surface(self.mesh, self.films[name].0, |point| {
+                include(value.temperature_at(
+                    "ambient temperature",
+                    name,
+                    point.position,
+                    Instant::Steady,
+                )?);
+                Ok(())
+            })?;
+        }
+        Ok(if low <= high { low.midpoint(high) } else { 0.0 })
     }
 
     /// Load vector, and the heat flows that do not depend on the temperature. The others are zero.
