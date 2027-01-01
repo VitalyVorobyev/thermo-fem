@@ -153,6 +153,11 @@ impl HeldNode {
         self.held.len()
     }
 
+    /// Names of all supports, some more than once.
+    pub fn supports(&self) -> impl Iterator<Item = &str> {
+        self.held.iter().chain(&self.repeated).map(|direction| &direction.support[..])
+    }
+
     /// Prescribed displacements along the axes. `given` returns the displacement in m that a support prescribes here, and `largest` describes the
     /// whole load case.
     pub fn values(

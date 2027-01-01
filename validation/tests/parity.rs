@@ -553,6 +553,7 @@ fn bonded_board() {
             ("p_rest".into(), along(&[[0.0, 0.0, 1.0]])),
         ]
         .into(),
+        ..Default::default()
     };
     let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
     let uniform = |name: &str, value| [(name.to_owned(), VectorValue::Uniform(value))].into();

@@ -2,6 +2,7 @@
 //!
 //! Displacements and strains are small. Stress is positive in tension, in Voigt order xx, yy, zz, yz, xz, xy.
 
+mod bubble;
 mod motion;
 mod support;
 
@@ -16,6 +17,7 @@ use crate::linsolve::{Factorization, LinearSolver, SolveError, Structure, Unknow
 use crate::material::{Elasticity, Expansion};
 use crate::mesh::{Elements, LookupError, Mesh, Region};
 use crate::thermal::Value;
+use bubble::{BubbleMap, Eliminated};
 pub use motion::RigidMotion;
 use support::{HeldNode, largest_displacement};
 
@@ -30,8 +32,26 @@ pub struct ElasticModel {
     pub expansions: BTreeMap<String, Expansion>,
     /// Absolute temperature in K at which a region is free of stress if nothing holds it. Every region needs one if a load case has a temperature.
     pub stress_free_temperatures: BTreeMap<String, f64>,
-    /// Supported surfaces and node sets. A node with several names has the supports of all of them.
+    /// Supported surfaces and node sets. A node with several names has the supports of all of them. To hold a face of a
+    /// [nearly incompressible](Formulation::NearlyIncompressible) region, name its surface: a node set holds nothing between its nodes.
     pub supports: BTreeMap<String, Support>,
+    /// Elements of regions. Those not listed are [standard](Formulation::Standard).
+    pub formulations: BTreeMap<String, Formulation>,
+}
+
+/// How the elements of a region describe the displacement. See the book chapter "Nearly incompressible materials".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Formulation {
+    /// The shape functions of the element alone. Much too stiff if Poisson's ratio is close to 0.5.
+    #[default]
+    Standard,
+    /// Quadratic tetrahedra with further unknowns at the centres of their faces and elements (bubbles), whose change of volume is projected onto linear functions.
+    /// As accurate for materials that hardly change their volume as for others, with about 2.5 times as many unknowns. Needs [Tet10](Elements::Tet10) elements.
+    /// For any elasticity, also orthotropic.
+    ///
+    /// Only supports on surfaces hold the unknowns of faces. With a node set instead, even one that has all nodes of the surface, the
+    /// material can move between the nodes, and a thin bond is several times too soft.
+    NearlyIncompressible,
 }
 
 /// Directions in which the displacement is prescribed at every node of a surface or node set. The nodes can move freely at right angles to them.
@@ -54,7 +74,8 @@ pub enum VectorValue<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct ElasticLoads<'a> {
     /// Displacement in m of names in [`ElasticModel::supports`]. Only its components along the directions of the support matter, but all must be
-    /// finite. Zero where a support is not listed. Two supports of a node must agree in common directions.
+    /// finite. Zero where a support is not listed. On surfaces of [nearly incompressible](Formulation::NearlyIncompressible) regions, functions are evaluated
+    /// at the centres of faces too. Two supports of a node must agree in common directions.
     pub displacements: BTreeMap<String, VectorValue<'a>>,
     /// Pressure in Pa on surfaces of the boundary, positive if it pushes on the body.
     pub pressures: BTreeMap<String, Value<'a>>,
@@ -83,22 +104,37 @@ pub struct Elastostatics<'a> {
     supports: BTreeMap<String, (Support, Vec<usize>)>,
     /// For every node the one whose displacement it shares. The sides of a split surface move together.
     owners: Vec<usize>,
+    /// Faces and elements with unknowns of their own. Face `f` follows the nodes as entity `owners.len() + f`.
+    bubbles: BubbleMap,
+    /// For the elements with bubbles of their own, which are not in the matrix.
+    eliminated: Vec<Eliminated>,
+    /// Supported nodes and faces.
     held: BTreeMap<usize, HeldNode>,
-    /// Matrix of all nodes in the [axes](HeldNode::axes) of their supports, before elimination.
+    /// Matrix of all nodes and faces in the [axes](HeldNode::axes) of their supports, before elimination.
     matrix: SymmetricMatrix,
     elimination: Elimination,
     factorization: Box<dyn Factorization>,
 }
 
 /// Displacement field of one load case.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Displacement {
     /// Displacement in m at every node of the mesh.
     pub values: Vec<[f64; 3]>,
+    /// What [`Formulation::NearlyIncompressible`] adds between the nodes. Without it, the displacement is that of the nodes alone.
+    pub bubbles: Bubbles,
     /// Forces on the body.
     pub forces: ForceBalance,
     /// See [`crate::linsolve::Solution::backward_error`].
     pub backward_error: f64,
+}
+
+/// Displacement in m at the centres of faces and elements, in excess of what the nodes give there. Only for [`Elastostatics::stresses`] of the
+/// problem that it comes from.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Bubbles {
+    faces: Vec<[f64; 3]>,
+    elements: Vec<[f64; 3]>,
 }
 
 /// Resultants of the forces on the body in N. Keys are names in the mesh.
@@ -134,6 +170,9 @@ pub enum ElasticError {
     /// The mesh has both a surface and a node set of this name.
     #[error("`{0}` is the name of a surface and of a node set")]
     AmbiguousName(String),
+    /// A region of linear tetrahedra has a formulation that needs quadratic ones.
+    #[error("the formulation of region `{0}` needs quadratic elements (Tet10)")]
+    LinearElements(String),
     /// A region has no elasticity.
     #[error("region `{0}` has no elasticity")]
     MissingElasticity(String),
@@ -170,6 +209,9 @@ pub enum ElasticError {
     /// A displacement from which stress is calculated is infinite or not a number.
     #[error("the displacement of node {0} is not finite")]
     DisplacementNotFinite(u64),
+    /// A displacement comes from a problem with other elements.
+    #[error("the displacement belongs to another problem: it has a different number of bubbles")]
+    OtherProblem,
     /// A load depends on time, which a static problem does not have.
     #[error("the {quantity} of `{name}` depends on time, but the problem is static")]
     TimeDependent {
@@ -267,7 +309,8 @@ impl From<LookupError> for ElasticError {
 }
 
 impl ForceBalance {
-    /// Sum of all forces, zero up to rounding.
+    /// Sum of all forces, zero up to rounding. In very slender bodies of a nearly incompressible material, rounding can reach 1e-4 of the
+    /// load, although the displacement is accurate.
     pub fn imbalance(&self) -> [f64; 3] {
         let maps = [
             &self.supports,
@@ -304,6 +347,13 @@ impl<'a> Elastostatics<'a> {
         for name in model.expansions.keys() {
             mesh.find_region(name)?;
         }
+        for (name, formulation) in &model.formulations {
+            mesh.find_region(name)?;
+            let is_linear = matches!(mesh.elements(), Elements::Tet4(_));
+            if *formulation == Formulation::NearlyIncompressible && is_linear {
+                return Err(ElasticError::LinearElements(name.clone()));
+            }
+        }
         for (name, &value) in &model.stress_free_temperatures {
             mesh.find_region(name)?;
             check_temperature("stress-free temperature", value, || format!("region `{name}`"))?;
@@ -325,6 +375,11 @@ impl<'a> Elastostatics<'a> {
         let expansions = mesh.regions().iter().map(expansion).collect();
 
         let owners = joined_nodes(mesh);
+        let formulation =
+            |region: &Region| model.formulations.get(region.name()).copied().unwrap_or_default();
+        let formulations: Vec<_> = mesh.regions().iter().map(formulation).collect();
+        let bubbles = BubbleMap::new(mesh, &owners, &formulations);
+        let centres: Vec<_> = bubbles.nodes.iter().map(|nodes| centre(mesh, nodes)).collect();
         let mut supports = BTreeMap::new();
         let mut supports_of: BTreeMap<usize, Vec<(&String, &Support)>> = BTreeMap::new();
         for (name, support) in &model.supports {
@@ -333,17 +388,31 @@ impl<'a> Elastostatics<'a> {
             supports.insert(name.clone(), (support.clone(), nodes));
         }
         let hold = |(node, supports)| Ok((node, HeldNode::new(supports, mesh.nodes()[node])?));
-        let held = supports_of.into_iter().map(hold).collect::<Result<BTreeMap<_, _>, ElasticError>>()?;
+        let mut held = supports_of.into_iter().map(hold).collect::<Result<BTreeMap<_, _>, ElasticError>>()?;
         motion::check_supports(mesh, &owners, &held)?;
+        // Faces do not matter for rigid motions, in which their bubbles are zero.
+        let mut supports_of: BTreeMap<usize, BTreeMap<&String, &Support>> = BTreeMap::new();
+        for (name, support) in &model.supports {
+            let surface = mesh.surface(name).into_iter();
+            for face in surface.flat_map(|surface| bubbles.on(mesh, surface, &owners)) {
+                supports_of.entry(face).or_default().insert(name, support);
+            }
+        }
+        for (face, supports) in supports_of {
+            held.insert(owners.len() + face, HeldNode::new(supports, centres[face])?);
+        }
 
         let matrix = match mesh.elements() {
             Elements::Tet4(elements) => {
-                assemble::<Tet4, 4, 12>(mesh, elements, &TET_1, &elasticities, &owners, &held)
+                assemble::<Tet4, 4, 12>(mesh, elements, &TET_1, &elasticities, &owners, &held, &bubbles)
             }
             Elements::Tet10(elements) => {
-                assemble::<Tet10, 10, 30>(mesh, elements, &TET_4, &elasticities, &owners, &held)
+                assemble::<Tet10, 10, 30>(mesh, elements, &TET_4, &elasticities, &owners, &held, &bubbles)
             }
         };
+        let eliminated = bubble::for_cells(&bubbles, |element| {
+            stiffness_with_bubbles(mesh, &elasticities, &owners, &held, &bubbles, element).1
+        });
         let supported = held.iter().flat_map(|(node, held)| (0..held.count()).map(move |i| 3 * node + i));
         let unused = (0..owners.len()).filter(|&node| owners[node] != node);
         let unused = unused.flat_map(|node| (0..3).map(move |i| 3 * node + i));
@@ -353,7 +422,8 @@ impl<'a> Elastostatics<'a> {
         let reduced = elimination.reduce_matrix(&matrix);
         let unknown = |&index: &usize| Unknown { entity: index / 3, component: index % 3 };
         let unknowns: Vec<_> = elimination.free().iter().map(unknown).collect();
-        let analysis = solver.analyse(&reduced, &Structure::new(&unknowns, mesh.nodes()))?;
+        let places: Vec<_> = mesh.nodes().iter().chain(&centres).copied().collect();
+        let analysis = solver.analyse(&reduced, &Structure::new(&unknowns, &places))?;
         let factorization = analysis.factorize(reduced)?;
         Ok(Self {
             mesh,
@@ -362,6 +432,8 @@ impl<'a> Elastostatics<'a> {
             expansions,
             supports,
             owners,
+            bubbles,
+            eliminated,
             held,
             matrix,
             elimination,
@@ -371,35 +443,65 @@ impl<'a> Elastostatics<'a> {
 
     /// Solves one load case.
     pub fn solve(&self, loads: &ElasticLoads<'_>) -> Result<Displacement, ElasticError> {
-        let (load, mut forces) = self.load(loads)?;
-        let load = self.to_unknowns(&load);
+        let (Load { shared, cells }, mut forces) = self.load(loads)?;
+        let mut load = self.to_unknowns(&shared);
+        for (element, cell) in self.cells() {
+            let by_others = &self.eliminated[cell].by_others;
+            for (a, unknown) in self.unknowns_with_bubbles(element).into_iter().enumerate() {
+                load[unknown] -= (0..3).map(|i| by_others[i][a] * cells[cell][i]).sum::<f64>();
+            }
+        }
         let prescribed = self.prescribed_values(loads)?;
         let reduced = self.elimination.reduce_load(&self.matrix, &load, &prescribed);
         let solution = self.factorization.solve(&reduced)?;
         let unknowns = self.elimination.expand(&solution.values, &prescribed);
 
         let reactions = self.elimination.reactions(&self.matrix, &load, &unknowns);
-        for (&node, held) in &self.held {
+        // The shape functions of the nodes alone add up to one, so their forces already balance the loads.
+        for (&node, held) in self.held.range(..self.owners.len()) {
             held.add_reactions(triple(&reactions, node), &mut forces.supports);
         }
-        let displacement = |&owner: &usize| {
-            let along = triple(&unknowns, owner);
-            self.held.get(&owner).map_or(along, |held| held.to_global(along))
+        let displacement = |entity: usize| {
+            let along = triple(&unknowns, entity);
+            self.held.get(&entity).map_or(along, |held| held.to_global(along))
         };
-        let values = self.owners.iter().map(displacement).collect();
-        Ok(Displacement { values, forces, backward_error: solution.backward_error })
+        let values = self.owners.iter().map(|&owner| displacement(owner)).collect();
+        let faces =
+            (0..self.bubbles.nodes.len()).map(|face| displacement(self.owners.len() + face)).collect();
+        let mut elements = vec![[0.0; 3]; cells.len()];
+        for (element, cell) in self.cells() {
+            let Eliminated { inverse, by_others } = &self.eliminated[cell];
+            let others = self.unknowns_with_bubbles(element).map(|unknown| unknowns[unknown]);
+            elements[cell] = std::array::from_fn(|i| {
+                let by_others: f64 = by_others[i].iter().zip(others).map(|(a, u)| a * u).sum();
+                integrate::dot(inverse[i], cells[cell]) - by_others
+            });
+        }
+        Ok(Displacement {
+            values,
+            bubbles: Bubbles { faces, elements },
+            forces,
+            backward_error: solution.backward_error,
+        })
     }
 
-    /// Stress in Pa at the four points of [`TET_4`] in every element, for a displacement in m at every node, such as that of [`solve`](Self::solve), and the temperature
+    /// Stress in Pa at the four points of [`TET_4`] in every element, for a displacement such as that of [`solve`](Self::solve), and the temperature
     /// of the same load case. The only distinct value of a Tet4 element, which belongs to its mean temperature, is repeated.
     ///
     /// Without a temperature, nothing expands. After a load case with one, this would count the thermal strain as stress.
     pub fn stresses(
         &self,
-        displacement: &[[f64; 3]],
+        displacement: &Displacement,
         temperature: Option<&[f64]>,
     ) -> Result<Vec<[[f64; 6]; 4]>, ElasticError> {
+        let Displacement { values: displacement, bubbles, .. } = displacement;
         let expected = self.mesh.nodes().len();
+        // Without bubbles, the displacement is given by the nodes alone.
+        let has_bubbles = *bubbles != Bubbles::default();
+        let sizes = (self.bubbles.nodes.len(), self.eliminated.len());
+        if has_bubbles && (bubbles.faces.len(), bubbles.elements.len()) != sizes {
+            return Err(ElasticError::OtherProblem);
+        }
         if displacement.len() != expected {
             return Err(ElasticError::Size { quantity: "displacement", expected, found: displacement.len() });
         }
@@ -442,10 +544,34 @@ impl<'a> Elastostatics<'a> {
         }
         let heat = temperature.map(|temperature| self.heat(temperature)).transpose()?;
         let heat = heat.as_ref();
-        Ok(match self.mesh.elements() {
-            Elements::Tet4(elements) => run::<Tet4, 4>(self, elements, &TET_1, displacement, heat),
-            Elements::Tet10(elements) => run::<Tet10, 10>(self, elements, &TET_4, displacement, heat),
-        })
+        let elements = match self.mesh.elements() {
+            Elements::Tet4(elements) => {
+                return Ok(run::<Tet4, 4>(self, elements, &TET_1, displacement, heat));
+            }
+            Elements::Tet10(elements) => elements,
+        };
+        let mut stresses = run::<Tet10, 10>(self, elements, &TET_4, displacement, heat);
+        for (element, stress) in stresses.iter_mut().enumerate() {
+            let Some(faces) = self.bubbles.of(element) else { continue };
+            let (nodes, region) = (&elements[element], self.mesh.element_regions()[element]);
+            let cell = self.bubbles.cell(element);
+            let mut all = [[0.0; 3]; 15];
+            all.iter_mut().zip(nodes).for_each(|(u, &node)| *u = displacement[node]);
+            if has_bubbles {
+                let given = faces.map(|face| face.map(|face| bubbles.faces[face]));
+                let given = given.into_iter().chain([cell.map(|cell| bubbles.elements[cell])]);
+                all[10..].iter_mut().zip(given).for_each(|(u, given)| *u = given.unwrap_or_default());
+            }
+            let thermal = heat.map(|heat| move |xi| heat.strain(region, nodes, &Tet10::values(xi)));
+            let places = [0, 1, 2, 3].map(|i| TET_4.points[i].xi);
+            *stress = bubble::Element::new(self.mesh, nodes, faces, cell.is_some()).stresses(
+                &self.elasticities[region],
+                &all,
+                thermal,
+                places,
+            );
+        }
+        Ok(stresses)
     }
 
     /// Checks a temperature and that every region can expand.
@@ -470,7 +596,7 @@ impl<'a> Elastostatics<'a> {
     }
 
     /// Adds the forces in N that would cause the thermal strain, `∫ Bᵀ D α (T - T_sf) dV`, with the same points as the stiffness.
-    fn add_thermal_load(&self, heat: &Heat<'_>, load: &mut [[f64; 3]]) {
+    fn add_thermal_load(&self, heat: &Heat<'_>, load: &mut Load) {
         fn run<E: ReferenceElement<3, N>, const N: usize>(
             problem: &Elastostatics<'_>,
             elements: &[[usize; N]],
@@ -478,7 +604,11 @@ impl<'a> Elastostatics<'a> {
             heat: &Heat<'_>,
             load: &mut [[f64; 3]],
         ) {
-            for (nodes, &region) in elements.iter().zip(problem.mesh.element_regions()) {
+            let regions = problem.mesh.element_regions();
+            for (element, (nodes, &region)) in elements.iter().zip(regions).enumerate() {
+                if problem.bubbles.of(element).is_some() {
+                    continue;
+                }
                 let x = nodes.map(|node| problem.mesh.nodes()[node]);
                 for point in rule.points {
                     // The mesh excludes elements without a valid mapping.
@@ -496,22 +626,64 @@ impl<'a> Elastostatics<'a> {
             }
         }
         match self.mesh.elements() {
-            Elements::Tet4(elements) => run::<Tet4, 4>(self, elements, &TET_1, heat, load),
-            Elements::Tet10(elements) => run::<Tet10, 10>(self, elements, &TET_4, heat, load),
+            Elements::Tet4(elements) => run::<Tet4, 4>(self, elements, &TET_1, heat, &mut load.shared),
+            Elements::Tet10(elements) => {
+                run::<Tet10, 10>(self, elements, &TET_4, heat, &mut load.shared);
+                for (element, nodes) in elements.iter().enumerate() {
+                    let Some(faces) = self.bubbles.of(element) else { continue };
+                    let (region, cell) = (self.mesh.element_regions()[element], self.bubbles.cell(element));
+                    let forces = bubble::Element::new(self.mesh, nodes, faces, cell.is_some())
+                        .thermal_load(&self.elasticities[region], |xi| {
+                            heat.strain(region, nodes, &Tet10::values(xi))
+                        });
+                    for (&node, force) in nodes.iter().zip(forces) {
+                        add(&mut load.shared[self.owners[node]], force);
+                    }
+                    for (face, force) in faces.into_iter().zip(&forces[10..]) {
+                        if let Some(face) = face {
+                            add(&mut load.shared[self.owners.len() + face], *force);
+                        }
+                    }
+                    if let Some(cell) = cell {
+                        add(&mut load.cells[cell], forces[14]);
+                    }
+                }
+            }
         }
     }
 
-    /// Force in N on every node, and the resultants of all loads.
-    fn load(&self, loads: &ElasticLoads<'_>) -> Result<(Vec<[f64; 3]>, ForceBalance), ElasticError> {
-        let mut load = vec![[0.0; 3]; self.owners.len()];
+    /// Elements with a bubble of their own, and their numbers among these.
+    fn cells(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        (0..self.mesh.elements().len()).filter_map(|element| Some((element, self.bubbles.cell(element)?)))
+    }
+
+    /// See [`unknowns_with_bubbles`].
+    fn unknowns_with_bubbles(&self, element: usize) -> [usize; bubble::UNKNOWNS] {
+        let faces = self.bubbles.of(element).unwrap_or_default();
+        unknowns_with_bubbles(self.mesh.elements().nodes(element), faces, &self.owners)
+    }
+
+    /// Forces in N, and the resultants of all loads.
+    fn load(&self, loads: &ElasticLoads<'_>) -> Result<(Load, ForceBalance), ElasticError> {
+        let mut load = Load {
+            shared: vec![[0.0; 3]; self.owners.len() + self.bubbles.nodes.len()],
+            cells: vec![[0.0; 3]; self.eliminated.len()],
+        };
         let mut forces = ForceBalance {
             supports: self.supports.keys().map(|name| (name.clone(), [0.0; 3])).collect(),
             ..Default::default()
         };
-        let spread = |point: Point<'_>, force: [f64; 3], load: &mut [[f64; 3]]| {
+        let spread = |point: Point<'_>, force: [f64; 3], load: &mut Load| {
             for (&node, shape) in point.nodes.iter().zip(point.shape) {
-                add(&mut load[self.owners[node]], force.map(|f| shape * f));
+                add(&mut load.shared[self.owners[node]], force.map(|f| shape * f));
             }
+            let Load { shared, cells } = load;
+            self.bubbles.spread(
+                point.element,
+                point.barycentric,
+                |face, shape| add(&mut shared[self.owners.len() + face], force.map(|f| shape * f)),
+                |cell, shape| add(&mut cells[cell], force.map(|f| shape * f)),
+            );
         };
         for (name, value) in &loads.pressures {
             let surface = self.mesh.find_surface(name)?;
@@ -548,7 +720,7 @@ impl<'a> Elastostatics<'a> {
             for node in owned_nodes(set.nodes().to_vec(), &self.owners) {
                 let force = value.at("force", name, self.mesh.nodes()[node])?;
                 add(&mut total, force);
-                add(&mut load[node], force);
+                add(&mut load.shared[node], force);
             }
             forces.forces.insert(name.clone(), total);
         }
@@ -593,7 +765,25 @@ impl<'a> Elastostatics<'a> {
         let nodes = self.mesh.nodes();
         let largest = largest_displacement(&self.supports, nodes, loads)?;
         let mut values = vec![0.0; self.matrix.size()];
-        for (&node, held) in &self.held {
+        for (&face, held) in self.held.range(self.owners.len()..) {
+            // What the nodes do not give already. Zero for uniform displacements.
+            let nodes_of_face = &self.bubbles.nodes[face - self.owners.len()];
+            let at = centre(self.mesh, nodes_of_face);
+            let mut given = BTreeMap::new();
+            for support in held.supports() {
+                if let Some(value @ VectorValue::Function(_)) = loads.displacements.get(support) {
+                    let mut excess = value.at("displacement", support, at)?;
+                    for (&node, shape) in nodes_of_face.iter().zip(bubble::AT_CENTRE) {
+                        let at_node = value.at("displacement", support, nodes[node])?;
+                        add(&mut excess, at_node.map(|u| -shape * u));
+                    }
+                    given.insert(support, excess);
+                }
+            }
+            let of = |support: &str| given.get(support).copied().unwrap_or_default();
+            values[3 * face..3 * face + 3].copy_from_slice(&held.values(of, largest, at)?);
+        }
+        for (&node, held) in self.held.range(..self.owners.len()) {
             // All values have been checked.
             let given = |support: &str| match loads.displacements.get(support) {
                 Some(VectorValue::Uniform(value)) => *value,
@@ -604,6 +794,14 @@ impl<'a> Elastostatics<'a> {
         }
         Ok(values)
     }
+}
+
+/// Forces in N on the shape functions.
+struct Load {
+    /// Of every node, followed by every face with a bubble.
+    shared: Vec<[f64; 3]>,
+    /// Of the bubbles of elements.
+    cells: Vec<[f64; 3]>,
 }
 
 /// Temperature of a load case, checked.
@@ -646,16 +844,26 @@ fn assemble<E: ReferenceElement<3, N>, const N: usize, const M: usize>(
     elasticities: &[[[f64; 6]; 6]],
     owners: &[usize],
     held: &BTreeMap<usize, HeldNode>,
+    bubbles: &BubbleMap,
 ) -> SymmetricMatrix {
-    let nodes: Vec<[usize; N]> = elements.iter().map(|nodes| nodes.map(|node| owners[node])).collect();
-    let groups = nodes.iter().map(|nodes| &nodes[..]);
-    let mut matrix = SymmetricMatrix::with_block_pattern(mesh.nodes().len(), 3, groups);
+    let (with_bubbles, elements_without): (Vec<_>, Vec<_>) =
+        (0..elements.len()).partition(|&element| bubbles.of(element).is_some());
+    let owned = |&element: &usize| elements[element].map(|node| owners[node]);
+    let nodes: Vec<[usize; N]> = elements_without.iter().map(owned).collect();
+    let entities = |&element: &usize| -> Vec<usize> {
+        let faces = bubbles.of(element).unwrap_or_default().into_iter().flatten();
+        owned(&element).into_iter().chain(faces.map(|face| owners.len() + face)).collect()
+    };
+    let larger: Vec<Vec<usize>> = with_bubbles.iter().map(entities).collect();
+    let groups = nodes.iter().map(|nodes| &nodes[..]).chain(larger.iter().map(|entities| &entities[..]));
+    let mut matrix = SymmetricMatrix::with_block_pattern(owners.len() + bubbles.nodes.len(), 3, groups);
     let unknowns: Vec<[usize; M]> =
         nodes.iter().map(|nodes| std::array::from_fn(|i| 3 * nodes[i / 3] + i % 3)).collect();
-    let stiffness = |element: usize| {
+    let stiffness = |index: usize| {
+        let element = elements_without[index];
         let x = elements[element].map(|node| mesh.nodes()[node]);
         let elasticity = &elasticities[mesh.element_regions()[element]];
-        let axes = nodes[element].map(|node| held.get(&node).map(|held| held.axes));
+        let axes = nodes[index].map(|node| held.get(&node).map(|held| held.axes));
         let mut local = [[0.0; M]; M];
         for point in rule.points {
             // The mesh excludes elements without a valid mapping.
@@ -682,7 +890,67 @@ fn assemble<E: ReferenceElement<3, N>, const N: usize, const M: usize>(
         Ok::<_, std::convert::Infallible>(local)
     };
     let Ok(()) = matrix.add(&unknowns, stiffness);
+
+    let unknowns: Vec<_> = with_bubbles
+        .iter()
+        .map(|&element| {
+            unknowns_with_bubbles(&elements[element], bubbles.of(element).unwrap_or_default(), owners)
+        })
+        .collect();
+    let stiffness = |index: usize| {
+        let element = with_bubbles[index];
+        let (stiffness, _) = stiffness_with_bubbles(mesh, elasticities, owners, held, bubbles, element);
+        Ok::<_, std::convert::Infallible>(stiffness)
+    };
+    let Ok(()) = matrix.add(&unknowns, stiffness);
     matrix
+}
+
+/// Unknowns of an element with bubbles: those of its nodes and its faces. In place of a face without a bubble, it repeats the unknowns of the
+/// first node. All entries of such a face are zero.
+fn unknowns_with_bubbles(
+    nodes: &[usize],
+    faces: [Option<usize>; 4],
+    owners: &[usize],
+) -> [usize; bubble::UNKNOWNS] {
+    std::array::from_fn(|unknown| {
+        let entity = match unknown / 3 {
+            node @ 0..10 => owners[nodes[node]],
+            face => faces[face - 10].map_or(owners[nodes[0]], |face| owners.len() + face),
+        };
+        3 * entity + unknown % 3
+    })
+}
+
+fn stiffness_with_bubbles(
+    mesh: &Mesh,
+    elasticities: &[[[f64; 6]; 6]],
+    owners: &[usize],
+    held: &BTreeMap<usize, HeldNode>,
+    bubbles: &BubbleMap,
+    element: usize,
+) -> ([[f64; bubble::UNKNOWNS]; bubble::UNKNOWNS], Eliminated) {
+    let mut nodes = [0; 10];
+    nodes.copy_from_slice(mesh.elements().nodes(element));
+    let faces = bubbles.of(element).unwrap_or_default();
+    let axes = std::array::from_fn(|i| {
+        let entity = match i {
+            0..10 => Some(owners[nodes[i]]),
+            _ => faces[i - 10].map(|face| owners.len() + face),
+        };
+        entity.and_then(|entity| held.get(&entity)).map(|held| held.axes)
+    });
+    bubble::Element::new(mesh, &nodes, faces, bubbles.cell(element).is_some())
+        .stiffness(&elasticities[mesh.element_regions()[element]], &axes)
+}
+
+/// Centre of a quadratic face in reference coordinates.
+fn centre(mesh: &Mesh, nodes: &[usize; 6]) -> [f64; 3] {
+    let mut centre = [0.0; 3];
+    for (&node, shape) in nodes.iter().zip(bubble::AT_CENTRE) {
+        add(&mut centre, mesh.nodes()[node].map(|x| shape * x));
+    }
+    centre
 }
 
 /// Strain in Voigt order, with engineering shear strain, by unit displacements of a node with this gradient of its shape function.

@@ -88,12 +88,13 @@ Loads may jump where two parts of the time axis meet; in a problem file, jumps a
 Used from Rust or with a [problem file](usage.md#deformation), alone or after steady or transient heat conduction. Inertia is neglected. Values that depend on position, temperatures from other sources and stress are available only from Rust.
 
 - Isotropic or orthotropic elasticity per region, orthotropic with any orientation of the material axes. Impossible constants are rejected.
+- An [element for nearly incompressible materials](incompressibility.md) such as silicone, per region and with quadratic elements only. Isotropic elasticity can be given by Young's modulus and bulk modulus. Both are available only from Rust. Supports of such regions should be surfaces, because a set of nodes [does not hold the faces](incompressibility.md#using-it) between them.
 - [Supports](thermo-elasticity.md#supports) on surfaces and node sets in one to three directions at any angle, with zero or given displacement, which may depend on position.
 - Pressure and traction on surfaces, forces on nodes, volume forces and gravity. Values may depend on position, but not on time.
 - [Thermal expansion](thermo-elasticity.md#interpolation-of-the-thermal-strain), isotropic or orthotropic, by an absolute temperature at every node, such as a result of heat conduction on the same mesh. Every region has its own stress-free temperature. The coefficients do not depend on temperature. On both sides of a [joint](#joints), each part expands with its own temperature.
 - Any number of load cases that differ in loads, temperatures and given displacements share one factorization.
 - Displacement at every node, and stress at four points in each element. Stress is not extrapolated to the nodes.
-- Every result reports the force on each support and the resultant of each load. Their sum is zero up to rounding.
+- Every result reports the force on each support and the resultant of each load. Their sum is zero up to rounding, which [grows](incompressibility.md#using-it) for nearly incompressible materials.
 - Parts that share faces are bonded, also where a [joint](#joints) resists heat.
 - Supports that leave a part free to move are an error that [names the part and its free motions](thermo-elasticity.md#missing-supports).
 
@@ -105,7 +106,8 @@ Use quadratic elements (Tet10). Linear ones are far too stiff in bending: a cant
 
 Used from Rust only, with `thermo_fem::surface::SurfaceView`, for named surfaces on the boundary or between two regions. Where a mesh is split at a joint, each side has its own values.
 
-- Position and normal of the undeformed surface, and any field given at the nodes, such as temperature or displacement, at every point of a face.
+- Position and normal of the undeformed surface, and any field given at the nodes, such as temperature or displacement, at every point of a face. The additional displacement between the nodes of
+  [nearly incompressible](incompressibility.md) elements is not included.
 - The [area that belongs to each node](optics.md#surface-deformation), and integration points for fits of higher order.
 - Mean value over the area.
 - The rigid motion closest to a displacement, weighted by area, and the root mean square of the rest. In a clamped bracket with a heated pad, translation and rotation of the pad agree within 0.4 % between a uniform mesh and one
@@ -146,6 +148,10 @@ With radiation, the exact cooling curve of a body in vacuum or in surroundings o
 Elastic problems reproduce uniform strain on distorted meshes to rounding error, also with tractions, rollers and oblique supports, and Tet10 linear strain too. Displacement converges with the second (Tet4) and third (Tet10) power of the element size, and stress with one
 power less. The deflection of a slender cantilever agrees with beam theory within 0.1 % if its end can contract sideways, and within 0.8 % if the end is clamped.
 A [circuit board glued to a housing](benchmarks.md#circuit-board-glued-to-a-housing) agrees with CalculiX within 2·10⁻⁷ in displacement.
+
+The element for nearly incompressible materials reproduces linear strain and free thermal expansion to rounding error, also next to standard elements. Displacement and stress converge with the third and second power of the element size for Poisson's ratios up to 0.4999.
+In a thick cylinder under pressure, the error in stress at 0.4999 is four times that at 0.3 and stops growing towards ½. That of standard elements is 190 times larger.
+A [thin bond](incompressibility.md#locking) with one layer of cells is 6 % too stiff.
 
 VTU files are read back with [meshio](https://github.com/nschloe/meshio), which must return the same coordinates, elements and fields bit for bit.
 

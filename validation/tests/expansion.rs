@@ -21,6 +21,10 @@ use validation::elasticity::{
     difference, displacement_error, dot, largest, length, manufactured, material_axes, materials, named,
     node_at, scaled, stress_error, stress_points, sum, symmetric, tensor, transposed, turned, voigt,
 };
+use validation::exact::{
+    CYLINDER_EXPANSION, CYLINDER_RADII, CYLINDER_TEMPERATURES, CYLINDER_YOUNG, STRESS_FREE, cylinder,
+    cylinder_scale, free_expansion, on_corners, root_mean_square,
+};
 use validation::meshes::{
     Degree, block, distorted_grid, divide, elliptic_plate, grid, hollow_cylinder, tapered_cylinder,
 };
@@ -29,9 +33,7 @@ use validation::{read_nodal, reference_path};
 
 const CELLS: [usize; 3] = [4, 3, 3];
 const DEGREES: [Degree; 2] = [Degree::Linear, Degree::Quadratic];
-/// Stress-free temperature in K, unless a test gives another one.
-const STRESS_FREE: f64 = 290.0;
-
+const CYLINDER_POISSON: f64 = 0.3;
 type Stresses = Vec<[[f64; 6]; 4]>;
 
 /// Coefficients along the columns of `axes`, as the tensor `Σ α_k a_k a_kᵀ` and for the library.
@@ -104,7 +106,7 @@ fn solve(
     let problem = Elastostatics::new(mesh, model, &SparseCholesky).expect("valid model");
     let loads = ElasticLoads { temperature: Some(temperature), ..loads.clone() };
     let found = problem.solve(&loads).expect("valid loads");
-    let stresses = problem.stresses(&found.values, Some(temperature)).expect("values for every node");
+    let stresses = problem.stresses(&found, Some(temperature)).expect("values for every node");
     assert_balanced(&found, scale, case);
     (found, stresses)
 }
@@ -123,28 +125,6 @@ fn largest_stress(stresses: &Stresses) -> f64 {
 }
 
 // Free bodies.
-
-/// Displacement of a free body with the temperature difference `θ = θ₀ + g·x` and any uniform tensor A of expansion:
-///
-/// ```text
-/// u = θ A x - ½ (x·A x) g,   ∂u_i/∂x_j = θ A_ij + (A x)_i g_j - g_i (A x)_j .
-/// ```
-///
-/// The symmetric part is `θ A`, the whole thermal strain, so that no stress remains, whatever the elasticity. A linear strain is always
-/// compatible, because compatibility contains only second derivatives of strains. At the origin, u is zero.
-fn free_expansion(a: Tensor, start: f64, slope: Vector, x: Vector) -> Vector {
-    let stretched = apply(a, x);
-    sum([scaled(start + dot(slope, x), stretched), scaled(-0.5 * dot(x, stretched), slope)])
-}
-
-/// Adds the rotation `ω × x` to a displacement `u` with `u(0) = 0`, so that the corner supports of a block of the given `size` hold it at zero:
-/// `u_y = u_z = 0` at (L, 0, 0) and `u_z = 0` at (0, W, 0).
-fn on_corners(u: impl Fn(Vector) -> Vector + Sync, size: Vector) -> impl Fn(Vector) -> Vector + Sync {
-    let [l, w, _] = size;
-    let (at_x, at_y) = (u([l, 0.0, 0.0]), u([0.0, w, 0.0]));
-    let [p, q, r] = [-at_y[2] / w, at_x[2] / l, -at_x[1] / l];
-    move |x| sum([u(x), [q * x[2] - r * x[1], r * x[0] - p * x[2], p * x[1] - q * x[0]]])
-}
 
 /// Checks a body that six conditions hold: the exact displacement, no stress and no reaction, relative to `stress` in Pa and the cross-section `area` in m².
 #[track_caller]
@@ -664,20 +644,6 @@ fn assert_orders(degree: Degree, order: f64, cells: [usize; 3]) {
     }
 }
 
-/// Root mean square error of all six components at the stress points, relative to that of the exact stress.
-fn root_mean_square(mesh: &Mesh, stresses: &Stresses, exact: TensorField<'_>) -> f64 {
-    let (mut error, mut scale) = (0.0, 0.0);
-    for (found, points) in stresses.iter().zip(stress_points(mesh)) {
-        for (found, x) in found.iter().zip(points) {
-            for (found, exact) in found.iter().zip(voigt(exact(x))) {
-                error += (found - exact).powi(2);
-                scale += exact * exact;
-            }
-        }
-    }
-    (error / scale).sqrt()
-}
-
 #[test]
 fn linear_elements_converge_with_order_two() {
     assert_orders(Degree::Linear, 2.0, [4, 8, 16]);
@@ -770,15 +736,19 @@ fn exact_solutions_satisfy_the_equations_of_thermo_elasticity() {
     for i in 0..27 {
         let x = inside(std::array::from_fn(|d| SIZE[d] * (i / 3_usize.pow(d as u32) % 3) as f64 / 2.0));
         let gradient = transposed([0, 1, 2].map(|d| {
-            let at = |step: f64| cylinder(std::array::from_fn(|e| if e == d { x[e] + step } else { x[e] }));
+            let at = |step: f64| {
+                cylinder(CYLINDER_POISSON, std::array::from_fn(|e| if e == d { x[e] + step } else { x[e] }))
+            };
             scaled(0.5 / STEP, difference(at(STEP).displacement, at(-STEP).displacement))
         }));
-        let exact = cylinder(x);
+        let exact = cylinder(CYLINDER_POISSON, x);
         let strain = symmetric(gradient);
         let theta = expansion.tensor().map(|row| scaled(exact.temperature - STRESS_FREE, row));
         let hooke = steel.stress(tensor(|i, j| strain[i][j] - theta[i][j]));
         let divergence = sum([0, 1, 2].map(|d| {
-            let at = |step: f64| cylinder(std::array::from_fn(|e| if e == d { x[e] + step } else { x[e] }));
+            let at = |step: f64| {
+                cylinder(CYLINDER_POISSON, std::array::from_fn(|e| if e == d { x[e] + step } else { x[e] }))
+            };
             scaled(0.5 / STEP, difference(at(STEP).stress[d], at(-STEP).stress[d]))
         }));
         let scale = cylinder_scale();
@@ -923,56 +893,6 @@ fn ends_of_a_strip_turn_by_timoshenkos_angle() {
 
 // Hollow cylinder.
 
-const CYLINDER_RADII: [f64; 2] = [0.05, 0.1];
-const CYLINDER_TEMPERATURES: [f64; 2] = [400.0, 300.0];
-const CYLINDER_YOUNG: f64 = 200e9;
-const CYLINDER_POISSON: f64 = 0.3;
-const CYLINDER_EXPANSION: f64 = 12e-6;
-
-/// `E α ΔT` in Pa.
-fn cylinder_scale() -> f64 {
-    CYLINDER_YOUNG * CYLINDER_EXPANSION * (CYLINDER_TEMPERATURES[0] - CYLINDER_TEMPERATURES[1])
-}
-
-struct Cylinder {
-    temperature: f64,
-    displacement: Vector,
-    stress: Tensor,
-    hoop: f64,
-}
-
-/// Long hollow cylinder with the temperature `T = T_b + ΔT ln(b/r) / ln(b/a)`, far from its free ends. With `λ = ln(b/a)`, `c = a² / (b² - a²)` and
-/// `K = E α ΔT / (2 (1 - ν) λ)`,
-///
-/// ```text
-/// σ_r = K (-ln(b/r) - c (1 - b²/r²) λ),   σ_θ = K (1 - ln(b/r) - c (1 + b²/r²) λ),   σ_z = σ_r + σ_θ .
-/// ```
-///
-/// Both surfaces and the cross-section are free of force. The axial strain is uniform and equals the mean of `α θ` over the cross-section, where the mean of
-/// `ln(b/r)` is `1/2 - c λ`. The radial displacement is r times the hoop strain.
-fn cylinder(x: Vector) -> Cylinder {
-    let [a, b] = CYLINDER_RADII;
-    let [inner, outer] = CYLINDER_TEMPERATURES;
-    let (e, nu, alpha) = (CYLINDER_YOUNG, CYLINDER_POISSON, CYLINDER_EXPANSION);
-    let r = x[0].hypot(x[1]);
-    let (whole, part) = ((b / a).ln(), (b / r).ln());
-    let share = a * a / (b * b - a * a);
-    let factor = cylinder_scale() / (2.0 * (1.0 - nu) * whole);
-    let radial = factor * (-part - share * (1.0 - (b / r).powi(2)) * whole);
-    let hoop = factor * (1.0 - part - share * (1.0 + (b / r).powi(2)) * whole);
-    let axial = radial + hoop;
-    let temperature = outer + (inner - outer) * part / whole;
-    let mean = outer + (inner - outer) * (0.5 / whole - share);
-    let hoop_strain = alpha * (temperature - STRESS_FREE) + (hoop - nu * (radial + axial)) / e;
-    let axes = [[x[0] / r, -x[1] / r, 0.0], [x[1] / r, x[0] / r, 0.0], [0.0, 0.0, 1.0]];
-    Cylinder {
-        temperature,
-        displacement: [x[0] * hoop_strain, x[1] * hoop_strain, alpha * (mean - STRESS_FREE) * x[2]],
-        stress: turned(axes, [[radial, 0.0, 0.0], [0.0, hoop, 0.0], [0.0, 0.0, axial]]),
-        hoop,
-    }
-}
-
 /// From conduction to stress. A slice of a quarter of the cylinder has symmetry conditions on its cuts, and its ends move apart by the exact axial strain, so that it
 /// behaves like the middle of a long cylinder.
 ///
@@ -986,7 +906,7 @@ fn hollow_cylinder_with_radial_heat_flow() {
     let [a, b] = CYLINDER_RADII;
     let scale = cylinder_scale();
     for (radius, expected) in [(a, -0.8743), (b, 0.5543)] {
-        let hoop = cylinder([radius, 0.0, 0.0]).hoop / scale;
+        let hoop = cylinder(CYLINDER_POISSON, [radius, 0.0, 0.0]).hoop / scale;
         assert!((hoop - expected).abs() < 5e-5, "the values in the book: {hoop} and {expected}");
     }
     let (whole, share) = ((b / a).ln(), a * a / (b * b - a * a));
@@ -1013,7 +933,7 @@ fn hollow_cylinder_with_radial_heat_flow() {
         let coefficients = Coefficients { values: [CYLINDER_EXPANSION; 3], axes: IDENTITY };
         let [x, y, z] = IDENTITY;
         let supports = [("x0", x), ("y0", y), ("bottom", z), ("top", z)].map(|(name, d)| (name, along(&[d])));
-        let exact = |x: Vector| cylinder(x).displacement;
+        let exact = |x: Vector| cylinder(CYLINDER_POISSON, x).displacement;
         let loads = ElasticLoads {
             displacements: named([("top", VectorValue::Function(&exact))]),
             ..Default::default()
@@ -1023,11 +943,11 @@ fn hollow_cylinder_with_radial_heat_flow() {
         let (found, stresses) =
             solve(&mesh, &model(&steel, &coefficients, supports), &loads, &temperature, scale * area, &case);
 
-        let exact_stress = |x: Vector| cylinder(x).stress;
+        let exact_stress = |x: Vector| cylinder(CYLINDER_POISSON, x).stress;
         let hoop_error = |x: Vector, [xx, yy, _, _, _, xy]: [f64; 6]| {
             let hoop =
                 (xx * x[1] * x[1] + yy * x[0] * x[0] - 2.0 * xy * x[0] * x[1]) / (x[0] * x[0] + x[1] * x[1]);
-            (hoop - cylinder(x).hoop).abs() / scale
+            (hoop - cylinder(CYLINDER_POISSON, x).hoop).abs() / scale
         };
         let all_points = stresses.iter().flatten().zip(stress_points(&mesh).into_iter().flatten());
         let at_points = all_points.map(|(&stress, x)| hoop_error(x, stress)).fold(0.0, f64::max);
@@ -1115,7 +1035,7 @@ fn nafems_le10_thick_plate_under_pressure() {
         let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
         let loads = ElasticLoads { pressures: named([("top", Value::Uniform(1e6))]), ..Default::default() };
         let found = problem.solve(&loads).expect("valid loads");
-        let stresses = problem.stresses(&found.values, None).expect("a value per node");
+        let stresses = problem.stresses(&found, None).expect("a value per node");
         stress_at_node(&mesh, &stresses, node_at(mesh.nodes(), [2.0, 0.0, 0.6]))[1]
     });
     assert_target(found, -5.38e6, 0.03);

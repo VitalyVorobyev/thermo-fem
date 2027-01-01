@@ -147,12 +147,29 @@ impl Elasticity {
         }
         let shear = young / (2.0 * (1.0 + poisson));
         let lame = 2.0 * shear * poisson / (1.0 - 2.0 * poisson);
+        Ok(Self::from_lame(shear, lame))
+    }
+
+    /// Isotropic material with Young's modulus `E` and bulk modulus `K` in Pa, which must be above `E / 9`. For a material that hardly changes its volume, a rounded
+    /// Poisson's ratio `1/2 - E / (6 K)` would change `K` substantially.
+    pub fn from_bulk_modulus(young: f64, bulk: f64) -> Result<Self, MaterialError> {
+        check_positive("Young's modulus", young)?;
+        check_positive("bulk modulus", bulk)?;
+        if bulk <= young / 9.0 {
+            return Err(MaterialError::Unstable("the bulk modulus is not above a ninth of Young's modulus"));
+        }
+        // 1/G = 3/E - 1/(3 K).
+        let shear = 1.0 / (3.0 / young - 1.0 / (3.0 * bulk));
+        Ok(Self::from_lame(shear, bulk - 2.0 / 3.0 * shear))
+    }
+
+    fn from_lame(shear: f64, lame: f64) -> Self {
         let entry = |i: usize, j: usize| match (i < 3, j < 3) {
             (true, true) => lame + if i == j { 2.0 * shear } else { 0.0 },
             (false, false) if i == j => shear,
             _ => 0.0,
         };
-        Ok(Self { matrix: std::array::from_fn(|i| std::array::from_fn(|j| entry(i, j))) })
+        Self { matrix: std::array::from_fn(|i| std::array::from_fn(|j| entry(i, j))) }
     }
 
     /// Orthotropic material with its axes in the given directions.
