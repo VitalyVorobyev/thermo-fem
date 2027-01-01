@@ -8,6 +8,7 @@ use thermo_fem::material::{Elasticity, EngineeringConstants, Expansion, Material
 use thermo_fem::thermal::Value;
 
 use crate::problem::{Case, File, Material, PrincipalValues, ProblemError, invalid, orientation};
+use crate::property::{ExpansionEntry, Form, Property};
 
 /// Mechanical loads and prescribed displacements of one case. They do not depend on time. Keys are names in the mesh.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -44,7 +45,7 @@ impl MechanicalLoads {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(
     untagged,
     expecting = "expected a number or a table with the values for 12, 13 and 23, such as { 12 = 0.1, 13 = 0.3, 23 = 0.3 }"
@@ -57,9 +58,9 @@ pub(crate) enum PoissonRatios {
 /// Values for the pairs of material axes 23, 13 and 12, in the order of [`EngineeringConstants`].
 ///
 /// Read from a map and not as a struct with these keys, which the reader would also fill from a list. Its order would be a guess.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(try_from = "PairsEntry")]
-pub(crate) struct Pairs([f64; 3]);
+pub(crate) struct Pairs(pub [f64; 3]);
 
 #[derive(Deserialize)]
 #[serde(
@@ -120,7 +121,7 @@ pub(crate) fn elastic_model(
         let Some(material) = file.materials.get(&region.material) else { continue };
         let at = format!("materials.{}", region.material);
         let orientation = orientation(name, region)?;
-        let (elasticity, poisson) = elasticity(&at, material, &orientation)?;
+        let (elasticity, poisson) = elasticity(&at, material, &orientation, has_temperature)?;
         model.elasticities.insert(name.clone(), elasticity);
         if let Some(formulation) = formulation(name, region.formulation.as_deref(), poisson)? {
             model.formulations.insert(name.clone(), formulation);
@@ -129,9 +130,15 @@ pub(crate) fn elastic_model(
             model.densities.insert(name.clone(), density);
         }
         if let Some(expansion) = &material.expansion {
-            let expansion = match expansion {
+            let constant = |value: &PrincipalValues| match value {
                 PrincipalValues::Isotropic(value) => Expansion::isotropic(*value),
                 PrincipalValues::Orthotropic(values) => Expansion::orthotropic(*values, &orientation),
+            };
+            let expansion = match expansion {
+                ExpansionEntry::Constant(value) => constant(value),
+                ExpansionEntry::Table { reference, table } => {
+                    table.map(constant).and_then(|points| Expansion::table(*reference, points))
+                }
             };
             let expansion = expansion.map_err(|e| invalid(format!("{at}.expansion"), e.to_string()))?;
             model.expansions.insert(name.clone(), expansion);
@@ -144,6 +151,17 @@ pub(crate) fn elastic_model(
         });
         match own.transpose()?.or(common) {
             Some(temperature) => {
+                // The input is enough to know this, so it must not take a calculation of the temperature.
+                let expansion = model.expansions.get(name);
+                if expansion.is_some_and(|expansion| expansion.tensor(temperature).is_none()) {
+                    let key = if region.stress_free.is_some() {
+                        format!("regions.{name}.stress_free")
+                    } else {
+                        "stress_free".to_owned()
+                    };
+                    let problem = format!("{temperature} K is outside the table `{at}.expansion`");
+                    return Err(invalid(key, problem));
+                }
                 model.stress_free_temperatures.insert(name.clone(), temperature);
             }
             None if has_temperature => {
@@ -179,10 +197,116 @@ fn formulation(
     }
 }
 
-/// Elasticity of a material, and its Poisson's ratio if it is isotropic.
+/// Constants of a material at one temperature.
+struct Constants {
+    young: Option<PrincipalValues>,
+    poisson: Option<PoissonRatios>,
+    shear: Option<Pairs>,
+    bulk: Option<f64>,
+    /// In K, if the constants depend on it.
+    temperature: Option<f64>,
+}
+
+impl Constants {
+    fn impossible(&self, at: &str, error: &MaterialError) -> ProblemError {
+        let problem = match self.temperature {
+            Some(temperature) => format!("at {temperature} K: {error}"),
+            None => error.to_string(),
+        };
+        invalid(at, problem)
+    }
+}
+
+/// Elasticity of a material, and its largest Poisson's ratio if it is isotropic.
 fn elasticity(
     at: &str,
     material: &Material,
+    orientation: &Orientation,
+    has_temperature: bool,
+) -> Result<(Elasticity, Option<f64>), ProblemError> {
+    fn temperatures<V: Form>(entry: &Option<Property<V>>) -> Option<Vec<f64>> {
+        Some(entry.as_ref()?.table()?.temperatures().collect())
+    }
+    let constants = |temperature: f64, is_table: bool| Constants {
+        young: material.young.as_ref().and_then(|entry| entry.at(temperature)),
+        poisson: material.poisson.as_ref().and_then(|entry| entry.at(temperature)),
+        shear: material.shear.as_ref().and_then(|entry| entry.at(temperature)),
+        bulk: material.bulk.as_ref().and_then(|entry| entry.at(temperature)),
+        temperature: is_table.then_some(temperature),
+    };
+    let tables: Vec<(&str, Vec<f64>)> = [
+        ("young", temperatures(&material.young)),
+        ("poisson", temperatures(&material.poisson)),
+        ("shear", temperatures(&material.shear)),
+        ("bulk", temperatures(&material.bulk)),
+    ]
+    .into_iter()
+    .filter_map(|(key, temperatures)| Some((key, temperatures?)))
+    .collect();
+    let Some((key, _)) = tables.first() else {
+        return elasticity_at(at, &constants(0.0, false), orientation);
+    };
+    if !has_temperature {
+        let problem = "a list of temperatures needs the conductivity of the materials";
+        return Err(invalid(format!("{at}.{key}"), problem));
+    }
+    check_entries(at, material)?;
+    // The elasticity is known where all tables are. Every temperature of any of them counts, so that each property has all its bends.
+    let low = tables.iter().filter_map(|(_, t)| t.first()).fold(0.0, |low: f64, &t| low.max(t));
+    let high = tables.iter().filter_map(|(_, t)| t.last()).fold(f64::INFINITY, |high, &t| high.min(t));
+    if low >= high {
+        return Err(invalid(at, "the tables of the elastic constants have no temperatures in common"));
+    }
+    let mut common: Vec<f64> = tables.iter().flat_map(|(_, t)| t).copied().collect();
+    common.retain(|t| (low..=high).contains(t));
+    common.sort_by(f64::total_cmp);
+    common.dedup();
+    let (mut points, mut largest) = (Vec::new(), None);
+    for temperature in common {
+        let (elasticity, poisson) = elasticity_at(at, &constants(temperature, true), orientation)?;
+        points.push((temperature, elasticity));
+        largest = poisson.map(|poisson| largest.map_or(poisson, |largest: f64| largest.max(poisson)));
+    }
+    let table = Elasticity::table(points).map_err(|error| invalid(at, error.to_string()))?;
+    Ok((table, largest))
+}
+
+/// Checks every value in the tables of the elastic constants on its own. An entry outside the temperatures that all tables have in common would otherwise only show in the
+/// values interpolated from it.
+fn check_entries(at: &str, material: &Material) -> Result<(), ProblemError> {
+    fn check<V>(
+        at: &str,
+        key: &str,
+        entry: &Option<Property<V>>,
+        expected: &str,
+        is_possible: impl Fn(&V) -> bool,
+    ) -> Result<(), ProblemError> {
+        let Some(table) = entry.as_ref().and_then(Property::table) else { return Ok(()) };
+        match table.pairs().iter().find(|(_, value)| !is_possible(value)) {
+            Some((temperature, _)) => Err(invalid(
+                format!("{at}.{key}"),
+                format!("the value at {temperature} K must be {expected}"),
+            )),
+            None => Ok(()),
+        }
+    }
+    let is_positive = |value: &f64| *value > 0.0 && value.is_finite();
+    check(at, "young", &material.young, "positive", |young| match young {
+        PrincipalValues::Isotropic(value) => is_positive(value),
+        PrincipalValues::Orthotropic(values) => values.iter().all(is_positive),
+    })?;
+    check(at, "poisson", &material.poisson, "between -1 and 0.5", |poisson| match poisson {
+        PoissonRatios::Isotropic(ratio) => *ratio > -1.0 && *ratio < 0.5,
+        // Their limits depend on the other constants.
+        PoissonRatios::Orthotropic(_) => true,
+    })?;
+    check(at, "shear", &material.shear, "positive", |shear| shear.0.iter().all(is_positive))?;
+    check(at, "bulk", &material.bulk, "positive", is_positive)
+}
+
+fn elasticity_at(
+    at: &str,
+    material: &Constants,
     orientation: &Orientation,
 ) -> Result<(Elasticity, Option<f64>), ProblemError> {
     let missing = |key| invalid(format!("{at}.{key}"), "missing, but needed for the deformation");
@@ -203,7 +327,7 @@ fn elasticity(
             }
         };
         let elasticity =
-            Elasticity::from_bulk_modulus(young, bulk).map_err(|error| invalid(at, error.to_string()))?;
+            Elasticity::from_bulk_modulus(young, bulk).map_err(|error| material.impossible(at, &error))?;
         return Ok((elasticity, Some(0.5 - young / (6.0 * bulk))));
     }
     let poisson = material.poisson.as_ref().ok_or_else(|| missing("poisson"))?;
@@ -231,7 +355,7 @@ fn elasticity(
         PoissonRatios::Isotropic(ratio) => Some(*ratio),
         PoissonRatios::Orthotropic(_) => None,
     };
-    elasticity.map(|elasticity| (elasticity, ratio)).map_err(|error| invalid(at, error.to_string()))
+    elasticity.map(|elasticity| (elasticity, ratio)).map_err(|error| material.impossible(at, &error))
 }
 
 fn support(at: &str, entry: &SupportEntry) -> Result<Support, ProblemError> {

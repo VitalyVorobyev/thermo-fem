@@ -12,6 +12,7 @@ use thermo_fem::thermal::{ConductionModel, ThermalLoads, Value};
 use crate::mechanical::{
     MechanicalLoads, Pairs, PoissonRatios, SupportEntry, elastic_model, mechanical_loads,
 };
+use crate::property::{ExpansionEntry, Property};
 
 /// Content of a problem file.
 #[derive(Debug, Clone)]
@@ -194,17 +195,17 @@ struct TransientEntry {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Material {
-    conductivity: Option<PrincipalValues>,
+    conductivity: Option<Property<PrincipalValues>>,
     pub density: Option<f64>,
-    specific_heat: Option<f64>,
-    pub young: Option<PrincipalValues>,
-    pub poisson: Option<PoissonRatios>,
-    pub shear: Option<Pairs>,
-    pub bulk: Option<f64>,
-    pub expansion: Option<PrincipalValues>,
+    specific_heat: Option<Property<f64>>,
+    pub young: Option<Property<PrincipalValues>>,
+    pub poisson: Option<Property<PoissonRatios>>,
+    pub shear: Option<Property<Pairs>>,
+    pub bulk: Option<Property<f64>>,
+    pub expansion: Option<ExpansionEntry>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged, expecting = "expected a number or a list of three numbers")]
 pub(crate) enum PrincipalValues {
     Isotropic(f64),
@@ -330,6 +331,15 @@ enum NumberCourse {
 /// source = { board = [[0.0, 0.0], [30.0, 6e5], [300.0, 6e5], [300.0, 0.0]] }
 /// ```
 ///
+/// All properties except the density can be lists of pairs of temperature and value, linear in between. For an orthotropic elasticity or one with a bulk modulus, this holds for the matrix instead of the constants. Every temperature of the result must lie within them. An expansion then needs the temperature
+/// from which its coefficients count, which is not the one without stress:
+///
+/// ```toml
+/// [materials.aluminium]
+/// conductivity = [["20 °C", 167.0], ["100 °C", 175.0]]
+/// expansion = { reference = "20 °C", table = [["-50 °C", 21.8e-6], ["100 °C", 23.9e-6]] }
+/// ```
+///
 /// With supports, the problem also has a deformation, in a transient problem at every output time:
 ///
 /// ```toml
@@ -425,16 +435,18 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
         return Err(invalid(format!("materials.{name}"), "no region has this material"));
     }
     for (name, material) in &file.materials {
-        for (key, value) in [("density", material.density), ("specific_heat", material.specific_heat)] {
+        let density = material.density.as_ref().map(|value| vec![value]);
+        let specific_heat = material.specific_heat.as_ref().map(Property::values);
+        for (key, values) in [("density", density), ("specific_heat", specific_heat)] {
             let at = || format!("materials.{name}.{key}");
-            match value {
-                Some(value) if !(value > 0.0 && value.is_finite()) => {
-                    return Err(invalid(at(), format!("must be positive and finite, not {value}")));
-                }
-                None if file.transient.is_some() => {
+            let Some(values) = values else {
+                if file.transient.is_some() {
                     return Err(invalid(at(), "missing, but needed for a transient problem"));
                 }
-                _ => {}
+                continue;
+            };
+            if let Some(value) = values.into_iter().find(|value| !(**value > 0.0 && value.is_finite())) {
+                return Err(invalid(at(), format!("must be positive and finite, not {value}")));
             }
         }
     }
@@ -709,10 +721,14 @@ fn conductivity(
     material: &Material,
 ) -> Result<Option<Conductivity>, ProblemError> {
     let orientation = orientation(name, region)?;
+    let constant = |value: &PrincipalValues| match value {
+        PrincipalValues::Isotropic(value) => Conductivity::isotropic(*value),
+        PrincipalValues::Orthotropic(values) => Conductivity::orthotropic(*values, &orientation),
+    };
     match &material.conductivity {
         None => return Ok(None),
-        Some(PrincipalValues::Isotropic(value)) => Conductivity::isotropic(*value),
-        Some(PrincipalValues::Orthotropic(values)) => Conductivity::orthotropic(*values, &orientation),
+        Some(Property::Constant(value)) => constant(value),
+        Some(Property::Table(table)) => table.map(constant).and_then(Conductivity::table),
     }
     .map(Some)
     .map_err(|error| invalid(format!("materials.{}.conductivity", region.material), error.to_string()))
@@ -734,9 +750,13 @@ fn transient(entry: &TransientEntry, file: &File) -> Result<Transient, ProblemEr
     let mut capacities = BTreeMap::new();
     for (name, region) in &file.regions {
         let material = file.materials.get(&region.material);
-        if let Some((density, heat)) = material.and_then(|m| m.density.zip(m.specific_heat)) {
+        if let Some((density, heat)) = material.and_then(|m| m.density.zip(m.specific_heat.as_ref())) {
+            let capacity = match heat {
+                Property::Constant(heat) => HeatCapacity::constant(density * heat),
+                Property::Table(table) => table.map(|heat| Ok(density * heat)).and_then(HeatCapacity::table),
+            };
             // Each is valid on its own, but the product can overflow.
-            let capacity = HeatCapacity::constant(density * heat).map_err(|error| {
+            let capacity = capacity.map_err(|error| {
                 invalid(format!("materials.{}.specific_heat", region.material), error.to_string())
             })?;
             capacities.insert(name.clone(), capacity);

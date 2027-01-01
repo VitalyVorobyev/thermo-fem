@@ -131,15 +131,17 @@ linear elements.
 ## 9. Temperature-dependent properties
 
 Conductivity, heat capacity, elasticity and expansion as tables over temperature, linear in between; an error outside a table. Conduction becomes
-nonlinear with a symmetric iteration matrix, heat is stored as enthalpy. Elasticity has one matrix per temperature field. An expansion table
-needs its reference temperature.
+nonlinear: GMRES applies the exact derivative, with the factorization of its symmetric part as the preconditioner. Heat is stored as enthalpy. Elasticity has one matrix per
+temperature field. An expansion table needs its reference temperature.
 
-- [ ] Steady slab and cylinder with linear conductivity against Kirchhoff's transformation: within 1e-10 where the elements contain the
-      solution, otherwise order 3.
-- [ ] Transient: energy balance within 1e-10; manufactured solution with order 2 in time and 3 in space.
-- [ ] Held and free bar with temperature-dependent expansion and modulus: closed form within 1e-10.
-- [ ] Assembly with all properties as tables: CalculiX parity 1e-4 for T and u.
-- [ ] Constant tables give the results of constant properties; models without tables take no longer than before.
+- [x] Steady slab and cylinder with linear conductivity against Kirchhoff's transformation: within 1e-10 where the elements contain the
+      solution, otherwise order 3. *1.4e-15; cylinder 3.03 and 3.01, slab 2.94 and 2.88 with errors of 1e-5 of the range*
+- [x] Transient: energy balance within 1e-10; manufactured solution with order 2 in time and 3 in space. *1e-13, and 9.5e-11 after steps of
+      5·10⁷ s; orders 2.00 and 3.02*
+- [x] Held and free bar with temperature-dependent expansion and modulus: closed form within 1e-10. *1e-13*
+- [x] Assembly with all properties as tables: CalculiX parity 1e-4 for T and u. *`cold_start_assembly`: 4.1e-5 and 3.0e-5*
+- [x] Constant tables give the results of constant properties; models without tables take no longer than before. *Within 1e-13 K;
+      -1.5 % to +0.2 % instructions in four cases on one thread*
 
 ## 10. Meshes that do not match
 

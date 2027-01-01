@@ -36,7 +36,7 @@ Two parts that touch or overlap without any common node positions are *not* dete
 
 ## Steady heat conduction
 
-- Isotropic or orthotropic conductivity per region, orthotropic with any orientation of the material axes. From Rust, it can [depend on temperature](heat-conduction.md#conductivity-that-depends-on-temperature), as a table that must cover all temperatures of the region.
+- Isotropic or orthotropic conductivity per region, orthotropic with any orientation of the material axes. It can [depend on temperature](heat-conduction.md#conductivity-that-depends-on-temperature), as a table that must cover all temperatures of the region.
 - Prescribed temperature on surfaces and node sets, heat flux, convection and [radiation to the surroundings](#radiation) on surfaces, heat sources in regions. Values may depend on position.
 - Any number of load cases that differ in their values share one factorization of the matrix, if it is solved directly. With radiation or a conductivity that depends on temperature, every case has its own iteration.
 - Every result reports the net heat flow of each surface with a condition and each region with a source. The sum is zero up to rounding, which confirms
@@ -78,7 +78,7 @@ Used from Rust or with a [problem file](usage.md#transient-problems). Everything
 - Alternatively, from Rust only, TR-BDF2 or backward Euler with step sizes you choose for each part of the time axis.
 - Each result reports the heat that entered the body through each surface and from each region since the start, and the heat stored. Their difference
   shows the influence of rounding.
-- From Rust, the heat capacity of a region can [depend on temperature](time-integration.md#heat-capacity-that-depends-on-temperature), as a table that must cover all temperatures of the region. A peak describes latent heat.
+- The heat capacity of a region can [depend on temperature](time-integration.md#heat-capacity-that-depends-on-temperature), as a table that must cover all temperatures of the region. A peak describes latent heat.
 - A part may be fully insulated.
 
 Loads may jump where two parts of the time axis meet; in a problem file, jumps are found in the tables. Automatic steps are short after a jump. If you choose the steps, take several per time constant of the body: with TR-BDF2, much
@@ -94,7 +94,7 @@ Used from Rust or with a [problem file](usage.md#deformation), alone or after st
 - [Supports](thermo-elasticity.md#supports) on surfaces and node sets in one to three directions at any angle, with zero or given displacement, which may depend on position.
 - Pressure and traction on surfaces, forces on nodes, volume forces and gravity. Values may depend on position, but not on time.
 - [Thermal expansion](thermo-elasticity.md#interpolation-of-the-thermal-strain), isotropic or orthotropic, by an absolute temperature at every node, such as a result of heat conduction on the same mesh. Every region has its own stress-free temperature. On both sides of a [joint](#joints), each part expands with its own temperature.
-- From Rust, elasticity and expansion can [depend on temperature](thermo-elasticity.md#properties-that-depend-on-temperature), as tables that must cover all temperatures of the region.
+- Elasticity and expansion can [depend on temperature](thermo-elasticity.md#properties-that-depend-on-temperature), as tables that must cover all temperatures of the region.
 - Any number of load cases that differ in loads, temperatures and given displacements share one factorization, unless the elasticity depends on temperature.
 - Sparse Cholesky factorization, or conjugate gradients with [multigrid](linear-solvers.md#multigrid) if the factor would need more than 2 GB (8 GB with nearly incompressible regions), which is the case for compact models from about 60 000 nodes: a cube with a million unknowns took 4 s and 5 GB. If a part is held so weakly that rounding could decide
   its displacement, both [report an error](linear-solvers.md).
