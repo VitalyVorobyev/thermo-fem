@@ -60,13 +60,14 @@
 //! ```
 //!
 //! # Modules
-//! Most programs need only [`mesh`], [`material`], [`thermal`], [`elastic`], [`recover`] and [`surface`], and a solver from [`linsolve`]. The
+//! Most programs need only [`mesh`], [`material`], [`thermal`], [`elastic`], [`recover`] and [`surface`], and a solver from [`linsolve`]. [`enclosure`] has the view factors between surfaces. The
 //! modules [`assembly`] and [`element`] and the traits in [`linsolve`] are for solvers and evaluations of your own. They change more often between versions.
 
 pub mod assembly;
 mod constraint;
 pub mod elastic;
 pub mod element;
+pub mod enclosure;
 mod integrate;
 pub mod linsolve;
 pub mod material;

@@ -237,6 +237,136 @@ pub fn add_part(mesh: &mut MeshData, whole: &str, name: &str, select: impl Fn([f
     mesh.surfaces.push((name.to_owned(), part));
 }
 
+/// Adds the surface `name`: every face on the boundary of the body whose three corners `select` accepts. Unlike [`add_faces`], it leaves out the faces
+/// inside the body in the same plane.
+pub fn add_outer_faces(mesh: &mut MeshData, name: &str, select: impl Fn([f64; 3]) -> bool) {
+    add_faces(mesh, name, select);
+    let mut count = HashMap::new();
+    for e in 0..mesh.elements.len() {
+        for face in TET4_FACES {
+            *count.entry(sorted(face.map(|c| mesh.elements.nodes(e)[c]))).or_insert(0) += 1;
+        }
+    }
+    let is_outer = |a, b, c| count[&sorted([a, b, c])] == 1;
+    match mesh.surfaces.last_mut() {
+        Some((_, Triangles::Tri3(all))) => all.retain(|&[a, b, c]| is_outer(a, b, c)),
+        Some((_, Triangles::Tri6(all))) => all.retain(|&[a, b, c, ..]| is_outer(a, b, c)),
+        None => {}
+    }
+}
+
+/// Body between surfaces that are divided into the same triangles: `levels[k][i]` is the position of point `i` in surface `k`. Every prism between two
+/// neighbouring levels becomes three tetrahedra with straight edges. The first surface is called `bottom`, the last one `top`, and the rest of the boundary
+/// `side`; that one is missing if the surfaces are closed.
+pub fn layered(degree: Degree, triangles: &[[usize; 3]], levels: &[Vec<[f64; 3]>]) -> MeshData {
+    let points = levels[0].len();
+    let mut mesh = Corners { nodes: levels.concat(), tets: Vec::new() };
+    for low in (0..levels.len() - 1).map(|k| k * points) {
+        for &triangle in triangles {
+            // The diagonal of every side starts below at the point with the smaller number, so that neighbours agree.
+            let [a, b, c] = sorted(triangle).map(|n| n + low);
+            let [d, e, f] = [a, b, c].map(|n| n + points);
+            for mut tet in [[a, b, c, f], [a, b, e, f], [a, d, e, f]] {
+                if volume(tet.map(|n| mesh.nodes[n])) < 0.0 {
+                    tet.swap(1, 2);
+                }
+                mesh.tets.push(tet);
+            }
+        }
+    }
+    let last = points * (levels.len() - 1);
+    let mut groups = [("bottom", Vec::new()), ("top", Vec::new()), ("side", Vec::new())];
+    for face in mesh.boundary() {
+        let group = if face.iter().all(|&n| n < points) {
+            0
+        } else if face.iter().all(|&n| n >= last) {
+            1
+        } else {
+            2
+        };
+        groups[group].1.push(face);
+    }
+    let surfaces = groups.into_iter().filter(|(_, faces)| !faces.is_empty()).collect();
+    mesh.finish(degree, "body", surfaces, |x| x)
+}
+
+/// Solid cylinder around the z axis with nodes at the ascending `radii` and `heights`, for surfaces see [`layered`]. Circles are regular polygons with `sectors` corners and
+/// **the area of the circle**, so their corners lie slightly outside. View factors then converge much faster than with corners on the circle: with 24 sectors, that of two discs
+/// is wrong by 1e-5 instead of 2.4e-3.
+pub fn cylinder(degree: Degree, radii: &[f64], heights: &[f64], sectors: usize) -> MeshData {
+    let angle = 2.0 * PI / sectors as f64;
+    let stretch = (angle / angle.sin()).sqrt();
+    let mut points = vec![[0.0; 2]];
+    for r in radii {
+        points.extend((0..sectors).map(|i| {
+            let (sin, cos) = (angle * i as f64).sin_cos();
+            [stretch * r * cos, stretch * r * sin]
+        }));
+    }
+    let mut triangles = Vec::new();
+    for i in 0..sectors {
+        let at = |ring: usize, i: usize| 1 + ring * sectors + i % sectors;
+        triangles.push([0, at(0, i), at(0, i + 1)]);
+        for ring in 1..radii.len() {
+            let [a, b, c, d] = [at(ring - 1, i), at(ring, i), at(ring, i + 1), at(ring - 1, i + 1)];
+            triangles.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    let levels: Vec<Vec<_>> =
+        heights.iter().map(|&z| points.iter().map(|&[x, y]| [x, y, z]).collect()).collect();
+    layered(degree, &triangles, &levels)
+}
+
+/// Hollow sphere around the origin with one layer of elements. Both surfaces, `bottom` inside and `top` outside, are octahedra whose triangles are divided `level` times into four.
+/// Corners on both spheres, and for quadratic elements also the mid-edge nodes between them, lie exactly there.
+pub fn hollow_sphere(degree: Degree, radii: [f64; 2], level: usize) -> MeshData {
+    let on_sphere = |x: [f64; 3], radius: f64| {
+        let length = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+        x.map(|v| v / length * radius)
+    };
+    let middle = |a: [f64; 3], b: [f64; 3]| std::array::from_fn(|d| 0.5 * (a[d] + b[d]));
+    let mut points: Vec<[f64; 3]> = vec![
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+    ];
+    let mut triangles: Vec<[usize; 3]> =
+        (0..4).flat_map(|i| [[i, (i + 1) % 4, 4], [(i + 1) % 4, i, 5]]).collect();
+    for _ in 0..level {
+        let mut mid_nodes = MidNodes::new();
+        triangles = triangles
+            .into_iter()
+            .flat_map(|[a, b, c]| {
+                let [d, e, f] = [[a, b], [b, c], [a, c]].map(|edge| {
+                    *mid_nodes.entry(sorted(edge)).or_insert_with(|| {
+                        points.push(on_sphere(middle(points[edge[0]], points[edge[1]]), 1.0));
+                        points.len() - 1
+                    })
+                });
+                [[a, d, f], [d, b, e], [f, e, c], [d, e, f]]
+            })
+            .collect();
+    }
+    let levels = radii.map(|r| points.iter().map(|&x| on_sphere(x, r)).collect());
+    let mut mesh = layered(degree, &triangles, &levels);
+    if let Elements::Tet10(tets) = &mesh.elements {
+        // The corners are the first nodes, level by level.
+        let radius = |n: usize| radii[n / points.len()];
+        for tet in tets {
+            for (edge, &n) in EDGES.iter().zip(&tet[4..]) {
+                let [a, b] = edge.map(|c| tet[c]);
+                // Edges between the spheres are curved too, or coarse elements would fold over.
+                let direction = middle(points[a % points.len()], points[b % points.len()]);
+                mesh.nodes[n] = on_sphere(direction, 0.5 * (radius(a) + radius(b)));
+            }
+        }
+    }
+    mesh
+}
+
 fn centroid(nodes: &[[f64; 3]], corners: &[usize]) -> [f64; 3] {
     std::array::from_fn(|d| corners.iter().map(|&n| nodes[n][d]).sum::<f64>() / corners.len() as f64)
 }
