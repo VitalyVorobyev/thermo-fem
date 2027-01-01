@@ -73,7 +73,8 @@ manifest lists surfaces and node sets that are deliberately unused.
 2. **Global matrices are symmetric positive definite.** Constraints are eliminated, never penalized or enforced with
    multipliers. Nearly incompressible regions use the 3D Crouzeix-Raviart element (quadratic plus face and cell bubbles,
    discontinuous linear pressure), with pressure and cell bubble condensed out. The simpler quadratic / constant-pressure
-   element (B-bar) is unstable in 3D; do not use it (`book/src/incompressibility.md`). One Cholesky or CG path
+   element (B-bar) is unstable in 3D; do not use it (`book/src/incompressibility.md`). Elements of other regions carry the
+   bubbles of the faces they share with such a region and need a rule of degree 3 or more. One Cholesky or CG path
    then serves all physics.
 3. **Physics never names a solver.** `linsolve` offers a trait with separate analyse, factorize and solve steps, so
    time stepping and Newton iterations reuse work. A factorization owns its matrix, so that every solve can check the

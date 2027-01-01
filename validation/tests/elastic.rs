@@ -11,225 +11,28 @@ use thermo_fem::elastic::{
 };
 use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::material::EngineeringConstants;
-use thermo_fem::mesh::{Elements, Mesh, MeshData};
+use thermo_fem::mesh::{Mesh, MeshData};
 use thermo_fem::thermal::Value;
 use validation::elasticity::{
-    IDENTITY, Material, SIZE, SOLVER_PRECISION, Tensor, TensorField, Vector, VectorField, add_node, along,
-    apply, assert_balanced, assert_force, block_with_corners, body_axes, corner_supports, corner_values,
-    cross, difference, displacement_error, dot, from_voigt, largest, length, manufactured, material_axes,
-    materials, named, node_at, product, scaled, stress_error, sum, symmetric, tensor, transposed, turned,
-    voigt,
+    IDENTITY, Material, SIZE, SOLVER_PRECISION, Tensor, Vector, add_node, along, apply, assert_balanced,
+    assert_force, block_with_corners, body_axes, corner_supports, cross, difference, displacement_error, dot,
+    from_voigt, largest, length, manufactured, material_axes, materials, named, node_at, product, scaled,
+    stress_error, sum, tensor, transposed, turned, voigt,
+};
+use validation::exact::{
+    CURVATURE,
+    Condition::{Along, Fixed, Pressure, Traction},
+    Exact, FACES, STANDARD, STRESS, assert_solution, linear, normal, patch_gradient, patch_test, quadratic,
+    quadratic_stress, solve_block, stress_l2_error,
 };
 use validation::meshes::{Degree, add_part, ball, block, distorted_grid, divide};
-use validation::quadrature::{l2_error, tetrahedron};
-
-/// Name of a face, its axis, and the sign of its outward normal.
-type BlockFace = (&'static str, usize, f64);
+use validation::quadrature::l2_error;
 
 /// Round-off where no system of equations is solved.
 const ROUNDING: f64 = 1e-12;
 
-const FACES: [BlockFace; 6] =
-    [("x0", 0, -1.0), ("x1", 0, 1.0), ("y0", 1, -1.0), ("y1", 1, 1.0), ("z0", 2, -1.0), ("z1", 2, 1.0)];
 const CELLS: [usize; 3] = [4, 3, 3];
-// Comparison with exact solutions.
-
-/// What holds or loads a face of a block in a problem with a known solution.
-#[derive(Debug, Clone)]
-enum Condition {
-    Fixed,
-    /// Held along some directions. The part of the traction at right angles to them is applied.
-    Along(Vec<Vector>),
-    Traction,
-    /// The normal part of the traction as a pressure, and the rest as a traction.
-    Pressure,
-}
-use Condition::{Along, Fixed, Pressure, Traction};
-
-impl Condition {
-    /// The part of the traction `t` that the support provides.
-    fn carried(&self, t: Vector) -> Vector {
-        let part = |direction: Vector| scaled(dot(direction, t) / dot(direction, direction), direction);
-        match self {
-            Fixed => t,
-            Along(directions) => match directions[..] {
-                [a] => part(a),
-                [a, b] => difference(t, part(cross(a, b))),
-                _ => t,
-            },
-            Traction | Pressure => [0.0; 3],
-        }
-    }
-}
-
-struct Exact<'a> {
-    displacement: VectorField<'a>,
-    stress: TensorField<'a>,
-    body_force: VectorValue<'a>,
-}
-
-/// Outward normal of a face of a block.
-fn normal((_, axis, sign): BlockFace) -> Vector {
-    std::array::from_fn(|d| if d == axis { sign } else { 0.0 })
-}
-
-/// Solves for an exact solution in a block. The tractions are `σ n`, and the pressures `-n·σ n`. The node sets `points` are held with the
-/// exact displacement along the directions given for them.
-fn solve_block(
-    mesh: &Mesh,
-    material: &Material,
-    conditions: &[Condition; 6],
-    points: &[(&'static str, Vec<Vector>)],
-    exact: &Exact<'_>,
-) -> (Displacement, Vec<[[f64; 6]; 4]>) {
-    let stress = exact.stress;
-    let pressures: [_; 6] = FACES.map(|face| {
-        let n = normal(face);
-        move |x: Vector| -dot(n, apply(stress(x), n))
-    });
-    let tractions: [_; 6] = std::array::from_fn(|i| {
-        let n = normal(FACES[i]);
-        move |x: Vector| {
-            let traction = apply(stress(x), n);
-            match &conditions[i] {
-                Pressure => difference(traction, scaled(dot(n, traction), n)),
-                condition => difference(traction, condition.carried(traction)),
-            }
-        }
-    });
-    let mut model =
-        ElasticModel { elasticities: named([("body", material.elasticity())]), ..Default::default() };
-    let mut loads = ElasticLoads { body_forces: named([("body", exact.body_force)]), ..Default::default() };
-    for (i, condition) in conditions.iter().enumerate() {
-        let name = FACES[i].0.to_owned();
-        let support = match condition {
-            Fixed => Some(Support::fixed()),
-            Along(directions) => Some(along(directions)),
-            Traction | Pressure => None,
-        };
-        if let Some(support) = support {
-            model.supports.insert(name.clone(), support);
-            loads.displacements.insert(name.clone(), VectorValue::Function(exact.displacement));
-        }
-        if matches!(condition, Pressure) {
-            loads.pressures.insert(name.clone(), Value::Function(&pressures[i]));
-        }
-        if !matches!(condition, Fixed) {
-            loads.tractions.insert(name, VectorValue::Function(&tractions[i]));
-        }
-    }
-    for (name, directions) in points {
-        model.supports.insert((*name).to_owned(), along(directions));
-        loads.displacements.insert((*name).to_owned(), VectorValue::Function(exact.displacement));
-    }
-    let problem = Elastostatics::new(mesh, &model, &SparseCholesky).expect("valid model");
-    let found = problem.solve(&loads).expect("valid loads");
-    let stresses = problem.stresses(&found.values, None).expect("a value per node");
-    (found, stresses)
-}
-
-/// Solves for an exact solution whose stress is at most linear, with six sets of boundary conditions. Compares displacements,
-/// stresses and all forces. The traction on each face is linear, so its resultant is the area times the value at the centre.
-fn patch_test(degree: Degree, name: &str, material: &Material, exact: &Exact<'_>) {
-    let mesh = Mesh::new(block_with_corners(degree, SIZE, CELLS, 0.15)).expect("valid mesh");
-    let volume = SIZE.iter().product::<f64>();
-    let [x, y, z] = IDENTITY;
-    // The last entry tells whether the force of every support is known. If supports with oblique or equal directions share nodes, only
-    // their sum follows from the traction.
-    for (conditions_name, conditions, points, is_separate) in [
-        ("prescribed", [Fixed, Fixed, Fixed, Fixed, Fixed, Fixed], vec![], false),
-        ("tractions", [Fixed, Traction, Traction, Traction, Traction, Traction], vec![], true),
-        ("pressures", [Traction, Pressure, Pressure, Fixed, Traction, Pressure], vec![], true),
-        (
-            "rollers",
-            [Along(vec![x]), Traction, Along(vec![y]), Pressure, Pressure, Along(vec![z])],
-            vec![],
-            true,
-        ),
-        // Three directions meet at the edge of x0 and z1, and four, one of them redundant, at that of y0 and z1.
-        (
-            "oblique supports",
-            [
-                Along(vec![[1.0, 2.0, 2.0]]),
-                Traction,
-                Along(vec![[2.0, -1.0, 0.5], [0.0, 1.0, 1.0]]),
-                Traction,
-                Pressure,
-                Along(vec![[1.0, 1.0, -3.0], [0.0, 2.0, 1.0]]),
-            ],
-            vec![],
-            false,
-        ),
-        (
-            "three points",
-            [Traction, Traction, Traction, Traction, Traction, Traction],
-            corner_supports(),
-            true,
-        ),
-    ] {
-        let case = format!("{name}, {degree:?}, {conditions_name}");
-        let (found, stresses) = solve_block(&mesh, material, &conditions, &points, exact);
-        let displacement = displacement_error(&mesh, &found.values, exact.displacement);
-        let (stress, scale) = stress_error(&mesh, &stresses, exact.stress);
-        println!("{case}: displacement {displacement:.1e}, stress {:.1e}", stress / scale);
-        assert!(displacement <= SOLVER_PRECISION, "{case}: displacement error {displacement:e}");
-        assert!(stress <= SOLVER_PRECISION * scale, "{case}: stress error {stress:e} of {scale:e} Pa");
-
-        let resultants: [Vector; 6] = std::array::from_fn(|i| {
-            let (_, axis, sign) = FACES[i];
-            let centre = std::array::from_fn(|d| SIZE[d] * if d == axis { 0.5 * (1.0 + sign) } else { 0.5 });
-            scaled(volume / SIZE[axis], apply((exact.stress)(centre), normal(FACES[i])))
-        });
-        let force = largest(resultants);
-        assert_balanced(&found, force, &case);
-        let ForceBalance { supports, pressures, tractions, body_forces, .. } = &found.forces;
-        let mut carried = Vec::new();
-        for (i, condition) in conditions.iter().enumerate() {
-            let (name, resultant) = (FACES[i].0, resultants[i]);
-            let support = condition.carried(resultant);
-            carried.push(support);
-            let mut rest = difference(resultant, support);
-            if matches!(condition, Pressure) {
-                let n = normal(FACES[i]);
-                let normal_part = scaled(dot(n, resultant), n);
-                assert_force(pressures[name], normal_part, force, &format!("{case}: pressure on {name}"));
-                rest = difference(rest, normal_part);
-            }
-            if !matches!(condition, Fixed) {
-                assert_force(tractions[name], rest, force, &format!("{case}: traction on {name}"));
-            }
-            if is_separate && matches!(condition, Fixed | Along(_)) {
-                assert_force(supports[name], support, force, &format!("{case}: support {name}"));
-            }
-        }
-        for (name, _) in &points {
-            assert_force(supports[*name], [0.0; 3], force, &format!("{case}: support {name}"));
-        }
-        let all = sum(supports.values().copied());
-        assert_force(all, sum(carried), force, &format!("{case}: all supports"));
-        if let VectorValue::Uniform(value) = exact.body_force {
-            assert_force(body_forces["body"], scaled(volume, value), force, &format!("{case}: volume force"));
-        }
-    }
-}
-
 // Patch tests.
-
-/// Uniform stress in Pa, all components different.
-const STRESS: Tensor = [[30e6, -12e6, 8e6], [-12e6, -20e6, 15e6], [8e6, 15e6, 10e6]];
-/// Small rotation that belongs to the displacement but not to the strain.
-const ROTATION: Tensor = [[0.0, -4e-4, 2e-4], [4e-4, 0.0, -3e-4], [-2e-4, 3e-4, 0.0]];
-const OFFSET: Vector = [2e-5, -1e-5, 3e-5];
-
-fn linear(gradient: Tensor, x: Vector) -> Vector {
-    sum([OFFSET, apply(gradient, x)])
-}
-
-/// The displacement gradient of a uniform stress: its strain, plus a rotation.
-fn patch_gradient(material: &Material) -> Tensor {
-    let strain = material.strain(STRESS);
-    tensor(|i, j| strain[i][j] + ROTATION[i][j])
-}
 
 /// `u = u₀ + G x` has a uniform strain. Every element must reproduce it, whatever its shape.
 #[test]
@@ -242,25 +45,10 @@ fn uniform_strain_is_exact_on_distorted_meshes() {
                 stress: &|_| STRESS,
                 body_force: VectorValue::Uniform([0.0; 3]),
             };
-            patch_test(degree, name, &material, &exact);
+            let mesh = Mesh::new(block_with_corners(degree, SIZE, CELLS, 0.15)).expect("valid mesh");
+            patch_test(&format!("{name}, {degree:?}"), &mesh, STANDARD, &material, &exact, SOLVER_PRECISION);
         }
     }
-}
-
-/// Second derivatives `∂²u_k / ∂x_l ∂x_j` in 1/m, one symmetric matrix for each component of the displacement.
-const CURVATURE: [Tensor; 3] = [
-    [[4e-3, 2.5e-3, -3e-3], [2.5e-3, -9e-3, 3.5e-3], [-3e-3, 3.5e-3, 2e-3]],
-    [[-6e-3, 1e-3, 4e-3], [1e-3, 5e-3, -2e-3], [4e-3, -2e-3, 7e-3]],
-    [[3e-3, -5e-3, 1.5e-3], [-5e-3, -2e-3, 6e-3], [1.5e-3, 6e-3, -8e-3]],
-];
-
-fn quadratic(gradient: Tensor, x: Vector) -> Vector {
-    sum([linear(gradient, x), CURVATURE.map(|h| 0.5 * dot(x, apply(h, x)))])
-}
-
-fn quadratic_stress(material: &Material, gradient: Tensor, x: Vector) -> Tensor {
-    let bent = CURVATURE.map(|h| apply(h, x));
-    material.stress(symmetric(tensor(|i, j| gradient[i][j] + bent[i][j])))
 }
 
 /// `u_k = u₀_k + G_kj x_j + ½ x·H_k x` has a linear strain and stress, and needs a uniform volume force. Straight quadratic elements contain
@@ -271,11 +59,12 @@ fn linear_strain_is_exact_on_distorted_quadratic_meshes() {
     for (name, material) in materials() {
         let gradient = patch_gradient(&material);
         let exact = Exact {
-            displacement: &|x| quadratic(gradient, x),
-            stress: &|x| quadratic_stress(&material, gradient, x),
+            displacement: &|x| quadratic(gradient, CURVATURE, x),
+            stress: &|x| quadratic_stress(&material, gradient, CURVATURE, x),
             body_force: VectorValue::Uniform(material.body_force(CURVATURE)),
         };
-        patch_test(Degree::Quadratic, name, &material, &exact);
+        let mesh = Mesh::new(block_with_corners(Degree::Quadratic, SIZE, CELLS, 0.15)).expect("valid mesh");
+        patch_test(name, &mesh, STANDARD, &material, &exact, SOLVER_PRECISION);
     }
 }
 
@@ -324,7 +113,7 @@ fn rigid_motions_cause_no_stress_and_no_force() {
                 let stress = force / (size * size);
                 let largest_stress = |values: &[Vector]| {
                     problem
-                        .stresses(values, None)
+                        .stresses(&Displacement { values: values.to_vec(), ..Default::default() }, None)
                         .expect("a value per node")
                         .iter()
                         .flatten()
@@ -349,34 +138,6 @@ fn rigid_motions_cause_no_stress_and_no_force() {
 
 // Manufactured solution.
 
-/// `(∫ |σ_h - σ|² dV / ∫ |σ|² dV)^½` with all nine components, by a rule that is exact for the
-/// square of the leading error and at least two degrees above that of the stiffness: degree 5 for quadratic and 3 for linear elements.
-///
-/// In a straight element of uniform material, the stress is linear, so the values at the four points determine it.
-fn stress_l2_error(mesh: &Mesh, stresses: &[[[f64; 6]; 4]], exact: TensorField<'_>) -> f64 {
-    let rule = tetrahedron(if matches!(mesh.elements(), Elements::Tet10(_)) { 5 } else { 3 });
-    let (mut error, mut scale) = (0.0, 0.0);
-    for (e, stress) in stresses.iter().enumerate() {
-        let corners: [Vector; 4] = std::array::from_fn(|c| mesh.nodes()[mesh.elements().nodes(e)[c]]);
-        let [u, v, w] = [1, 2, 3].map(|c| difference(corners[c], corners[0]));
-        let determinant = dot(cross(u, v), w);
-        let at_corners = corner_values(stress);
-        for point in &rule {
-            let shares = [1.0 - point.xi.iter().sum::<f64>(), point.xi[0], point.xi[1], point.xi[2]];
-            let x = sum(shares.iter().zip(corners).map(|(&share, x)| scaled(share, x)));
-            let exact = voigt(exact(x));
-            for c in 0..6 {
-                let found: f64 = shares.iter().zip(&at_corners).map(|(share, s)| share * s[c]).sum();
-                // Shear components occur twice in the tensor.
-                let weight = point.weight * determinant * if c < 3 { 1.0 } else { 2.0 };
-                error += weight * (found - exact[c]).powi(2);
-                scale += weight * exact[c].powi(2);
-            }
-        }
-    }
-    (error / scale).sqrt()
-}
-
 /// Checks the observed orders of the L2 errors on the finest pair of distorted meshes with `cells` per direction.
 ///
 /// Four faces are fixed, one has a pressure with a tangential traction, and one a traction. With only three fixed faces, linear elements are so much
@@ -397,7 +158,7 @@ fn assert_orders(degree: Degree, order: f64, cells: &[usize]) {
                     body_force: VectorValue::Function(&body_force),
                 };
                 let conditions = [Fixed, Fixed, Fixed, Pressure, Traction, Fixed];
-                let (found, stresses) = solve_block(&mesh, &material, &conditions, &[], &exact);
+                let (found, stresses) = solve_block(&mesh, STANDARD, &material, &conditions, &[], &exact);
                 let largest_stress = stress_error(&mesh, &stresses, &stress).1;
                 assert_balanced(
                     &found,
@@ -494,7 +255,7 @@ fn a_block_under_fluid_pressure_has_equal_stress_in_all_directions() {
         let error = displacement_error(&mesh, &found.values, &exact);
         let stress = |x: Vector| tensor(|i, j| if i == j { -pressure(x) } else { 0.0 });
         let (stress, scale) =
-            stress_error(&mesh, &problem.stresses(&found.values, None).expect("a value per node"), &stress);
+            stress_error(&mesh, &problem.stresses(&found, None).expect("a value per node"), &stress);
         println!("{case}: displacement {error:.1e}, stress {:.1e}", stress / scale);
         assert!(error <= SOLVER_PRECISION, "{case}: displacement error {error:e}");
         assert!(stress <= SOLVER_PRECISION * scale, "{case}: stress error {stress:e} of {scale:e} Pa");
@@ -606,7 +367,7 @@ fn ball_errors(degree: Degree, level: usize) -> [f64; 2] {
     });
     // ∫ |x|² dV = 4 π / 5.
     let displacement = (squares.sum::<f64>() / (0.8 * PI)).sqrt() / length(contraction(x));
-    let stresses = problem.stresses(&found.values, None).expect("a value per node");
+    let stresses = problem.stresses(&found, None).expect("a value per node");
     let components = stresses
         .iter()
         .flatten()
@@ -707,11 +468,8 @@ fn stacked_bars_carry_their_own_weight() {
         assert_balanced(&found, scale, &format!("{degree:?}"));
         if degree == Degree::Quadratic {
             let error = displacement_error(&mesh, &found.values, &exact);
-            let (stress, scale) = stress_error(
-                &mesh,
-                &problem.stresses(&found.values, None).expect("a value per node"),
-                &stress,
-            );
+            let (stress, scale) =
+                stress_error(&mesh, &problem.stresses(&found, None).expect("a value per node"), &stress);
             println!("bars: displacement {error:.1e}, stress {:.1e}", stress / scale);
             assert!(error <= SOLVER_PRECISION, "displacement error {error:e}");
             assert!(stress <= SOLVER_PRECISION * scale, "stress error {stress:e} of {scale:e} Pa");
@@ -760,7 +518,7 @@ fn quadratic_elements_are_exact_in_pure_bending() {
     let [x, y, z] = IDENTITY;
     let conditions = [Along(vec![x]), Traction, Traction, Traction, Traction, Traction];
     let points = [("origin", vec![y, z]), ("corner_y", vec![z])];
-    let (found, stresses) = solve_block(&mesh, &material, &conditions, &points, &exact);
+    let (found, stresses) = solve_block(&mesh, STANDARD, &material, &conditions, &points, &exact);
     let error = displacement_error(&mesh, &found.values, exact.displacement);
     let (stress, scale) = stress_error(&mesh, &stresses, exact.stress);
     println!("pure bending: displacement {error:.1e}, stress {:.1e}", stress / scale);
@@ -922,11 +680,10 @@ fn blocks_slide_freely_on_inclined_planes() {
                 let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
                 let found = problem.solve(&loads).expect("valid loads");
                 let error = displacement_error(&mesh, &found.values, &|x| apply(strain, x));
-                let (difference, scale) = stress_error(
-                    &mesh,
-                    &problem.stresses(&found.values, None).expect("a value per node"),
-                    &|_| stress,
-                );
+                let (difference, scale) =
+                    stress_error(&mesh, &problem.stresses(&found, None).expect("a value per node"), &|_| {
+                        stress
+                    });
                 println!("{case}: displacement {error:.1e}, stress {:.1e}", difference / scale);
                 assert!(error <= SOLVER_PRECISION, "{case}: displacement error {error:e}");
                 assert!(difference <= SOLVER_PRECISION * scale, "{case}: stress error {difference:e} Pa");
@@ -989,7 +746,7 @@ fn general_problem(degree: Degree, q: Tensor) -> (Displacement, Vec<[[f64; 6]; 4
     };
     let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
     let found = problem.solve(&loads).expect("valid loads");
-    let stresses = problem.stresses(&found.values, None).expect("a value per node");
+    let stresses = problem.stresses(&found, None).expect("a value per node");
     (found, stresses)
 }
 
@@ -1163,7 +920,7 @@ fn load_cases_superpose() {
         };
         let found = problem.solve(&loads).expect("valid loads");
         let stresses = problem
-            .stresses(&found.values, None)
+            .stresses(&found, None)
             .expect("a value per node")
             .into_iter()
             .flatten()
@@ -1187,48 +944,6 @@ fn load_cases_superpose() {
 
 // Checks of the exact solutions themselves.
 
-/// Compares an exact solution with the equations by central differences: the stress with Hooke's law for the strain of the displacement, and the volume
-/// force with the divergence of the stress. For sines, the relative error is about `(a δ)² / 6 = 1e-9` with a step of
-/// `δ` = 3.5 µm and the wave number a, and rounding adds about `1e-16 |x| / δ = 1e-11`, relative to displacements of the size of strain times |x|.
-#[track_caller]
-fn assert_solution(
-    case: &str,
-    material: &Material,
-    displacement: VectorField<'_>,
-    stress: TensorField<'_>,
-    body_force: VectorField<'_>,
-) {
-    const STEP: f64 = 3.5e-6;
-    let shifted = |x: Vector, d: usize, step: f64| {
-        let mut x = x;
-        x[d] += step;
-        x
-    };
-    let (mut errors, mut scales) = ([0.0_f64; 2], [0.0_f64; 2]);
-    for i in 0..64 {
-        let x: Vector = std::array::from_fn(|d| SIZE[d] * ((i >> (2 * d)) % 4) as f64 / 3.0);
-        let slopes = [0, 1, 2].map(|d| {
-            let change = difference(displacement(shifted(x, d, STEP)), displacement(shifted(x, d, -STEP)));
-            scaled(0.5 / STEP, change)
-        });
-        let hooke = material.stress(symmetric(transposed(slopes)));
-        let divergence = sum([0, 1, 2].map(|d| {
-            let [after, before] = [STEP, -STEP].map(|step| stress(shifted(x, d, step)));
-            scaled(0.5 / STEP, difference(after[d], before[d]))
-        }));
-        errors[0] =
-            errors[0].max((0..3).map(|r| length(difference(hooke[r], stress(x)[r]))).fold(0.0, f64::max));
-        errors[1] = errors[1].max(length(sum([divergence, body_force(x)])));
-        scales[0] = scales[0].max(stress(x).into_iter().map(length).fold(0.0, f64::max));
-        scales[1] = scales[1].max(length(body_force(x)));
-    }
-    // Without a volume force, the scale is a change of the stress over the size of the block.
-    scales[1] = scales[1].max(scales[0] / SIZE[0]);
-    let errors = [errors[0] / scales[0], errors[1] / scales[1]];
-    println!("{case}: Hooke's law {:.1e}, equilibrium {:.1e}", errors[0], errors[1]);
-    assert!(errors.iter().all(|&e| e < 1e-7), "{case}: {errors:?}");
-}
-
 /// Needs nothing from the library.
 #[test]
 fn exact_solutions_satisfy_the_equations_of_elasticity() {
@@ -1248,8 +963,8 @@ fn exact_solutions_satisfy_the_equations_of_elasticity() {
         assert_solution(
             &format!("{name}, quadratic"),
             &material,
-            &|x| quadratic(gradient, x),
-            &|x| quadratic_stress(&material, gradient, x),
+            &|x| quadratic(gradient, CURVATURE, x),
+            &|x| quadratic_stress(&material, gradient, CURVATURE, x),
             &|_| material.body_force(CURVATURE),
         );
         assert_solution(

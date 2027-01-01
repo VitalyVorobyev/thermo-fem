@@ -325,6 +325,25 @@ pub fn ball(degree: Degree, level: usize) -> MeshData {
     mesh.finish(degree, "ball", vec![("sphere", boundary)], project)
 }
 
+/// The octahedron with the corners `±e_d`, divided at its centre into eight quadratic tetrahedra with straight edges. Each one is a region of its own, `t0` to `t7`. The
+/// surface is `sphere`, and `inside` has the twelve faces between the elements.
+pub fn octahedron() -> MeshData {
+    let mut mesh = ball(Degree::Quadratic, 0);
+    let Elements::Tet10(elements) = &mesh.elements else { unreachable!("quadratic elements requested") };
+    for nodes in elements {
+        for (edge, &middle) in EDGES.iter().zip(&nodes[4..]) {
+            let [a, b] = edge.map(|c| mesh.nodes[nodes[c]]);
+            mesh.nodes[middle] = std::array::from_fn(|d| 0.5 * (a[d] + b[d]));
+        }
+    }
+    mesh.regions = (0..8).map(|e| (format!("t{e}"), vec![e])).collect();
+    add_faces(&mut mesh, "inside", |_| true);
+    let Triangles::Tri6(all) = &mut mesh.surfaces[1].1 else { unreachable!("quadratic elements requested") };
+    // Faces inside contain the centre, the first node.
+    all.retain(|face| face.contains(&0));
+    mesh
+}
+
 /// The part of the ball of radius 1 with positive coordinates, around a core of radius 1/2, with `cells` elements along
 /// the radius: two thirds in the core and one third in the shell.
 ///

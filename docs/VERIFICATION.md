@@ -19,6 +19,7 @@ Pointwise relative error is never used: it is meaningless near zero.
 |---|---|---|
 | Shape functions, mappings, exact integrals | 1e-12 relative, quadrature rules 1e-14 | Round-off only: nothing is solved |
 | Patch tests, exactly representable solutions | 1e-10 relative | Direct solver precision with margin |
+| The same with nearly incompressible elements | 1e-12 K/G relative, if above 1e-10 | Rounding errors of the strain, up to 6e-14, become K/G times larger in the pressure, and the condition number grows with K/G too |
 | Observed convergence order | within 0.15 of theory | Pre-asymptotic effects on affordable meshes |
 | CalculiX parity, T and u | 1e-4 | Same mesh and element; quadrature and solver differences only |
 | CalculiX parity, transient T while gradients are steep | 1e-3 | 4-point heat capacity of CalculiX, see below |

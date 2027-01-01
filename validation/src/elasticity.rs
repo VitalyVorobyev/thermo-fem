@@ -294,14 +294,26 @@ pub fn stress_error(mesh: &Mesh, found: &[[[f64; 6]; 4]], exact: TensorField<'_>
 /// Checks a force in N relative to `scale`.
 #[track_caller]
 pub fn assert_force(found: Vector, expected: Vector, scale: f64, case: &str) {
+    assert_force_within(SOLVER_PRECISION, found, expected, scale, case);
+}
+
+/// Checks a force in N, whose error may be `limit` times `scale`.
+#[track_caller]
+pub fn assert_force_within(limit: f64, found: Vector, expected: Vector, scale: f64, case: &str) {
     let error = length(difference(found, expected)) / scale;
-    assert!(error <= SOLVER_PRECISION, "{case}: {found:?} N instead of {expected:?} N, error {error:e}");
+    assert!(error <= limit, "{case}: {found:?} N instead of {expected:?} N, error {error:e}");
 }
 
 /// Checks that all forces are in balance, relative to `scale` in N.
 #[track_caller]
 pub fn assert_balanced(found: &Displacement, scale: f64, case: &str) {
-    assert_force(found.forces.imbalance(), [0.0; 3], scale, &format!("{case}: imbalance"));
+    assert_balanced_within(SOLVER_PRECISION, found, scale, case);
+}
+
+/// Checks that the sum of all forces is at most `limit` times `scale` in N.
+#[track_caller]
+pub fn assert_balanced_within(limit: f64, found: &Displacement, scale: f64, case: &str) {
+    assert_force_within(limit, found.forces.imbalance(), [0.0; 3], scale, &format!("{case}: imbalance"));
     assert!(found.backward_error <= MAX_BACKWARD_ERROR, "{case}: {:e}", found.backward_error);
 }
 
@@ -355,6 +367,22 @@ pub mod manufactured {
             }
         };
         AMPLITUDE[k] * factor(0) * factor(1) * factor(2)
+    }
+
+    /// Derivative of the component k along each axis in `derivatives`, at most two.
+    pub fn derivative(x: Vector, k: usize, derivatives: &[usize]) -> f64 {
+        term(&waves(x), k, derivatives)
+    }
+
+    /// The same for the field without the factor `s_kk` in the component k. This component then does not change along its own axis, so that the field
+    /// preserves volume.
+    pub fn isochoric(x: Vector, k: usize, derivatives: &[usize]) -> f64 {
+        if derivatives.contains(&k) {
+            return 0.0;
+        }
+        let mut waves = waves(x);
+        waves[k][k] = (1.0, 0.0);
+        term(&waves, k, derivatives)
     }
 
     /// The field in m.

@@ -10,7 +10,8 @@ $$ \mathbf K = \int_\Omega \mathbf B^T \mathbf D \mathbf B \,dV, \qquad
 
 plus the usual terms for body force and traction. Orthotropic elasticity and expansion are given in material axes and rotated to global axes.
 
-$\mathbf K$ is integrated with one point in Tet4 and four points in Tet10, which is exact for elements with straight edges. A pressure acts along the normal at each integration point of the surface, so that it stays normal
+$\mathbf K$ is integrated with one point in Tet4 and four points in Tet10, which is exact for elements with straight edges. Regions of [nearly incompressible materials](incompressibility.md) can use
+an element of their own. It and its neighbours are integrated with 14 points, which is not exact but [accurate enough](incompressibility.md#choosing-an-element). A pressure acts along the normal at each integration point of the surface, so that it stays normal
 to curved faces. The load does not follow the deformation.
 
 Orthotropic constants must give every deformation a positive energy, otherwise $\mathbf K$ is not positive definite. With $\nu_{ij}$ as in the compliance $-\nu_{ij} / E_i$, this requires $\nu_{ij}^2 < E_i / E_j$ for each pair, and for all together
