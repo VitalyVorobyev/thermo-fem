@@ -24,6 +24,7 @@ Pointwise relative error is never used: it is meaningless near zero.
 | The same at ties, where the parts alone miss this under exact loads | within 0.15 of the parts alone, and at flat interfaces at most 1.2 times their error | The mesh of the parts limits the order, and only the error that the tie adds is tested |
 | CalculiX parity, T and u | 1e-4 | Same mesh and element; quadrature and solver differences only |
 | CalculiX parity, transient T while gradients are steep | 1e-3 | 4-point heat capacity of CalculiX, see below |
+| CalculiX parity, T with radiation in a cavity | 1e-3, and 1e-4 against a separate program | Approximate view factors of CalculiX, see below |
 | NAFEMS targets | Per case in the roadmap; against the exact value where the book gives one | Published targets have only 3 digits |
 | Solver backward error, `‖f − Kx‖ / (‖K‖ ‖x‖ + ‖f‖)`, maximum norm | 1e-14 | Checked after every solve with a factorization, to detect a broken one, and ends iterations; about 1e-15 is normal. Stages of time steps with tables end instead when GMRES has reduced the residual to 1e-10 of the largest one. Not a statement about accuracy. Not relative to `‖f‖`: errors in the last digit of absolute temperatures alone can exceed 1e-8 when convection is weak (`book/src/linear-solvers.md`) |
 | Reference reproducibility | 1e-6 | Single-precision output: about 1.5e-5 K near 300 K |
@@ -66,6 +67,21 @@ CalculiX facts that affect comparisons:
   exact integrals of convection and radiation differ by 5.5e-5, and by 2.7e-5 on a mesh with twice as many nodes. `*PHYSICAL CONSTANTS` sets absolute zero and the
   Stefan-Boltzmann constant.
 - Newton's method in CalculiX stops at corrections of 1 % of the total change. `radiating_module` sets stricter limits with `*CONTROLS`.
+- Residuals below 1e-6 count as zero whatever the unit, and then `*CONTROLS` has no effect. This was found by experiment: in W, `covered_chip` stops after 6 instead of 10 iterations with an error of 1.6e-5 of the range. Its
+  input therefore counts heat in µW.
+- Radiation in a cavity (`R{n}CR`, `CAVITY=`) uses, like our method, a constant irradiation on each face, but three approximations. A separate program for `covered_chip` has exact view factors and integrals, and can adopt each of them. Parts of the temperature range:
+
+  | Used from CalculiX | Difference from exact |
+  |---|---|
+  | View factors: seen from the centre of each quarter of a face only; a hidden centre hides the whole triangle | 5.9e-4 |
+  | 3 points per face, for radiation and `*FILM` | 1.5e-4 |
+  | Radiosity from the fourth power of the mean temperature of a face, not from the mean of the fourth power | 2.6e-4 |
+  | All three | 8.4e-4 |
+
+  With all three, the program agrees with CalculiX to 1.3e-7, so nothing else differs. The tolerance of 1e-3 is this 8.4e-4 and 0.9e-4 for errors of 1e-3 in our own view factors: the cavity as a whole changes the temperatures by 9 % of the range.
+- Only a file of factors from another program (`*VIEWFACTOR, READ`) is more accurate, and smaller faces help little. With faces of 3, 2 and 1.5 mm, their part is 9.6e-4, 7.5e-4 and 6.3e-4 on a board with half the conductivity. The largest part comes from partly hidden pairs of faces, the smallest from
+  neighbours. `A_i F_ij` and `A_j F_ji` also differ, so a closed cavity loses or gains heat: 1.3 % of the exchanged heat in `covered_chip`. A negative temperature of the surroundings scales the sum for each face to 1, which does not restore this balance. Refining CalculiX alone does not show the error, because the
+  temperatures at the edges of the chip change more with the mesh.
 - The heat capacity of C3D10 is integrated with 4 points (rank 4 of 10). Transient results differ on coarse meshes; refine until
   the difference is below the tolerance. It is largest soon after a sudden load: in `warmup_assembly` 8.1e-4 after 5 s, 4.0e-5 after 20 s and
   1e-5 after 60 s. At 5 s it is 1.3e-3 with 563 elements and 3.8e-4 with 2492 instead of 1537, and

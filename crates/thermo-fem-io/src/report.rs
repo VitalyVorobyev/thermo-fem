@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::Serialize;
 use thermo_fem::elastic::{Displacement, ForceBalance};
+use thermo_fem::enclosure::ViewFactors;
 use thermo_fem::mesh::{Elements, Mesh, Tie};
 use thermo_fem::recover::{RegionStress, principal_stresses, von_mises};
 use thermo_fem::thermal::{HeatBalance, SteadyTemperature, StepStatistics, TransientTemperature};
@@ -20,6 +21,8 @@ pub struct Report {
     mesh: MeshSize,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     ties: BTreeMap<String, TieReport>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    enclosures: BTreeMap<String, EnclosureReport>,
     solver: String,
     cases: BTreeMap<String, CaseReport>,
 }
@@ -46,6 +49,16 @@ struct TieReport {
     covered_area: f64,
     /// In m, before the gap was closed.
     largest_gap: f64,
+}
+
+/// What the surfaces of an enclosure see, which does not depend on the load case.
+#[derive(Debug, Serialize)]
+struct EnclosureReport {
+    faces: usize,
+    /// Share of the radiation of every surface that reaches no other one. In a closed enclosure, this is an error of the view factors.
+    to_surroundings: BTreeMap<String, f64>,
+    /// Largest sum of estimated errors of the view factors of a face.
+    largest_uncertainty: f64,
 }
 
 /// Root mean square of the difference between both sides of every tie, in K or m.
@@ -298,9 +311,21 @@ impl Report {
                 },
             },
             ties: mesh.ties().iter().map(|tie| (tie.name().to_owned(), TieReport::new(tie))).collect(),
+            enclosures: BTreeMap::new(),
             solver: solver.into(),
             cases: BTreeMap::new(),
         }
+    }
+
+    /// Adds the view factors of an enclosure.
+    pub fn add_enclosure(&mut self, name: &str, factors: &ViewFactors) {
+        let share = |surface: &str| Some((surface.to_owned(), factors.to_surroundings(surface)?));
+        let report = EnclosureReport {
+            faces: factors.face_count(),
+            to_surroundings: factors.surfaces().filter_map(share).collect(),
+            largest_uncertainty: factors.largest_uncertainty(),
+        };
+        self.enclosures.insert(name.into(), report);
     }
 
     /// Adds a steady load case: the results that exist, and the reason if one is missing.

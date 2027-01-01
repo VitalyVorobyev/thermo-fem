@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use thermo_fem::elastic::ElasticModel;
+use thermo_fem::enclosure::Enclosure;
 use thermo_fem::material::{Conductivity, HeatCapacity, Orientation};
 use thermo_fem::mesh::{Facet, Mesh, MeshData, MeshError, TiedSurfaces};
 use thermo_fem::thermal::{ConductionModel, ThermalLoads, Value};
@@ -26,7 +27,7 @@ pub struct Problem {
     pub ties: Vec<TiedSurfaces>,
     /// Names in the mesh that are deliberately not used.
     pub unused: Vec<String>,
-    /// Conductivities, film coefficients, emissivities, conductances and prescribed names. Empty if the problem is purely
+    /// Conductivities, film coefficients, emissivities, enclosures, conductances and prescribed names. Empty if the problem is purely
     /// [mechanical](Self::has_temperature).
     pub model: ConductionModel,
     /// Elasticities, expansions, stress-free temperatures, densities and supports, None for a purely thermal problem.
@@ -45,7 +46,7 @@ pub struct LoadCase {
     pub temperatures: BTreeMap<String, Course>,
     /// Ambient temperatures in K.
     pub ambient: BTreeMap<String, Course>,
-    /// Temperature in K of what surfaces radiate to.
+    /// Temperature in K of what surfaces radiate to, and of what open enclosures see outside.
     pub surroundings: BTreeMap<String, Course>,
     /// Heat fluxes in W/m² into the body.
     pub fluxes: BTreeMap<String, Course>,
@@ -204,6 +205,8 @@ pub(crate) struct File {
     #[serde(default)]
     radiation: BTreeMap<String, f64>,
     #[serde(default)]
+    enclosures: BTreeMap<String, EnclosureEntry>,
+    #[serde(default)]
     conductance: BTreeMap<String, f64>,
     transient: Option<TransientEntry>,
     cases: BTreeMap<String, Case>,
@@ -222,6 +225,14 @@ struct TieEntry {
     dependent: String,
     independent: String,
     max_gap: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnclosureEntry {
+    emissivities: BTreeMap<String, f64>,
+    #[serde(default)]
+    open: bool,
 }
 
 #[derive(Deserialize)]
@@ -364,6 +375,20 @@ enum NumberCourse {
 ///
 /// [conductance]
 /// glue = 5000.0                   # W/(m² K)
+/// ```
+///
+/// Surfaces that see each other exchange radiation in an [`Enclosure`]. One with an opening needs the temperature of what it sees there:
+///
+/// ```toml
+/// [enclosures.housing]            # closed
+/// emissivities = { lid_inside = 0.1, chip = 0.9 }
+///
+/// [enclosures.fins]
+/// open = true
+/// emissivities = { fin_sides = 0.85 }
+///
+/// [cases.operation]
+/// surroundings = { fins = "20 °C" }
 /// ```
 ///
 /// A transient problem has a section for the time axis and heat capacities, and its loads may be lists of pairs of time
@@ -510,13 +535,22 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
         }
     }
     model.film_coefficients = file.convection.clone();
-    for (name, &value) in &file.radiation {
-        if !(value > 0.0 && value <= 1.0) {
-            let problem = format!("an emissivity must be above 0 and at most 1, not {value}");
-            return Err(invalid(format!("radiation.{name}"), problem));
-        }
-    }
+    check_emissivities("radiation", &file.radiation)?;
     model.emissivities = file.radiation.clone();
+    for (name, EnclosureEntry { emissivities, open }) in &file.enclosures {
+        let at = format!("enclosures.{name}");
+        if emissivities.is_empty() {
+            return Err(invalid(format!("{at}.emissivities"), "an enclosure needs at least one surface"));
+        }
+        check_emissivities(&format!("{at}.emissivities"), emissivities)?;
+        // Both would have their temperature under the same name in `surroundings`.
+        if *open && file.radiation.contains_key(name) {
+            return Err(invalid(at, "a surface in `radiation` has the same name"));
+        }
+        let surfaces = emissivities.clone();
+        let enclosure = if *open { Enclosure::open(surfaces) } else { Enclosure::closed(surfaces) };
+        model.enclosures.insert(name.clone(), enclosure);
+    }
     for (name, &value) in &file.conductance {
         if !(value >= 0.0 && value.is_finite()) {
             let problem = format!("a conductance must be zero or positive and finite, not {value}");
@@ -546,26 +580,27 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
                 format!("all cases must prescribe temperatures for the same names as `{first_name}`");
             return Err(invalid(format!("{at}.temperature"), problem));
         }
-        let exchanging = [
+        let open = model.enclosures.iter().filter(|(_, enclosure)| enclosure.is_open).map(|(name, _)| name);
+        let exchanging: [(_, _, BTreeSet<&String>, _); 2] = [
             (
                 "ambient",
                 &case.ambient,
-                &model.film_coefficients,
+                model.film_coefficients.keys().collect(),
                 "there is no film coefficient in `convection`",
             ),
             (
                 "surroundings",
                 &case.surroundings,
-                &model.emissivities,
-                "there is no emissivity in `radiation`",
+                model.emissivities.keys().chain(open).collect(),
+                "there is neither an emissivity in `radiation` nor an open enclosure of this name",
             ),
         ];
-        for (key, temperatures, surfaces, problem) in exchanging {
-            if let Some(surface) = temperatures.keys().find(|s| !surfaces.contains_key(*s)) {
-                return Err(invalid(format!("{at}.{key}.{surface}"), problem));
+        for (key, temperatures, names, problem) in exchanging {
+            if let Some(name) = temperatures.keys().find(|name| !names.contains(name)) {
+                return Err(invalid(format!("{at}.{key}.{name}"), problem));
             }
-            if let Some(surface) = surfaces.keys().find(|s| !temperatures.contains_key(*s)) {
-                let problem = format!("there is no temperature for `{surface}`");
+            if let Some(name) = names.into_iter().find(|name| !temperatures.contains_key(*name)) {
+                let problem = format!("there is no temperature for `{name}`");
                 return Err(invalid(format!("{at}.{key}"), problem));
             }
         }
@@ -785,6 +820,10 @@ impl Problem {
         }
         uses.extend(self.joints().map(|name| Use { name, at: "conductance".into(), kind: Kind::Surface }));
         add(&mut uses, "radiation", Kind::Surface, &self.model.emissivities);
+        for (name, enclosure) in &self.model.enclosures {
+            let at = format!("enclosures.{name}.emissivities");
+            add(&mut uses, &at, Kind::Surface, &enclosure.emissivities);
+        }
         add(&mut uses, "convection", Kind::Surface, &self.model.film_coefficients);
         for (case, loads) in &self.cases {
             let at = |key: &str| format!("cases.{case}.{key}");
@@ -805,6 +844,16 @@ pub(crate) fn invalid(at: impl Into<String>, problem: impl Into<String>) -> Prob
     ProblemError::Invalid { at: at.into(), problem: problem.into() }
 }
 
+fn check_emissivities(at: &str, emissivities: &BTreeMap<String, f64>) -> Result<(), ProblemError> {
+    match emissivities.iter().find(|(_, value)| !(**value > 0.0 && **value <= 1.0)) {
+        Some((name, value)) => {
+            let problem = format!("an emissivity must be above 0 and at most 1, not {value}");
+            Err(invalid(format!("{at}.{name}"), problem))
+        }
+        None => Ok(()),
+    }
+}
+
 /// Whether the materials conduct heat. Then all must, and if not, nothing else may describe heat.
 fn has_temperature(file: &File) -> Result<bool, ProblemError> {
     let is_given = file.materials.values().any(|material| material.conductivity.is_some());
@@ -817,6 +866,7 @@ fn has_temperature(file: &File) -> Result<bool, ProblemError> {
     let mut given = vec![
         ("convection".to_owned(), !file.convection.is_empty()),
         ("radiation".to_owned(), !file.radiation.is_empty()),
+        ("enclosures".to_owned(), !file.enclosures.is_empty()),
         ("conductance".to_owned(), !file.conductance.is_empty()),
         ("transient".to_owned(), file.transient.is_some()),
         ("stress_free".to_owned(), file.stress_free.is_some()),

@@ -1,6 +1,6 @@
 # Radiation between surfaces
 
-Surfaces that face each other across empty space exchange heat by radiation. How much of it goes from one face to another depends on the geometry, which the *view factor* describes, and on the emissivities, because every face also reflects. Both are part of a solution for heat conduction. So far, this is available [from Rust](#use).
+Surfaces that face each other across empty space exchange heat by radiation. How much of it goes from one face to another depends on the geometry, which the *view factor* describes, and on the emissivities, because every face also reflects. Both are part of a solution for heat conduction, from Rust and with [problem files](usage.md#radiation-between-surfaces).
 
 ## View factors
 
@@ -100,6 +100,8 @@ A part needs no other connection to a known temperature than a view of one: of t
 The [linear response](heat-conduction.md#linear-response) uses the same derivative.
 
 ## Use
+
+In problem files, an enclosure has [a section of its own](usage.md#radiation-between-surfaces). From Rust:
 
 ```rust,ignore
 use thermo_fem::enclosure::Enclosure;

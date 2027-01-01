@@ -18,7 +18,7 @@ use crate::assembly::SymmetricMatrix;
 use crate::constraint::{Conditions, Elimination, residual};
 use crate::element::quadrature::{QuadratureRule, TET_1, TET_4, TRI_7};
 use crate::element::{ReferenceElement, TET4_FACES, Tet4, Tet10, Tri3, Tri6, map_surface, map_volume};
-use crate::enclosure::{Enclosure, EnclosureError};
+use crate::enclosure::{Enclosure, EnclosureError, ViewFactors};
 use crate::integrate::{self, Point, dot, face_array, length};
 use crate::linsolve::{Analysis, Factorization, LinearSolver, SolveError, Structure, Unknown};
 use crate::material::{Conductivity, HeatCapacity};
@@ -690,6 +690,11 @@ impl<'a> SteadyConduction<'a> {
         self.solver_name
     }
 
+    /// Names and view factors of the enclosures.
+    pub fn view_factors(&self) -> impl Iterator<Item = (&str, &ViewFactors)> {
+        self.system.view_factors()
+    }
+
     /// Solves one load case. With radiation or a conductivity that depends on the temperature, this takes a few steps of Newton's method, each with a factorization of its own.
     ///
     /// # Errors
@@ -922,6 +927,10 @@ impl<'a> System<'a> {
     }
 
     /// Whether the derivative of the equations is symmetric.
+    fn view_factors(&self) -> impl Iterator<Item = (&str, &ViewFactors)> {
+        self.cavities.iter().map(|(name, cavity)| (name.as_str(), cavity.factors()))
+    }
+
     fn is_symmetric(&self) -> bool {
         self.variable.is_empty() && self.cavities.is_empty()
     }

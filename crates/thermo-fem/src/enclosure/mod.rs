@@ -218,6 +218,11 @@ impl ViewFactors {
         self.areas.len()
     }
 
+    /// Names of the surfaces.
+    pub fn surfaces(&self) -> impl Iterator<Item = &str> {
+        self.surfaces.keys().map(String::as_str)
+    }
+
     /// Share of the radiation that leaves the surface `from` and arrives at the surface `to` without being reflected before, if `from` has the same temperature everywhere. Without a
     /// surface of one of the names, nothing.
     pub fn between(&self, from: &str, to: &str) -> Option<f64> {
