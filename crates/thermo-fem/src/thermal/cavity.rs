@@ -13,6 +13,9 @@ use crate::mesh::{Facet, Mesh, Surface};
 /// Largest part of the radiation of a face that may be missing in a closed enclosure. Errors of the view factors stay below this, also of coarse faces that see each other through narrow gaps, where they reach 0.01.
 const LARGEST_OPENING: f64 = 0.02;
 
+/// Smallest share of the radiation of connected parts that must reach the surroundings to fix their temperature, if no single face sees more than [`LARGEST_OPENING`]. Errors of the view factors stay below this on average over many faces, and would otherwise decide the temperature.
+const SMALLEST_VIEW: f64 = 1e-3;
+
 const SURROUNDINGS: &str = "temperature of the surroundings";
 
 /// An enclosure on the faces of a mesh.
@@ -98,13 +101,8 @@ impl<'a> Cavity<'a> {
         &self.facets
     }
 
-    /// Groups of faces that exchange radiation, where `parts` are the parts of the mesh that the faces belong to. Calls `join` for every two parts that see each other, and `hold` for those that see the surroundings.
-    pub(super) fn connect(
-        &self,
-        parts: &[usize],
-        mut join: impl FnMut(usize, usize),
-        mut hold: impl FnMut(usize),
-    ) {
+    /// Groups of faces that exchange radiation, where `parts` are the parts of the mesh that the faces belong to. Calls `join` for every two parts that see each other.
+    pub(super) fn connect(&self, parts: &[usize], mut join: impl FnMut(usize, usize)) {
         let factors = self.exchange.factors();
         for (i, &part) in parts.iter().enumerate() {
             // Most faces belong to the same part, or see one that is joined already.
@@ -115,10 +113,26 @@ impl<'a> Cavity<'a> {
                     last = other;
                 }
             }
-            if self.is_open && self.exchange.missing(i) > LARGEST_OPENING {
-                hold(part);
-            }
         }
+    }
+
+    /// Those of the `parts` from [`connect`](Self::connect), after all have been joined, whose temperature follows from what they see of the surroundings.
+    pub(super) fn held(&self, parts: &[usize]) -> Vec<usize> {
+        if !self.is_open {
+            return Vec::new();
+        }
+        // Largest share of a face, radiation to the surroundings in m², and area of every part.
+        let mut views: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
+        for (face, &part) in parts.iter().enumerate() {
+            let (share, area) = (self.exchange.missing(face), self.areas[face]);
+            let [largest, sum, total] = views.entry(part).or_default();
+            *largest = largest.max(share);
+            *sum += share * area;
+            *total += area;
+        }
+        let is_held =
+            |[largest, sum, total]: [f64; 3]| largest > LARGEST_OPENING || sum > SMALLEST_VIEW * total;
+        views.into_iter().filter(|(_, view)| is_held(*view)).map(|(part, _)| part).collect()
     }
 
     fn at_points(&self, mesh: &Mesh, face: usize, mut each: impl FnMut(Point<'_>)) {

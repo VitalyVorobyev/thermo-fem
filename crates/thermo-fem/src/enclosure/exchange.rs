@@ -12,7 +12,7 @@ use crate::linsolve::SolveError;
 ///
 /// A face emits `ε E` and reflects the part `1 - ε` of the irradiation `G`, so `J = ε E + (1 - ε) G` leaves it. With `S_ij = A_i F_ij`, it receives `A_i G_i = Σ S_ij J_j + e_i E_s`.
 /// What the view factors `S_ij` lack, `A_i - Σ S_ij`, comes from the surroundings with `E_s` in an open enclosure. In a closed one, it is the error of the view factors and counts as radiation from the
-/// face itself, as the area that other parts cover always does. Both ways, equal temperatures exchange no heat, and the net flows add up to zero whatever this error is.
+/// face itself, as the area that other parts cover always does, and in both kinds an excess of the factors. So the matrix stays positive definite, and equal temperatures exchange no heat, and the net flows add up to zero whatever this error is.
 #[derive(Debug)]
 pub(crate) struct Exchange {
     factors: ViewFactors,
@@ -36,7 +36,8 @@ impl Exchange {
     ) -> Result<Self, SolveError> {
         let seen = factors.multiply(&vec![1.0; factors.face_count()]);
         let missing = |face: usize| factors.areas[face] - factors.covered[face] - seen[face];
-        let openings = (0..seen.len()).map(|face| if is_open { missing(face) } else { 0.0 }).collect();
+        let openings =
+            (0..seen.len()).map(|face| if is_open { missing(face).max(0.0) } else { 0.0 }).collect();
         let reflecting: Vec<_> = (0..emissivities.len()).filter(|&face| emissivities[face] < 1.0).collect();
         let mut exchange = Self { factors, emissivities, seen, openings, reflecting, factor: Mat::new() };
         exchange.factorize()?;
@@ -160,5 +161,30 @@ impl ViewFactors {
             product[..end].iter_mut().zip(part).for_each(|(product, part)| *product += part);
         }
         product
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Polished faces deep in an open enclosure, whose view factors add up to 1.01. The excess is an error, not radiation from the surroundings, and does not make the equations unsolvable.
+    #[test]
+    fn excess_of_view_factors() {
+        // `S` of two facing faces of 1 m², one entry per pair.
+        let factors = ViewFactors {
+            surfaces: [("faces".into(), 0..2)].into(),
+            areas: vec![1.0; 2],
+            exchange: vec![0.0, 1.01, 0.0],
+            covered: vec![0.0; 2],
+            uncertainty: 0.0,
+        };
+        let exchange = Exchange::new(factors, vec![0.005; 2], true).expect("solvable");
+        // Nothing but the other face is seen: `Q = (E₁ - E₂) / (2/ε - 1)`, apart from the excess.
+        let net = exchange.net(&[500.0, 500.0], &[100.0; 2]);
+        assert!(net.iter().all(|net| net.abs() < 1e-10), "{net:?}");
+        let net = exchange.net(&[600.0, 500.0], &[100.0; 2]);
+        let expected = 100.0 / (2.0 / 0.005 - 1.0);
+        assert!((net[0] / expected - 1.0).abs() < 1e-3 && (net[0] + net[1]).abs() < 1e-12, "{net:?}");
     }
 }

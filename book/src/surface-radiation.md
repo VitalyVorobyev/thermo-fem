@@ -66,7 +66,7 @@ $$
 J_i = \varepsilon_i E_i + (1 - \varepsilon_i)\, G_i , \qquad A_i G_i = \sum_j S_{ij} J_j + S_{i\infty} E_\infty .
 $$
 
-In an *open* enclosure, $S_{i\infty} = A_i - \sum_j S_{ij}$ is the view of the surroundings with $E_\infty = \sigma T_\infty^4$. In a *closed* one, it must be zero, and what is missing in the calculated sum counts as radiation that returns to the face itself. So does the covered area. The net heat that leaves the face is
+In an *open* enclosure, $S_{i\infty} = A_i - \sum_j S_{ij}$ is the view of the surroundings with $E_\infty = \sigma T_\infty^4$, and at least zero. In a *closed* one, it must be zero, and what is missing in the calculated sum counts as radiation that returns to the face itself. So does the covered area. The net heat that leaves the face is
 
 $$
 Q_i = \sum_j S_{ij}\, (J_i - J_j) + S_{i\infty}\, (J_i - E_\infty) .
@@ -93,7 +93,7 @@ The simpler way, to keep the irradiation or the flux of the step before, has "si
 The problem is not equivalent to a minimisation, as it is for radiation to surroundings, and not even monotone {{#cite tiihonen1997nonlocal}}. So no proof guarantees that the iteration converges. Every step must reduce the residual, otherwise it is shortened. From a start that is far too cold, a step can be a hundred times too long. It is then also tried
 along $T^4$, in which the exchange is linear. With that, up to 20 shields, emissivities down to $10^{-4}$ and walls at 4 K took 5 or 6 steps in our tests. If the iteration fails, this is an error.
 
-A part needs no other connection to a known temperature than a view of one: of the surroundings, or of a surface on a part that has it.
+A part needs no other connection to a known temperature than a view of one: of the surroundings, or of a surface on a part that has it. But parts that send less than 0.1 % of their radiation to the surroundings, with no face that sends more than 2 %, are reported as an error, because the view factors are not accurate enough for such a small difference.
 
 The [linear response](heat-conduction.md#linear-response) uses the same derivative.
 

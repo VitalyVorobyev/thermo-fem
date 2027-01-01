@@ -513,8 +513,10 @@ pub enum ThermalError {
     },
     /// Nothing determines the temperature of a part of the mesh, that is, of elements joined by faces. A common
     /// edge or node does not join parts, and a surface holds only parts with a face on it. Names the region of one
-    /// of its elements.
-    #[error("the part with region `{0}` has no prescribed temperature, convection or radiation")]
+    /// of its elements. Parts that only see surroundings in an [enclosure](ConductionModel::enclosures) need to send at least 0.1 % of their radiation there, because less is not known accurately.
+    #[error(
+        "the part with region `{0}` has no prescribed temperature, convection or radiation to surroundings, or hardly sees them"
+    )]
     Floating(String),
     /// A steady problem has a value that depends on time.
     #[error("{quantity} of `{name}` depends on time, but the problem is steady")]
@@ -1368,18 +1370,20 @@ fn check_connected(
         parent[a] = b;
     }
     let mut is_held = vec![false; elements.len()];
-    // Elements of parts that see surroundings.
-    let mut holding = Vec::new();
+    let parts_of = |parent: &mut [usize], cavity: &Cavity<'_>| -> Vec<usize> {
+        cavity.facets().iter().map(|facet| representative(parent, facet.face.element)).collect()
+    };
     for cavity in cavities.values() {
-        let facets = cavity.facets().iter();
-        let parts: Vec<_> = facets.map(|facet| representative(&mut parent, facet.face.element)).collect();
-        let (mut seen, mut exposed) = (Vec::new(), Vec::new());
-        cavity.connect(&parts, |a, b| seen.push([a, b]), |part| exposed.push(part));
-        for pair in seen {
-            let [a, b] = pair.map(|part| representative(&mut parent, part));
+        let parts = parts_of(&mut parent, cavity);
+        cavity.connect(&parts, |a, b| {
+            let [a, b] = [a, b].map(|part| representative(&mut parent, part));
             parent[a] = b;
-        }
-        holding.append(&mut exposed);
+        });
+    }
+    // Once all parts are joined, because a view of the surroundings holds everything that sees the part with it.
+    for cavity in cavities.values() {
+        let parts = parts_of(&mut parent, cavity);
+        cavity.held(&parts).into_iter().for_each(|part| is_held[part] = true);
     }
     let prescribed_surfaces = prescribed.iter().filter_map(|name| mesh.surface(name));
     let exchanging = films.values().chain(radiators.values()).map(|(surface, _)| *surface);
@@ -1387,9 +1391,6 @@ fn check_connected(
         for face in [Some(facet.face), facet.opposite].into_iter().flatten() {
             is_held[representative(&mut parent, face.element)] = true;
         }
-    }
-    for element in holding {
-        is_held[representative(&mut parent, element)] = true;
     }
     let mut has_temperature = vec![false; mesh.nodes().len()];
     for set in prescribed.iter().filter_map(|name| mesh.node_set(name)) {

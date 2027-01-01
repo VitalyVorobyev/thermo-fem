@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
-use thermo_fem::enclosure::Enclosure;
+use thermo_fem::enclosure::{Enclosure, ViewFactors};
 use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::material::Conductivity;
 use thermo_fem::mesh::{Elements, Mesh, MeshData};
@@ -1499,6 +1499,34 @@ fn covered_area_does_not_radiate() {
         let lost = -found.heat.radiation["plate_z1"] / sent;
         assert!((lost - (0.75 - 0.181_034_4)).abs() < FACTORS, "{degree:?}: plate {lost}");
         assert!(found.heat.radiation["box_z0"].abs() < SOLVER_PRECISION * sent, "{degree:?}: covered side");
+    }
+}
+
+/// Two heated plates of 1 m x 1 m face each other at a distance of 5 mm. Every large face sees only 1 % of the surroundings or less, yet this view alone fixes the temperature. All surfaces that face each other are black and isothermal, so the heat `P` of both leaves through the
+/// gap: `P = 2 A (1 - F) σ (T⁴ - T∞⁴)`, with the factor `F` of parallel squares from `view_factors.rs`, here as `ViewFactors` gives it, because the coarse division must not decide whether the problem is accepted.
+#[test]
+fn plates_held_through_a_narrow_gap() {
+    for cells in [1, 2, 6] {
+        let plate = |name, z: f64| {
+            cuboid(Degree::Linear, name, [0.0, 0.0, z], [1.0, 1.0, z + 0.1], [cells, cells, 1])
+        };
+        let mesh = mesh(join([plate("low", 0.0), plate("high", 0.105)]));
+        let faces = ["low_z1", "high_z0"];
+        let factors = ViewFactors::new(&mesh, &faces).expect("valid surfaces");
+        let seen = factors.between("low_z1", "high_z0").expect("both exist");
+        assert!((1.0 - seen - 0.0098).abs() < 3e-4, "{cells} cells: {seen}");
+        let model = model(&mesh, 1e5, [], [("gap", Enclosure::open(faces.map(|face| (face, 1.0))))]);
+        let loads = ThermalLoads {
+            sources: uniform([("low", 100.0), ("high", 100.0)]),
+            surroundings: uniform([("gap", 300.0)]),
+            ..Default::default()
+        };
+        let found = solve(&mesh, &model, &loads, "narrow gap");
+        let expected = temperature(emission(300.0) + 10.0 / (1.0 - seen));
+        // Conduction over the plate evens out 10 W at 1e5 W/(m K) up to about 1e-4 K.
+        let error = largest(found.values.iter().map(|t| t - expected));
+        println!("{cells} cells: {expected:.3} K, error {error:.1e} K");
+        assert!(error < 1e-2, "{cells} cells: error {error} K");
     }
 }
 
