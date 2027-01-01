@@ -466,6 +466,72 @@ fn insulated_parts_reach_a_common_temperature() {
     assert_close(last.stored, 2400.0, 2400.0, "stored");
 }
 
+/// The same two parts start with temperatures of their own, 300 K and 360 K, which jump at the joint. Without a source, they meet at `(20 · 300 + 40 · 360) / 60` = 340 K, and `20 · 40` = 800 J cross the joint. No function of the position
+/// can describe this start, because both sides of the joint have the same position.
+#[test]
+fn parts_start_with_temperatures_of_their_own() {
+    let mesh = split(two_elements());
+    let model = model(JOINT / AREA, []);
+    let capacities = constant(&named([("lower", CAPACITY), ("upper", CAPACITY)]));
+    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let mut initial = vec![300.0; mesh.nodes().len()];
+    for &element in mesh.region("upper").expect("a region").elements() {
+        mesh.elements().nodes(element).iter().for_each(|&node| initial[node] = 360.0);
+    }
+    let loads = ThermalLoads::default();
+    let mut states = Vec::new();
+    problem
+        .solve(&initial, &loads, &[Interval { end: 1e6, steps: 4 }], TimeMethod::BackwardEuler, |state| {
+            states.push(state.clone());
+        })
+        .expect("valid loads");
+    for (found, expected) in states[0].values.iter().zip(&initial) {
+        assert_close(*found, *expected, 340.0, "at the start");
+    }
+    let last = &states[4];
+    last.values.iter().for_each(|&value| assert_close(value, 340.0, 340.0, "at the end"));
+    assert_close(last.heat.interfaces["joint"].abs(), 800.0, 2400.0, "through the joint");
+    assert_close(last.stored, 0.0, 2400.0, "stored");
+
+    // What does not belong to the mesh is refused.
+    let run = |initial: &[f64]| problem.solve_adaptive(initial, &loads, &[1.0], 0.1, |_| ()).map(|_| ());
+    let count = initial.len();
+    assert_eq!(run(&initial[1..]), Err(ThermalError::StateSize { expected: count, found: count - 1 }));
+    initial[2] = -1.0;
+    let error = run(&initial).expect_err("below absolute zero");
+    assert!(matches!(error, ThermalError::InvalidValue { value: -1.0, .. }), "{error}");
+}
+
+/// A steady state stays as it is, also where it jumps at a joint. A run that continues an earlier one with a method of one step gives the same states as a run without a break.
+#[test]
+fn a_transient_continues_an_earlier_result() {
+    let (mesh, model, capacities, loads) = transient_problem();
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
+    let run = |initial: &[f64], steps: usize, loads: &ThermalLoads<'_>| {
+        let mut states = Vec::new();
+        let intervals = [Interval { end: 5.0 * steps as f64, steps }];
+        problem
+            .solve(initial, loads, &intervals, TimeMethod::BackwardEuler, |state| {
+                states.push(state.values.clone())
+            })
+            .expect("valid loads");
+        states
+    };
+    let steady = SteadyConduction::new(&mesh, &model, &SparseCholesky).expect("valid model");
+    let steady = steady.solve(&loads).expect("valid loads").values;
+    for values in run(&steady, 3, &loads) {
+        values.iter().zip(&steady).for_each(|(&a, &b)| assert_close(a, b, 400.0, "steady"));
+    }
+    let start = vec![300.0; mesh.nodes().len()];
+    let whole = run(&start, 6, &loads);
+    let first = run(&start, 2, &loads);
+    let rest = run(&first[2], 4, &loads);
+    for (found, expected) in rest.iter().zip(&whole[2..]) {
+        found.iter().zip(expected).for_each(|(&a, &b)| assert_close(a, b, 400.0, "continued"));
+    }
+}
+
 fn model_error(mesh: &Mesh, model: &ConductionModel) -> ThermalError {
     SteadyConduction::new(mesh, model, &SparseCholesky).expect_err("invalid model")
 }
