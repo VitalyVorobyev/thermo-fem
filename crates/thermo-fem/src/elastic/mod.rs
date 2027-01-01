@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, HashMap};
 use crate::assembly::SymmetricMatrix;
 use crate::constraint::Elimination;
 use crate::element::quadrature::{QuadratureRule, TET_1, TET_4};
-use crate::element::{ReferenceElement, Tet4, Tet10, map_volume};
+use crate::element::{ReferenceElement, TET_EDGES, Tet4, Tet10, map_volume};
 use crate::integrate::{self, Point};
-use crate::linsolve::{Factorization, LinearSolver, SolveError, Structure, Unknown};
+use crate::linsolve::{Entity, Factorization, LinearSolver, SolveError, Structure, Unknown};
 use crate::material::{Elasticity, Expansion};
 use crate::mesh::{Elements, LookupError, Mesh, Region};
 use crate::thermal::Value;
@@ -443,7 +443,11 @@ impl<'a> Elastostatics<'a> {
         let unknown = |&index: &usize| Unknown { entity: index / 3, component: index % 3 };
         let unknowns: Vec<_> = elimination.free().iter().map(unknown).collect();
         let places: Vec<_> = mesh.nodes().iter().chain(&centres).copied().collect();
-        let analysis = solver.analyse(&reduced, &Structure::new(&unknowns, &places))?;
+        let mut structure = Structure::new(&unknowns, &places);
+        let entities = entities(mesh, &owners, centres.len());
+        structure.entities = &entities;
+        structure.axes = held.iter().map(|(&entity, held)| (entity, held.axes)).collect();
+        let analysis = solver.analyse(&reduced, &structure)?;
         let factorization = analysis.factorize(reduced)?;
         Ok(Self {
             mesh,
@@ -993,6 +997,20 @@ fn inner(a: &[f64; 6], b: &[f64; 6]) -> f64 {
 fn joined_nodes(mesh: &Mesh) -> Vec<usize> {
     let mut first = HashMap::new();
     mesh.node_tags().iter().enumerate().map(|(node, tag)| *first.entry(tag).or_insert(node)).collect()
+}
+
+/// How the displacement of every node and of the `faces` with bubbles follows a slowly varying one.
+fn entities(mesh: &Mesh, owners: &[usize], faces: usize) -> Vec<Entity> {
+    let mut entities = vec![Entity::Node; owners.len()];
+    if let Elements::Tet10(elements) = mesh.elements() {
+        for nodes in elements {
+            for (&middle, ends) in nodes[4..].iter().zip(TET_EDGES) {
+                entities[owners[middle]] = Entity::Middle(ends.map(|end| owners[nodes[end]]));
+            }
+        }
+    }
+    entities.resize(owners.len() + faces, Entity::Bubble);
+    entities
 }
 
 /// The nodes whose displacement `nodes` share, each once.

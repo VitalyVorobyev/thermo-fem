@@ -9,10 +9,17 @@ mod automatic;
 mod cholesky;
 mod conjugate_gradients;
 mod dissection;
+mod multigrid;
 
 pub use automatic::Automatic;
 pub use cholesky::SparseCholesky;
 pub use conjugate_gradients::ConjugateGradients;
+pub use multigrid::Multigrid;
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use rayon::prelude::*;
 
 use crate::assembly::SymmetricMatrix;
 
@@ -26,19 +33,50 @@ pub struct Unknown {
 }
 
 /// What a solver may use besides the matrix, to find a good order of elimination or a coarse problem.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Structure<'a> {
-    /// Origin of every unknown of the matrix.
+    /// Origin of every unknown of the matrix. Multigrid needs fewer iterations if those of the same entity are next to each other.
     pub unknowns: &'a [Unknown],
     /// Position of every entity in m.
     pub coordinates: &'a [[f64; 3]],
+    /// How each entity moves, for [`Multigrid`]. If empty, all are [nodes](Entity::Node).
+    pub entities: &'a [Entity],
+    /// Axes of the entities whose components are not those along the global axes, as perpendicular unit vectors: component `i` is the one along `axes[i]`.
+    pub axes: BTreeMap<usize, [[f64; 3]; 3]>,
+}
+
+/// How a node or face moves if its surroundings move like a rigid body or are stretched uniformly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Entity {
+    /// Like its position, for example a corner of elements.
+    Node,
+    /// By the mean of two other entities, which are of the kind [`Node`](Self::Node), as the node in the middle of an edge.
+    Middle([usize; 2]),
+    /// Not at all: its unknowns only add to the motion that the other entities give.
+    Bubble,
 }
 
 impl<'a> Structure<'a> {
     /// Structure of a system whose `unknowns` belong to entities at `coordinates`.
     pub fn new(unknowns: &'a [Unknown], coordinates: &'a [[f64; 3]]) -> Self {
-        Self { unknowns, coordinates }
+        Self { unknowns, coordinates, entities: &[], axes: BTreeMap::new() }
+    }
+}
+
+impl Structure<'_> {
+    fn entity(&self, entity: usize) -> Entity {
+        self.entities.get(entity).copied().unwrap_or(Entity::Node)
+    }
+
+    /// Direction of the component of an unknown in global coordinates.
+    fn axis(&self, unknown: Unknown) -> [f64; 3] {
+        let global = |i: usize| f64::from(u8::from(i == unknown.component));
+        match self.axes.get(&unknown.entity) {
+            Some(axes) => axes.get(unknown.component).copied().unwrap_or_default(),
+            None => std::array::from_fn(global),
+        }
     }
 }
 
@@ -79,11 +117,11 @@ pub trait Factorization: Send + Sync {
     /// backward error exceeds [`MAX_BACKWARD_ERROR`] is an error.
     ///
     /// # Errors
-    /// If the load does not fit the matrix or is not finite, or the solution is not accurate. Iterative solvers also fail if they do not converge, or if the matrix is
-    /// [ill-conditioned](SolveError::IllConditioned).
+    /// If the load does not fit the matrix or is not finite, if the solution is not accurate, or if the matrix is [ill-conditioned](SolveError::IllConditioned). Iterative solvers also fail if they do not
+    /// converge.
     fn solve(&self, load: &[f64]) -> Result<Solution, SolveError>;
 
-    /// Like [`solve`](Self::solve), for the correction of an approximate solution in Newton's method. The next step corrects errors of this one, so an iterative solver need not reject a matrix for being
+    /// Like [`solve`](Self::solve), for the correction of an approximate solution in Newton's method. The next step corrects errors of this one, so a solver need not reject a matrix for being
     /// [ill-conditioned](SolveError::IllConditioned). In return, the caller must not take a small correction alone as a sign of convergence.
     ///
     /// # Errors
@@ -108,6 +146,8 @@ pub struct Solution {
     /// `‖f - K x‖ / (‖K‖ ‖x‖ + ‖f‖)` in the maximum norm: the relative change of matrix and load for which `values`
     /// is the exact solution. Zero if the load is zero.
     pub backward_error: f64,
+    /// Number of iterations, zero for direct solvers.
+    pub iterations: usize,
 }
 
 /// A linear system could not be solved.
@@ -147,8 +187,10 @@ pub enum SolveError {
         /// Memory needed.
         bytes: usize,
     },
-    /// The matrix is so close to a singular one that the solution of an iterative solver could be wrong, although it fulfils the equations.
-    #[error("the temperature or position is held too weakly for an iterative solver, use a direct one")]
+    /// The matrix is so close to a singular one that the solution could be wrong, although it fulfils the equations.
+    #[error(
+        "the temperature or position is held so weakly that rounding could change the solution; conjugate gradients refuse this earlier than a direct solver"
+    )]
     IllConditioned,
     /// The iteration did not reach the accuracy in the allowed number of steps.
     #[error(
@@ -182,6 +224,20 @@ fn check_structure(matrix: &SymmetricMatrix, structure: &Structure<'_>) -> Resul
         let found = structure.coordinates.len();
         return Err(SolveError::Size { what: "the list of coordinates", expected: entities, found });
     }
+    let (expected, found) = (structure.coordinates.len(), structure.entities.len());
+    if found != 0 {
+        check_size("the list of entities", expected, found)?;
+    }
+    let ends = structure.entities.iter().filter_map(|entity| match entity {
+        Entity::Middle(ends) => Some(ends[0].max(ends[1]) + 1),
+        _ => None,
+    });
+    match ends.max() {
+        Some(needed) if needed > expected => {
+            Err(SolveError::Size { what: "the list of entities", expected: needed, found })
+        }
+        _ => Ok(()),
+    }?;
     Ok(())
 }
 
@@ -199,7 +255,7 @@ fn largest(values: &[f64]) -> f64 {
 fn solve_scaled(
     matrix: &SymmetricMatrix,
     load: &[f64],
-    solve: impl FnOnce(&[f64]) -> Result<Vec<f64>, SolveError>,
+    solve: impl FnOnce(&[f64]) -> Result<(Vec<f64>, usize), SolveError>,
 ) -> Result<Solution, SolveError> {
     check_size("the load", matrix.size(), load.len())?;
     check_finite("the load", load)?;
@@ -207,8 +263,9 @@ fn solve_scaled(
     let exponent = largest(load).max(f64::MIN_POSITIVE).log2().round().clamp(-1000.0, 1000.0);
     let scale = 2_f64.powf(-exponent);
     let load: Vec<f64> = load.iter().map(|value| value * scale).collect();
-    let values = solve(&load)?;
+    let (values, iterations) = solve(&load)?;
     let mut solution = accept(matrix, &load, values)?;
+    solution.iterations = iterations;
     solution.values.iter_mut().for_each(|value| *value /= scale);
     match check_finite("the solution", &solution.values) {
         Ok(()) => Ok(solution),
@@ -216,18 +273,85 @@ fn solve_scaled(
     }
 }
 
+/// Largest accepted estimate of the relative change of a solution by rounding.
+const MAX_CHANGE: f64 = 1e-2;
+
+/// Solves for `load`, and checks with the first load of a factorization whether its matrix holds everything. `held` keeps the result for further loads.
+fn solve_checked(
+    factorization: &dyn Factorization,
+    held: &OnceLock<Result<(), SolveError>>,
+    load: &[f64],
+) -> Result<Solution, SolveError> {
+    let solution = factorization.solve_correction(load)?;
+    // Without a load, nothing moves, however weakly it is held.
+    if solution.values.iter().all(|value| *value == 0.0) {
+        return Ok(solution);
+    }
+    held.get_or_init(|| check_held(factorization)).clone().map(|()| solution)
+}
+
+/// Checks that the matrix resists every motion, or change of the temperature, enough for a result that does not depend on rounding. Otherwise, a solution can have no correct digit although its backward error is small.
+///
+/// The load is an arbitrary one that moves everything. A real one can hide a part that nothing holds, if others carry most of the load or if its forces are balanced.
+///
+/// Errors `δK` of the matrix and a residual `r` change a solution `x` along itself by about `(xᵀ δK x + xᵀ r) / xᵀ K x`. With independent errors, the terms of the sums add up like random numbers. Matrix entries are themselves sums, with
+/// relative errors of about `2 ε`. In hinges, slender beams, nearly incompressible blocks and thin conducting films, this estimate was between 0.2 and 40 times the error of the direct solver, so the error can be a few per cent.
+///
+/// In regular meshes, errors can also have the same sign everywhere. So a matrix is rejected, too, if an error of `ε` in every entry could be all that holds the solution.
+fn check_held(factorization: &dyn Factorization) -> Result<(), SolveError> {
+    let matrix = factorization.matrix();
+    let load = arbitrary_load(matrix);
+    let values = factorization.solve_correction(&load)?.values;
+    // Products of the values can lie outside the range of the numbers.
+    let scale = largest(&values).max(f64::MIN_POSITIVE);
+    let x: Vec<f64> = values.iter().map(|value| value / scale).collect();
+    let of_row = |row: usize| {
+        let (mut force, mut sizes, mut squares) = (0.0, 0.0, 0.0);
+        for (column, entry) in matrix.row(row) {
+            let part = entry * x[column];
+            force += part;
+            sizes += part.abs();
+            squares += part * part;
+        }
+        let left = x[row] * (load[row] / scale - force);
+        [x[row] * force, x[row].abs() * sizes, x[row] * x[row] * squares, left * left]
+    };
+    // Summed in a fixed order, so that the decision does not depend on the number of threads.
+    let rows: Vec<[f64; 4]> = (0..x.len()).into_par_iter().with_min_len(1000).map(of_row).collect();
+    let sums = rows.iter().fold([0.0; 4], |sums, row| std::array::from_fn(|i| sums[i] + row[i]));
+    let [energy, sizes, squares, left] = sums;
+    let change = 2.0 * f64::EPSILON * f64::sqrt(squares) + f64::sqrt(left);
+    if change > MAX_CHANGE * energy || f64::EPSILON * sizes > energy {
+        Err(SolveError::IllConditioned)
+    } else {
+        Ok(())
+    }
+}
+
+/// Arbitrary forces in proportion to the root of the stiffness, so that in the matrix scaled to a unit diagonal all unknowns have the same weight. Otherwise, a small stiff part or a soft one would hardly count.
+fn arbitrary_load(matrix: &SymmetricMatrix) -> Vec<f64> {
+    // Numbers between -1 and 1 (SplitMix64).
+    let arbitrary = |i: usize| {
+        let mut bits = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((bits ^ (bits >> 31)) >> 33) as f64 / 2_f64.powi(30) - 1.0
+    };
+    (0..matrix.size()).map(|i| matrix.diagonal(i).sqrt() * arbitrary(i)).collect()
+}
+
 /// Computes how well `values` solve the system, and rejects them if that is not good enough.
 fn accept(matrix: &SymmetricMatrix, load: &[f64], values: Vec<f64>) -> Result<Solution, SolveError> {
     let load_size = largest(load);
     if load_size == 0.0 && largest(&values) == 0.0 {
-        return Ok(Solution { values, backward_error: 0.0 });
+        return Ok(Solution { values, backward_error: 0.0, iterations: 0 });
     }
     let residual: Vec<_> = load.iter().zip(matrix.multiply(&values)).map(|(f, kx)| f - kx).collect();
     // `f64::max` would drop NaN.
     let is_finite = values.iter().chain(&residual).all(|value| value.is_finite());
     let backward_error = largest(&residual) / (matrix.norm() * largest(&values) + load_size);
     if is_finite && backward_error <= MAX_BACKWARD_ERROR {
-        Ok(Solution { values, backward_error })
+        Ok(Solution { values, backward_error, iterations: 0 })
     } else {
         let backward_error = if is_finite { backward_error } else { f64::INFINITY };
         Err(SolveError::Inaccurate { backward_error })

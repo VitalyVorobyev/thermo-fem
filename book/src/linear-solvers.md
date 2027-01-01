@@ -125,8 +125,16 @@ but $\eta = 10^{-16}$. The library reduces this effect by solving relative to th
 A body that nothing holds needs a separate check. Rounding can leave a tiny positive last pivot, and the huge solution that follows has a small $\eta$.
 The library therefore rejects a pivot below $10^{-11}$ of its diagonal entry. In exact arithmetic this ratio is at least the inverse condition number
 of the matrix scaled to a unit diagonal, so rounding would affect the fifth digit of such a solution.
+Pivots belong to single unknowns, though. A part on a hinge can turn with a stiffness of nearly zero although no pivot is small, because its motion involves many nodes. The direct solver and multigrid therefore also estimate
+how much rounding changes a solution. Errors $\delta \mathbf K$ of the matrix and a residual $\mathbf r$ change a solution $\mathbf x$ along itself by about
+$(\mathbf x^T \delta \mathbf K \, \mathbf x + \mathbf x^T \mathbf r) / \mathbf x^T \mathbf K \mathbf x$. If the errors are independent, with a relative size of $4 \cdot 10^{-16}$ in each matrix entry, the terms add up like random numbers. The library rejects a matrix if this estimate
+exceeds 1 %, or if an error of $2 \cdot 10^{-16}$ with the same sign in all entries could be all that holds the solution.
+
+It makes this estimate once per factorization, for arbitrary forces that move everything. The actual load could hide a part that nothing holds, if its forces are balanced or if other parts carry most of the load. In hinges, slender beams, nearly incompressible blocks and thin conducting films,
+the estimate was between 0.2 and 40 times the error of the direct solver. So accepted solutions can be wrong by a few per cent in the worst case.
+
 Conjugate gradients have no pivots. Their coefficients form a tridiagonal matrix. In exact arithmetic, its smallest eigenvalue approaches from above the smallest one of the scaled matrix whose eigenvector the load contains. Rounding changes that part of the solution by a few $\varepsilon$ divided by the eigenvalue.
-Below $10^{-11}$, the solution is rejected. The direct solver accepts weaker supports, because its pivot is larger than the eigenvalue by up to about the number of nodes. In large models, its solutions can then be wrong by 0.1 % or more, too. A singular matrix whose load is balanced goes unnoticed, as the load does not contain the eigenvector; for heat conduction, the library checks beforehand that every part is held.
+Below $10^{-11}$, the solution is rejected. The direct solver accepts weaker supports, because its pivot is larger than the eigenvalue by up to about the number of nodes. In large models, its solutions can then be wrong by 0.1 % or more, too. A singular matrix whose load is balanced goes unnoticed by conjugate gradients, as the load does not contain the eigenvector; for heat conduction, the library checks beforehand that every part is held.
 Steps of Newton's method for radiation have no such limit, because the next step corrects the error. The iteration only ends when the changes are negligible, or when they no longer decrease and the equations are fulfilled up to rounding. If rounding makes the corrections much too small, it does not get there and reports that.
 
 Even then, a small residual does not guarantee a small error, which can be larger than $\eta$ by about twice the condition number. The error in the energy norm can
@@ -139,10 +147,39 @@ Multigrid removes the growth of the iteration count by correcting smooth errors 
 resists: constants for conduction, the six rigid-body motions for elasticity.
 
 Supplying the rigid-body motions matters. In published tests with about 60 000 and 80 000 unknowns, they reduced the iteration count
-by a factor of three to four, and storing the matrix in 3×3 blocks recovered the extra memory they need
-{{#cite demidov2022efficient}}.
+by a factor of three to four {{#cite demidov2022efficient}}.
 
 Quadratic elements are harder. In one study of a quadratic vector Laplacian, standard algebraic multigrid lost efficiency with
-refinement, while treating linear and quadratic unknowns separately kept the count constant {{#cite yang2015algebraic}}. A natural hierarchy for
-Tet10 is therefore to go first to linear elements on the same mesh and to aggregate from there. We found no publication that tests
-this exact combination, so it has to be confirmed by measurement.
+refinement, while treating linear and quadratic unknowns separately kept the count constant {{#cite yang2015algebraic}}. Hierarchical preconditioners for
+elasticity on quadratic tetrahedra separate the two as well {{#cite elmaliki2010iterative}}.
+
+For elasticity, the library offers conjugate gradients with one multigrid cycle as the preconditioner (`Multigrid`):
+
+1. **From quadratic to linear elements** on the same mesh. A node in the middle of an edge moves by the mean of the two ends.
+2. **Aggregates** of strongly connected nodes, each of which moves like a rigid body. The matrix itself smooths the steps between them. Nodes $i$ and $j$ are strongly connected if their $3 \times 3$ blocks fulfil
+   $\lVert \mathbf K_{ij} \rVert \ge 0.08 \sqrt{\lVert \mathbf K_{ii} \rVert \lVert \mathbf K_{jj} \rVert}$. The limit is halved on every further level. With a constant one, the third level of a cube with a million unknowns was nearly dense.
+3. **Sparse Cholesky factorization** once at most 3000 unknowns are left.
+
+On every level, a Chebyshev polynomial of degree 3, scaled by the diagonal blocks of the nodes, smooths the error before and after the correction. It needs only products with the matrix, which run in parallel. It
+acts on eigenvalues between 0.1 and 1.1 times the estimated largest one, as in {{#cite brown2022performance}}. The estimate must not be much too low, because the polynomial grows steeply above its interval {{#cite baker2011multigrid}}.
+
+Measured on an Apple M4 Pro, down to a backward error below $10^{-15}$. The time is that of the first load, with the assembly and the check for parts that nothing holds. Every further load takes about a third of it:
+
+| Model | Unknowns | Iterations | Time |
+|---|---|---|---|
+| Cube | 105 000 | 18 | 0.7 s |
+| Cube | 971 000 | 18 | 4.0 s, 4.5 GB |
+| Plate, 8:8:1, held at one end | 49 000 | 18 | 0.3 s |
+| Plate, 8:8:1, held at one end | 842 000 | 17 | 3.1 s |
+| Cube, $\nu = 0.49$ | 45 000 | 65 | 0.8 s |
+| Cube of [nearly incompressible](incompressibility.md) elements, $\nu = 0.49$ | 33 000 | 103 | 0.8 s |
+| The same, $\nu = 0.4999$ | 33 000 | 824 | 6.1 s |
+| Plate, 150:150:1, cells 10:1, held at one end | 55 000 | 292 | 4.6 s |
+
+Flat cells are a problem only where a thin part can bend freely. An adhesive layer between two blocks needs 16 to 18 iterations for a modulus from 70 GPa to 2 MPa and a thickness from 5 to 0.1 mm.
+For thin plates, the cause is not the aggregation: with an exact solution for the linear elements, the number of iterations remained in the hundreds. Similar losses for flat elements are published {{#cite brown2022performance}}. Such parts and nearly incompressible ones
+are better solved directly, and their factor is small unless they are large in all directions.
+
+With diagonal scaling alone, conjugate gradients needed about 2500 iterations for a plate 8:8:1 with 112 000 unknowns that is held at one end, and multigrid 17.
+
+If a model contains parts of very different size, the displacements of the small ones are less accurate than with the direct solver, because the accepted error is relative to the largest values. With a second cube $10^{-6}$ times as large as the first, its relative error was $2 \cdot 10^{-8}$.

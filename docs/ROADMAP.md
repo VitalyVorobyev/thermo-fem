@@ -121,9 +121,11 @@ Nested dissection ordering, preconditioned CG for conduction, benchmarks, exampl
 Smoothed aggregation with rigid-body modes as a CG preconditioner, block matrices, a two-level step from quadratic to
 linear elements.
 
-- [ ] 1M DoF elasticity within 16 GB
-- [ ] Iteration count grows by less than 1.5 times from 100k to 1M DoF
-- [ ] Converges on the thin plate where block-Jacobi CG fails
+- [x] 1M DoF elasticity within 16 GB. *5.0 GB for a cube with 1.06M, in a test that also assembles the matrix*
+- [x] Iteration count grows by less than 1.5 times from 100k to 1M DoF. *19 to 18 for the cube, 17 to 17 for a plate 8:8:1*
+- [x] Converges on the thin plate where block-Jacobi CG fails. *17 iterations with 112k and with 842k DoF. Block-Jacobi CG does converge
+      with 112k, but only after 2500*
+- [ ] Chosen automatically for large elastic models, and available from the command line
 
 ## Later candidates
 

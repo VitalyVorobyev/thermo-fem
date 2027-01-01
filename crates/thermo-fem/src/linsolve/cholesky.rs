@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::cholesky::llt::factor::LltError;
@@ -13,7 +13,7 @@ use faer::{Conj, MatMut, Par, Side};
 use super::dissection;
 use super::{
     Analysis, Factorization, LinearSolver, Solution, SolveError, Structure, check_finite, check_size,
-    check_structure, solve_scaled,
+    check_structure, solve_checked, solve_scaled,
 };
 use crate::assembly::{Pattern, SymmetricMatrix};
 
@@ -39,12 +39,14 @@ struct Symbolic {
     factor: SymbolicCholesky<usize>,
 }
 
-struct CholeskyAnalysis(Arc<Symbolic>);
+pub(super) struct CholeskyAnalysis(Arc<Symbolic>);
 
-struct CholeskyFactorization {
+pub(super) struct CholeskyFactorization {
     symbolic: Arc<Symbolic>,
     matrix: SymmetricMatrix,
     factor: Vec<f64>,
+    /// Result of [`check_held`], once it is needed.
+    held: OnceLock<Result<(), SolveError>>,
 }
 
 impl LinearSolver for SparseCholesky {
@@ -53,6 +55,12 @@ impl LinearSolver for SparseCholesky {
         matrix: &SymmetricMatrix,
         structure: &Structure<'_>,
     ) -> Result<Box<dyn Analysis>, SolveError> {
+        Ok(Box::new(CholeskyAnalysis::new(matrix, structure)?))
+    }
+}
+
+impl CholeskyAnalysis {
+    pub(super) fn new(matrix: &SymmetricMatrix, structure: &Structure<'_>) -> Result<Self, SolveError> {
         check_structure(matrix, structure)?;
         let order = dissection::order(matrix, structure);
         let mut positions = vec![0; order.len()];
@@ -65,7 +73,7 @@ impl LinearSolver for SparseCholesky {
                 factor = other;
             }
         }
-        Ok(Box::new(CholeskyAnalysis(Arc::new(Symbolic { pattern: Arc::clone(matrix.pattern()), factor }))))
+        Ok(Self(Arc::new(Symbolic { pattern: Arc::clone(matrix.pattern()), factor })))
     }
 }
 
@@ -89,6 +97,12 @@ impl Analysis for CholeskyAnalysis {
     }
 
     fn factorize(&self, matrix: SymmetricMatrix) -> Result<Box<dyn Factorization>, SolveError> {
+        Ok(Box::new(self.factors(matrix)?))
+    }
+}
+
+impl CholeskyAnalysis {
+    pub(super) fn factors(&self, matrix: SymmetricMatrix) -> Result<CholeskyFactorization, SolveError> {
         let symbolic = &self.0;
         check_size("the matrix", symbolic.factor.nrows(), matrix.size())?;
         if symbolic.pattern != *matrix.pattern() {
@@ -119,7 +133,12 @@ impl Analysis for CholeskyAnalysis {
         };
         match failure {
             Some(position) => Err(SolveError::NotPositiveDefinite { unknown: symbolic.unknown(position) }),
-            None => Ok(Box::new(CholeskyFactorization { symbolic: Arc::clone(symbolic), matrix, factor })),
+            None => Ok(CholeskyFactorization {
+                symbolic: Arc::clone(symbolic),
+                matrix,
+                factor,
+                held: OnceLock::new(),
+            }),
         }
     }
 }
@@ -163,18 +182,28 @@ impl Factorization for CholeskyFactorization {
     }
 
     fn solve(&self, load: &[f64]) -> Result<Solution, SolveError> {
-        solve_scaled(&self.matrix, load, |load| {
-            let mut values = load.to_vec();
-            let par = Par::rayon(0);
-            let mut memory = workspace(self.symbolic.factor.solve_in_place_scratch::<f64>(1, par))?;
-            LltRef::new(&self.symbolic.factor, &self.factor).solve_in_place_with_conj(
-                Conj::No,
-                MatMut::from_column_major_slice_mut(&mut values, load.len(), 1),
-                par,
-                MemStack::new(&mut memory),
-            );
-            Ok(values)
-        })
+        // No pivot is small if a motion that is hardly held involves many unknowns, like that of a part on a hinge.
+        solve_checked(self, &self.held, load)
+    }
+
+    fn solve_correction(&self, load: &[f64]) -> Result<Solution, SolveError> {
+        solve_scaled(&self.matrix, load, |load| Ok((self.substitute(load)?, 0)))
+    }
+}
+
+impl CholeskyFactorization {
+    /// Solves without checking the result.
+    pub(super) fn substitute(&self, load: &[f64]) -> Result<Vec<f64>, SolveError> {
+        let mut values = load.to_vec();
+        let par = Par::rayon(0);
+        let mut memory = workspace(self.symbolic.factor.solve_in_place_scratch::<f64>(1, par))?;
+        LltRef::new(&self.symbolic.factor, &self.factor).solve_in_place_with_conj(
+            Conj::No,
+            MatMut::from_column_major_slice_mut(&mut values, load.len(), 1),
+            par,
+            MemStack::new(&mut memory),
+        );
+        Ok(values)
     }
 }
 

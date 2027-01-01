@@ -94,6 +94,8 @@ Used from Rust or with a [problem file](usage.md#deformation), alone or after st
 - Pressure and traction on surfaces, forces on nodes, volume forces and gravity. Values may depend on position, but not on time.
 - [Thermal expansion](thermo-elasticity.md#interpolation-of-the-thermal-strain), isotropic or orthotropic, by an absolute temperature at every node, such as a result of heat conduction on the same mesh. Every region has its own stress-free temperature. The coefficients do not depend on temperature. On both sides of a [joint](#joints), each part expands with its own temperature.
 - Any number of load cases that differ in loads, temperatures and given displacements share one factorization.
+- Sparse Cholesky factorization, or from Rust conjugate gradients with [multigrid](linear-solvers.md#multigrid) for large models: a cube with a million unknowns took 4 s and 5 GB. If a part is held so weakly that rounding could decide
+  its displacement, both [report an error](linear-solvers.md).
 - Displacement at every node, and a [smooth stress at the nodes](thermo-elasticity.md#stress-recovery) of each region, with its von Mises and principal stresses. Also the stress in the elements: its mean in result files, and the values at four points from Rust.
 - Every result reports the force on each support and the resultant of each load. Their sum is zero up to rounding, which [grows](incompressibility.md#using-it) for nearly incompressible materials.
 - Parts that share faces are bonded, also where a [joint](#joints) resists heat.

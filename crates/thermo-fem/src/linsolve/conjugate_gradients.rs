@@ -89,81 +89,94 @@ impl Factorization for Scaled {
     }
 
     fn solve(&self, load: &[f64]) -> Result<Solution, SolveError> {
-        solve_scaled(&self.matrix, load, |load| self.iterate(load, MIN_EIGENVALUE))
+        self.solve_with(load, MIN_EIGENVALUE)
     }
 
     fn solve_correction(&self, load: &[f64]) -> Result<Solution, SolveError> {
-        solve_scaled(&self.matrix, load, |load| self.iterate(load, 0.0))
+        self.solve_with(load, 0.0)
     }
 }
 
 impl Scaled {
-    /// Method of Hestenes and Stiefel for the scaled system. An eigenvalue below `limit` is an error.
-    fn iterate(&self, load: &[f64], limit: f64) -> Result<Vec<f64>, SolveError> {
-        let (norm, load_size) = (self.matrix.norm(), largest(load));
-        let backward_error =
-            |residual: &[f64], x: &[f64]| largest(residual) / (norm * largest(x) + load_size);
-        let mut x = vec![0.0; load.len()];
-        let mut residual = load.to_vec();
-        let mut iterations = 0;
-        // Rounding moves the residual that the iteration updates away from the true one, in long iterations by more than the allowed error. So it starts again from the true one.
-        while load_size > 0.0 && backward_error(&residual, &x) > 0.5 * MAX_BACKWARD_ERROR {
-            if iterations == self.solver.max_iterations {
-                let backward_error = backward_error(&residual, &x);
-                if backward_error <= MAX_BACKWARD_ERROR {
-                    break;
-                }
-                return Err(SolveError::NotConverged { iterations, backward_error });
-            }
-            let mut scaled = product(&self.inverse, &residual);
-            let mut energy = dot(&residual, &scaled);
-            let mut direction = scaled;
-            // The steps `α` and ratios `β` are the entries of the factors of a tridiagonal matrix, whose eigenvalues lie between those of the scaled system and approach the extreme ones.
-            // If a limit is subtracted from its diagonal, its pivots change from `1 / α` to `1 / α - s`. One that is not positive shows an eigenvalue below the limit.
-            let mut shift = limit;
-            let mut last = None;
-            while iterations < self.solver.max_iterations {
-                iterations += 1;
-                let force = self.matrix.multiply(&direction);
-                let curvature = dot(&direction, &force);
-                if !(curvature.is_finite() && energy.is_finite()) {
-                    return Err(SolveError::Inaccurate { backward_error: f64::INFINITY });
-                }
-                let step = energy / curvature;
-                if step * shift >= 1.0 {
-                    return Err(SolveError::IllConditioned);
-                }
-                if curvature <= 0.0 {
-                    let along = |unknown: &usize| direction[*unknown].abs();
-                    let unknown = (0..load.len()).max_by(|a, b| along(a).total_cmp(&along(b))).unwrap_or(0);
-                    return Err(SolveError::NotPositiveDefinite { unknown });
-                }
-                add_scaled(&mut x, step, &direction);
-                add_scaled(&mut residual, -step, &force);
-                let error = backward_error(&residual, &x);
-                if error <= 0.5 * MAX_BACKWARD_ERROR {
-                    let last = *last.get_or_insert(iterations + iterations / 4);
-                    if error <= TARGET || iterations >= last {
-                        break;
-                    }
-                }
-                scaled = product(&self.inverse, &residual);
-                let next = dot(&residual, &scaled);
-                let ratio = next / energy;
-                energy = next;
-                shift = limit + ratio * shift / (1.0 - step * shift);
-                let pieces = direction.par_chunks_mut(PIECE).zip(scaled.par_chunks(PIECE));
-                pieces.for_each(|(d, z)| d.iter_mut().zip(z).for_each(|(d, z)| *d = z + ratio * *d));
-            }
-            // Rounding separates the updated residual from the true one. If that is too large, the iteration starts again from here.
-            residual = self.matrix.multiply(&x);
-            residual.iter_mut().zip(load).for_each(|(r, f)| *r = f - *r);
-        }
-        Ok(x)
+    fn solve_with(&self, load: &[f64], limit: f64) -> Result<Solution, SolveError> {
+        let scale = |residual: &[f64]| Ok(product(&self.inverse, residual));
+        let max_iterations = self.solver.max_iterations;
+        solve_scaled(&self.matrix, load, |load| iterate(&self.matrix, load, max_iterations, limit, scale))
     }
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
+/// Method of Hestenes and Stiefel. Returns the solution and the number of iterations. `precondition` multiplies with an approximate inverse of the matrix, which must be symmetric and positive definite. An eigenvalue of
+/// the matrix multiplied with it that lies below `limit` is an error.
+pub(super) fn iterate(
+    matrix: &SymmetricMatrix,
+    load: &[f64],
+    max_iterations: usize,
+    limit: f64,
+    precondition: impl Fn(&[f64]) -> Result<Vec<f64>, SolveError>,
+) -> Result<(Vec<f64>, usize), SolveError> {
+    let (norm, load_size) = (matrix.norm(), largest(load));
+    let backward_error = |residual: &[f64], x: &[f64]| largest(residual) / (norm * largest(x) + load_size);
+    let mut x = vec![0.0; load.len()];
+    let mut residual = load.to_vec();
+    let mut iterations = 0;
+    // Rounding moves the residual that the iteration updates away from the true one, in long iterations by more than the allowed error. So it starts again from the true one.
+    while load_size > 0.0 && backward_error(&residual, &x) > 0.5 * MAX_BACKWARD_ERROR {
+        if iterations == max_iterations {
+            let backward_error = backward_error(&residual, &x);
+            if backward_error <= MAX_BACKWARD_ERROR {
+                break;
+            }
+            return Err(SolveError::NotConverged { iterations, backward_error });
+        }
+        let mut scaled = precondition(&residual)?;
+        let mut energy = dot(&residual, &scaled);
+        let mut direction = scaled;
+        // The steps `α` and ratios `β` are the entries of the factors of a tridiagonal matrix, whose eigenvalues lie between those of the scaled system and approach the extreme ones.
+        // If a limit is subtracted from its diagonal, its pivots change from `1 / α` to `1 / α - s`. One that is not positive shows an eigenvalue below the limit.
+        let mut shift = limit;
+        let mut last = None;
+        while iterations < max_iterations {
+            iterations += 1;
+            let force = matrix.multiply(&direction);
+            let curvature = dot(&direction, &force);
+            // The energy can only be negative if rounding or a wrong estimate spoils the preconditioner.
+            if !(curvature.is_finite() && energy.is_finite() && energy >= 0.0) {
+                return Err(SolveError::Inaccurate { backward_error: f64::INFINITY });
+            }
+            let step = energy / curvature;
+            if step * shift >= 1.0 {
+                return Err(SolveError::IllConditioned);
+            }
+            if curvature <= 0.0 {
+                let along = |unknown: &usize| direction[*unknown].abs();
+                let unknown = (0..load.len()).max_by(|a, b| along(a).total_cmp(&along(b))).unwrap_or(0);
+                return Err(SolveError::NotPositiveDefinite { unknown });
+            }
+            add_scaled(&mut x, step, &direction);
+            add_scaled(&mut residual, -step, &force);
+            let error = backward_error(&residual, &x);
+            if error <= 0.5 * MAX_BACKWARD_ERROR {
+                let last = *last.get_or_insert(iterations + iterations / 4);
+                if error <= TARGET || iterations >= last {
+                    break;
+                }
+            }
+            scaled = precondition(&residual)?;
+            let next = dot(&residual, &scaled);
+            let ratio = next / energy;
+            energy = next;
+            shift = limit + ratio * shift / (1.0 - step * shift);
+            let pieces = direction.par_chunks_mut(PIECE).zip(scaled.par_chunks(PIECE));
+            pieces.for_each(|(d, z)| d.iter_mut().zip(z).for_each(|(d, z)| *d = z + ratio * *d));
+        }
+        // Rounding separates the updated residual from the true one. If that is too large, the iteration starts again from here.
+        residual = matrix.multiply(&x);
+        residual.iter_mut().zip(load).for_each(|(r, f)| *r = f - *r);
+    }
+    Ok((x, iterations))
+}
+
+pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
     let piece = |(a, b): (&[f64], &[f64])| a.iter().zip(b).map(|(a, b)| a * b).sum();
     let sums: Vec<f64> = a.par_chunks(PIECE).zip(b.par_chunks(PIECE)).map(piece).collect();
     sums.iter().sum()
@@ -174,7 +187,7 @@ fn product(a: &[f64], b: &[f64]) -> Vec<f64> {
 }
 
 /// `y + a x`
-fn add_scaled(y: &mut [f64], a: f64, x: &[f64]) {
+pub(super) fn add_scaled(y: &mut [f64], a: f64, x: &[f64]) {
     let pieces = y.par_chunks_mut(PIECE).zip(x.par_chunks(PIECE));
     pieces.for_each(|(y, x)| y.iter_mut().zip(x).for_each(|(y, x)| *y += a * x));
 }
