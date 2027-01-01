@@ -13,7 +13,7 @@ use crate::element::quadrature::{QuadratureRule, TET_1, TET_4};
 use crate::element::{ReferenceElement, Tet4, Tet10, map_volume};
 use crate::integrate::{self, Point};
 use crate::linsolve::{Factorization, LinearSolver, SolveError, Structure, Unknown};
-use crate::material::Elasticity;
+use crate::material::{Elasticity, Expansion};
 use crate::mesh::{Elements, LookupError, Mesh, Region};
 use crate::thermal::Value;
 pub use motion::RigidMotion;
@@ -26,6 +26,10 @@ pub struct ElasticModel {
     pub elasticities: BTreeMap<String, Elasticity>,
     /// Density in kg/m³ of regions, needed only for gravity.
     pub densities: BTreeMap<String, f64>,
+    /// Thermal expansion of regions. Every region needs one if a load case has a temperature.
+    pub expansions: BTreeMap<String, Expansion>,
+    /// Absolute temperature in K at which a region is free of stress if nothing holds it. Every region needs one if a load case has a temperature.
+    pub stress_free_temperatures: BTreeMap<String, f64>,
     /// Supported surfaces and node sets. A node with several names has the supports of all of them.
     pub supports: BTreeMap<String, Support>,
 }
@@ -62,6 +66,9 @@ pub struct ElasticLoads<'a> {
     pub body_forces: BTreeMap<String, VectorValue<'a>>,
     /// Acceleration of gravity in m/s². Every region then needs a density.
     pub gravity: Option<[f64; 3]>,
+    /// Absolute temperature in K at every node of the mesh, such as the result of heat conduction. On a split mesh, the sides of a joint have their own
+    /// temperatures. Without it, nothing expands.
+    pub temperature: Option<&'a [f64]>,
 }
 
 /// Assembled and factorized elastic problem, ready for any number of load cases.
@@ -70,6 +77,8 @@ pub struct Elastostatics<'a> {
     /// Elasticity matrix and density of every region of the mesh.
     elasticities: Vec<[[f64; 6]; 6]>,
     densities: Vec<Option<f64>>,
+    /// Strain per K in Voigt order and stress-free temperature of every region.
+    expansions: Vec<(Option<[f64; 6]>, Option<f64>)>,
     /// Supports and their nodes, each once and as listed in `owners`.
     supports: BTreeMap<String, (Support, Vec<usize>)>,
     /// For every node the one whose displacement it shares. The sides of a split surface move together.
@@ -158,6 +167,9 @@ pub enum ElasticError {
         /// Position in m.
         at: [f64; 3],
     },
+    /// A displacement from which stress is calculated is infinite or not a number.
+    #[error("the displacement of node {0} is not finite")]
+    DisplacementNotFinite(u64),
     /// A load depends on time, which a static problem does not have.
     #[error("the {quantity} of `{name}` depends on time, but the problem is static")]
     TimeDependent {
@@ -166,12 +178,32 @@ pub enum ElasticError {
         /// Name concerned.
         name: String,
     },
-    /// The number of displacements is not that of the nodes.
-    #[error("{found} displacements for {expected} nodes")]
+    /// A region has no thermal expansion or no stress-free temperature, but the load case has a temperature.
+    #[error("region `{region}` has no {property}, which a temperature needs")]
+    MissingExpansion {
+        /// Region.
+        region: String,
+        /// `thermal expansion` or `stress-free temperature`.
+        property: &'static str,
+    },
+    /// An absolute temperature is not positive or not finite.
+    #[error("the {quantity} of {place} must be positive and finite, not {value} K")]
+    Temperature {
+        /// `stress-free temperature` or `temperature`.
+        quantity: &'static str,
+        /// The region, or the node by its tag in the mesh file.
+        place: String,
+        /// Value given in K.
+        value: f64,
+    },
+    /// A field does not have one value for each node.
+    #[error("{found} values of the {quantity} for {expected} nodes")]
     Size {
+        /// `displacement` or `temperature`.
+        quantity: &'static str,
         /// Number of nodes.
         expected: usize,
-        /// Number of displacements.
+        /// Number of values.
         found: usize,
     },
     /// Two supports prescribe different displacements of a node in the same direction.
@@ -269,12 +301,28 @@ impl<'a> Elastostatics<'a> {
                 return Err(ElasticError::Density { name: name.clone(), value });
             }
         }
+        for name in model.expansions.keys() {
+            mesh.find_region(name)?;
+        }
+        for (name, &value) in &model.stress_free_temperatures {
+            mesh.find_region(name)?;
+            check_temperature("stress-free temperature", value, || format!("region `{name}`"))?;
+        }
         let elasticity = |region: &Region| match model.elasticities.get(region.name()) {
             Some(elasticity) => Ok(elasticity.matrix()),
             None => Err(ElasticError::MissingElasticity(region.name().into())),
         };
         let elasticities = mesh.regions().iter().map(elasticity).collect::<Result<Vec<_>, _>>()?;
         let densities = mesh.regions().iter().map(|r| model.densities.get(r.name()).copied()).collect();
+
+        let expansion = |region: &Region| {
+            let strain = model.expansions.get(region.name()).map(|expansion| {
+                let a = expansion.tensor();
+                [a[0][0], a[1][1], a[2][2], 2.0 * a[1][2], 2.0 * a[0][2], 2.0 * a[0][1]]
+            });
+            (strain, model.stress_free_temperatures.get(region.name()).copied())
+        };
+        let expansions = mesh.regions().iter().map(expansion).collect();
 
         let owners = joined_nodes(mesh);
         let mut supports = BTreeMap::new();
@@ -307,7 +355,18 @@ impl<'a> Elastostatics<'a> {
         let unknowns: Vec<_> = elimination.free().iter().map(unknown).collect();
         let analysis = solver.analyse(&reduced, &Structure::new(&unknowns, mesh.nodes()))?;
         let factorization = analysis.factorize(reduced)?;
-        Ok(Self { mesh, elasticities, densities, supports, owners, held, matrix, elimination, factorization })
+        Ok(Self {
+            mesh,
+            elasticities,
+            densities,
+            expansions,
+            supports,
+            owners,
+            held,
+            matrix,
+            elimination,
+            factorization,
+        })
     }
 
     /// Solves one load case.
@@ -331,24 +390,34 @@ impl<'a> Elastostatics<'a> {
         Ok(Displacement { values, forces, backward_error: solution.backward_error })
     }
 
-    /// Stress in Pa at the four points of [`TET_4`] in every element, for a displacement in m at every node, such as that of [`solve`](Self::solve). The only
-    /// distinct value of a Tet4 element is repeated.
-    pub fn stresses(&self, displacement: &[[f64; 3]]) -> Result<Vec<[[f64; 6]; 4]>, ElasticError> {
+    /// Stress in Pa at the four points of [`TET_4`] in every element, for a displacement in m at every node, such as that of [`solve`](Self::solve), and the temperature
+    /// of the same load case. The only distinct value of a Tet4 element, which belongs to its mean temperature, is repeated.
+    ///
+    /// Without a temperature, nothing expands. After a load case with one, this would count the thermal strain as stress.
+    pub fn stresses(
+        &self,
+        displacement: &[[f64; 3]],
+        temperature: Option<&[f64]>,
+    ) -> Result<Vec<[[f64; 6]; 4]>, ElasticError> {
         let expected = self.mesh.nodes().len();
         if displacement.len() != expected {
-            return Err(ElasticError::Size { expected, found: displacement.len() });
+            return Err(ElasticError::Size { quantity: "displacement", expected, found: displacement.len() });
         }
         fn run<E: ReferenceElement<3, N>, const N: usize>(
             problem: &Elastostatics<'_>,
             elements: &[[usize; N]],
+            rule: &QuadratureRule<3>,
             displacement: &[[f64; 3]],
+            heat: Option<&Heat<'_>>,
         ) -> Vec<[[f64; 6]; 4]> {
             let stress = |(element, nodes): (usize, &[usize; N])| {
                 let x = nodes.map(|node| problem.mesh.nodes()[node]);
-                let elasticity = &problem.elasticities[problem.mesh.element_regions()[element]];
+                let region = problem.mesh.element_regions()[element];
+                let elasticity = &problem.elasticities[region];
                 std::array::from_fn(|point| {
+                    let point = point.min(rule.points.len() - 1);
                     // The mesh excludes elements without a valid mapping.
-                    let Ok(map) = map_volume::<E, N>(&x, TET_4.points[point].xi) else {
+                    let Ok(map) = map_volume::<E, N>(&x, rule.points[point].xi) else {
                         return [f64::NAN; 6];
                     };
                     let mut strain = [0.0; 6];
@@ -357,15 +426,79 @@ impl<'a> Elastostatics<'a> {
                             strain_matrix(*gradient).map(|row| integrate::dot(row, displacement[node]));
                         strain.iter_mut().zip(part).for_each(|(strain, part)| *strain += part);
                     }
-                    elasticity.map(|row| row.iter().zip(strain).map(|(d, strain)| d * strain).sum())
+                    if let Some(heat) = heat {
+                        let thermal = heat.strain(region, nodes, &E::values(rule.points[point].xi));
+                        strain.iter_mut().zip(thermal).for_each(|(strain, thermal)| *strain -= thermal);
+                    }
+                    elasticity.map(|row| inner(&row, &strain))
                 })
             };
             elements.iter().enumerate().map(stress).collect()
         }
+        for (value, tag) in displacement.iter().zip(self.mesh.node_tags()) {
+            if value.iter().any(|v| !v.is_finite()) {
+                return Err(ElasticError::DisplacementNotFinite(*tag));
+            }
+        }
+        let heat = temperature.map(|temperature| self.heat(temperature)).transpose()?;
+        let heat = heat.as_ref();
         Ok(match self.mesh.elements() {
-            Elements::Tet4(elements) => run::<Tet4, 4>(self, elements, displacement),
-            Elements::Tet10(elements) => run::<Tet10, 10>(self, elements, displacement),
+            Elements::Tet4(elements) => run::<Tet4, 4>(self, elements, &TET_1, displacement, heat),
+            Elements::Tet10(elements) => run::<Tet10, 10>(self, elements, &TET_4, displacement, heat),
         })
+    }
+
+    /// Checks a temperature and that every region can expand.
+    fn heat<'t>(&self, temperature: &'t [f64]) -> Result<Heat<'t>, ElasticError> {
+        let expected = self.mesh.nodes().len();
+        if temperature.len() != expected {
+            return Err(ElasticError::Size { quantity: "temperature", expected, found: temperature.len() });
+        }
+        for (&value, tag) in temperature.iter().zip(self.mesh.node_tags()) {
+            check_temperature("temperature", value, || format!("node {tag}"))?;
+        }
+        let of_region = |(region, &(strain, stress_free)): (&Region, &(Option<_>, Option<_>))| {
+            let missing =
+                |property| ElasticError::MissingExpansion { region: region.name().into(), property };
+            Ok((
+                strain.ok_or_else(|| missing("thermal expansion"))?,
+                stress_free.ok_or_else(|| missing("stress-free temperature"))?,
+            ))
+        };
+        let regions = self.mesh.regions().iter().zip(&self.expansions).map(of_region);
+        Ok(Heat { temperature, regions: regions.collect::<Result<_, ElasticError>>()? })
+    }
+
+    /// Adds the forces in N that would cause the thermal strain, `∫ Bᵀ D α (T - T_sf) dV`, with the same points as the stiffness.
+    fn add_thermal_load(&self, heat: &Heat<'_>, load: &mut [[f64; 3]]) {
+        fn run<E: ReferenceElement<3, N>, const N: usize>(
+            problem: &Elastostatics<'_>,
+            elements: &[[usize; N]],
+            rule: &QuadratureRule<3>,
+            heat: &Heat<'_>,
+            load: &mut [[f64; 3]],
+        ) {
+            for (nodes, &region) in elements.iter().zip(problem.mesh.element_regions()) {
+                let x = nodes.map(|node| problem.mesh.nodes()[node]);
+                for point in rule.points {
+                    // The mesh excludes elements without a valid mapping.
+                    let Ok(map) = map_volume::<E, N>(&x, point.xi) else { continue };
+                    let volume = map.determinant * point.weight;
+                    let strain = heat.strain(region, nodes, &E::values(point.xi));
+                    let stress = problem.elasticities[region].map(|row| inner(&row, &strain) * volume);
+                    for (gradient, &node) in map.gradients.iter().zip(nodes) {
+                        let by_component = strain_matrix(*gradient);
+                        let force =
+                            |i: usize| by_component.iter().zip(stress).map(|(row, s)| row[i] * s).sum();
+                        add(&mut load[problem.owners[node]], std::array::from_fn(force));
+                    }
+                }
+            }
+        }
+        match self.mesh.elements() {
+            Elements::Tet4(elements) => run::<Tet4, 4>(self, elements, &TET_1, heat, load),
+            Elements::Tet10(elements) => run::<Tet10, 10>(self, elements, &TET_4, heat, load),
+        }
     }
 
     /// Force in N on every node, and the resultants of all loads.
@@ -441,6 +574,9 @@ impl<'a> Elastostatics<'a> {
                 forces.gravity.insert(region.name().into(), total);
             }
         }
+        if let Some(temperature) = loads.temperature {
+            self.add_thermal_load(&self.heat(temperature)?, &mut load);
+        }
         Ok((load, forces))
     }
 
@@ -467,6 +603,38 @@ impl<'a> Elastostatics<'a> {
             values[3 * node..3 * node + 3].copy_from_slice(&held.values(given, largest, nodes[node])?);
         }
         Ok(values)
+    }
+}
+
+/// Temperature of a load case, checked.
+struct Heat<'t> {
+    /// Absolute temperature in K at every node.
+    temperature: &'t [f64],
+    /// Strain per K and stress-free temperature of every region.
+    regions: Vec<([f64; 6], f64)>,
+}
+
+impl Heat<'_> {
+    /// Strain `α (T - T_sf)` in Voigt order where the nodes of an element have the values `shape` of their shape functions.
+    fn strain(&self, region: usize, nodes: &[usize], shape: &[f64]) -> [f64; 6] {
+        let (per_kelvin, stress_free) = self.regions[region];
+        // The difference first, which loses no digits by adding large numbers.
+        let warmer =
+            nodes.iter().zip(shape).map(|(&node, shape)| shape * (self.temperature[node] - stress_free));
+        let warmer: f64 = warmer.sum();
+        per_kelvin.map(|strain| strain * warmer)
+    }
+}
+
+fn check_temperature(
+    quantity: &'static str,
+    value: f64,
+    place: impl Fn() -> String,
+) -> Result<(), ElasticError> {
+    if value > 0.0 && value.is_finite() {
+        Ok(())
+    } else {
+        Err(ElasticError::Temperature { quantity, place: place(), value })
     }
 }
 

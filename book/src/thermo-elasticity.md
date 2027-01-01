@@ -35,8 +35,8 @@ Two treatments are in use:
 - **Linear temperature from the corner nodes.** Stress is smoother on regular meshes, but the mid-edge temperatures are ignored. This biases the expansion
   wherever the temperature profile is curved, and displacement loses one order of accuracy.
 
-Displacement matters most for optical alignment, so the design uses the first treatment. In a numerical experiment with a strongly curved temperature
-profile, the second overestimated the expansion by 3 %, against 0.06 % for the first.
+Displacement matters most for optical alignment, so `thermo-fem` uses the first treatment. In a numerical experiment with a strongly curved temperature
+profile, the second overestimated the expansion by 3 %, against 0.06 % for the first. Linear elements (Tet4) have constant strain and use the mean temperature of their nodes.
 
 CalculiX offers both, as element types `C3D10` and `C3D10T`. We confirmed the difference by changing only the mid-edge temperatures of a model:
 the displacement changed with `C3D10` and stayed identical with `C3D10T`. Comparisons with `thermo-fem` need `C3D10`.

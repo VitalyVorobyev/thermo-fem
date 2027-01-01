@@ -29,6 +29,12 @@ pub struct Elasticity {
     matrix: [[f64; 6]; 6],
 }
 
+/// Thermal expansion tensor in global coordinates, in 1/K. The coefficients are secant values from the stress-free temperature.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Expansion {
+    tensor: [[f64; 3]; 3],
+}
+
 /// Engineering constants along the material axes 1, 2 and 3.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EngineeringConstants {
@@ -47,6 +53,14 @@ pub enum MaterialError {
     /// A property that must be positive is not.
     #[error("{property} must be positive and finite, not {value}")]
     NotPositive {
+        /// Name of the property.
+        property: &'static str,
+        /// Value given.
+        value: f64,
+    },
+    /// A coefficient is not finite.
+    #[error("{property} must be finite, not {value}")]
+    NotFinite {
         /// Name of the property.
         property: &'static str,
         /// Value given.
@@ -94,6 +108,16 @@ impl Orientation {
     }
 }
 
+impl Orientation {
+    /// Tensor `R diag(values) Rᵀ` in global coordinates.
+    fn rotate(&self, values: [f64; 3]) -> [[f64; 3]; 3] {
+        let r = self.matrix;
+        // Factors in the same order for (i, j) and (j, i), so that the tensor is exactly symmetric.
+        let entry = |i: usize, j: usize| (0..3).map(|m| r[i][m] * r[j][m] * values[m]).sum();
+        std::array::from_fn(|i| std::array::from_fn(|j| entry(i, j)))
+    }
+}
+
 impl Conductivity {
     /// The same conductivity in all directions.
     pub fn isotropic(value: f64) -> Result<Self, MaterialError> {
@@ -105,10 +129,7 @@ impl Conductivity {
         if let Some(&value) = values.iter().find(|v| !(**v > 0.0 && v.is_finite())) {
             return Err(MaterialError::NotPositive { property: "conductivity", value });
         }
-        let r = orientation.matrix;
-        // Factors in the same order for (i, j) and (j, i), so that the tensor is exactly symmetric.
-        let entry = |i: usize, j: usize| (0..3).map(|m| r[i][m] * r[j][m] * values[m]).sum();
-        Ok(Self { tensor: std::array::from_fn(|i| std::array::from_fn(|j| entry(i, j))) })
+        Ok(Self { tensor: orientation.rotate(values) })
     }
 
     /// The symmetric tensor in global coordinates.
@@ -187,6 +208,26 @@ impl Elasticity {
     /// The symmetric matrix `D` in `σ = D ε` in global coordinates, in Voigt order xx, yy, zz, yz, xz, xy with engineering shear strain.
     pub fn matrix(&self) -> [[f64; 6]; 6] {
         self.matrix
+    }
+}
+
+impl Expansion {
+    /// The same expansion in all directions, in 1/K. It may be zero or negative.
+    pub fn isotropic(value: f64) -> Result<Self, MaterialError> {
+        Self::orthotropic([value; 3], &Orientation::GLOBAL)
+    }
+
+    /// Coefficients along the three material axes: `α = R diag(values) Rᵀ`.
+    pub fn orthotropic(values: [f64; 3], orientation: &Orientation) -> Result<Self, MaterialError> {
+        if let Some(&value) = values.iter().find(|v| !v.is_finite()) {
+            return Err(MaterialError::NotFinite { property: "thermal expansion", value });
+        }
+        Ok(Self { tensor: orientation.rotate(values) })
+    }
+
+    /// The symmetric tensor in global coordinates.
+    pub fn tensor(&self) -> [[f64; 3]; 3] {
+        self.tensor
     }
 }
 

@@ -1,6 +1,6 @@
-//! Conductivity tensors against values computed in exact rational arithmetic.
+//! Conductivity and expansion tensors against values computed in exact rational arithmetic.
 
-use thermo_fem::material::{Conductivity, MaterialError, Orientation};
+use thermo_fem::material::{Conductivity, Expansion, MaterialError, Orientation};
 
 type Matrix = [[f64; 3]; 3];
 
@@ -82,6 +82,49 @@ fn unusable_conductivities_are_rejected() {
             let mut values = VALUES;
             values[position] = bad;
             rejects(Conductivity::orthotropic(values, &orientation), bad);
+        }
+    }
+}
+
+/// Coefficients of 10, -2 and 0 in 1e-6/K along the material axes: fibre composites can shrink along an axis when heated, and some glasses hardly expand. In
+/// global axes, 225 times the tensor is an integer matrix with the trace 1800 = 225 (10 - 2 + 0).
+#[test]
+fn expansion_may_be_zero_or_negative() {
+    const VALUES: [f64; 3] = [10e-6, -2e-6, 0.0];
+    let assert_expansion = |found: Expansion, expected: Matrix| {
+        for (i, j) in (0..9).map(|k| (k / 3, k % 3)) {
+            let (found, expected) = (found.tensor()[i][j], expected[i][j]);
+            assert!(
+                (found - expected).abs() <= 1e-12 * 10e-6,
+                "entry {i}, {j}: {found} instead of {expected}"
+            );
+        }
+    };
+    for value in [23e-6, 0.0, -1.5e-6] {
+        let isotropic = Expansion::isotropic(value).expect("finite");
+        assert_eq!(isotropic.tensor(), diagonal([value; 3]));
+    }
+    let global = Expansion::orthotropic(VALUES, &Orientation::GLOBAL).expect("finite");
+    assert_expansion(global, diagonal(VALUES));
+    let orientation = Orientation::from_matrix(rotation()).expect("a rotation");
+    let turned = Expansion::orthotropic(VALUES, &orientation).expect("finite");
+    let expected = [[50.0, -800.0, -100.0], [-800.0, 1910.0, -380.0], [-100.0, -380.0, -160.0]];
+    assert_expansion(turned, expected.map(|row| row.map(|v| 1e-6 * v / 225.0)));
+}
+
+#[test]
+fn expansion_must_be_finite() {
+    let orientation = Orientation::from_matrix(rotation()).expect("a rotation");
+    let rejects = |result: Result<Expansion, MaterialError>, bad: f64| match result {
+        Err(MaterialError::NotFinite { value, .. }) => assert_eq!(value.to_bits(), bad.to_bits()),
+        other => panic!("{other:?} for {bad}"),
+    };
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        rejects(Expansion::isotropic(bad), bad);
+        for position in 0..3 {
+            let mut values = [10e-6, -2e-6, 0.0];
+            values[position] = bad;
+            rejects(Expansion::orthotropic(values, &orientation), bad);
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Meshes generated in code, for exact solutions and convergence studies.
 
 use std::collections::HashMap;
+use std::f64::consts::PI;
 
 use thermo_fem::element::{TET4_FACES, TET10_FACES};
 use thermo_fem::mesh::{Elements, MeshData, Triangles};
@@ -38,6 +39,98 @@ pub fn block(degree: Degree, size: [f64; 3], cells: [usize; 3], distortion: f64)
 /// Block like [`block`], whose cells lie between the planes at the ascending coordinates `planes[d]` across each axis.
 pub fn grid(degree: Degree, planes: [&[f64]; 3]) -> MeshData {
     lattice(degree, planes.map(|p| p.len() - 1), |grid| std::array::from_fn(|d| planes[d][grid[d]]))
+}
+
+/// Block like [`grid`] in the curvilinear coordinates of a body, with the names of the surfaces in the order `x0`, `x1`, `y0`, `y1`, `z0`, `z1`.
+/// `place` gives the position of a point from its coordinates and must keep their orientation. It also moves the mid-edge nodes, so that the
+/// edges follow the coordinate lines.
+pub fn mapped(
+    degree: Degree,
+    planes: [&[f64]; 3],
+    surfaces: [&str; 6],
+    place: impl Fn([f64; 3]) -> [f64; 3],
+) -> MeshData {
+    let mut mesh = grid(degree, planes);
+    mesh.nodes.iter_mut().for_each(|x| *x = place(*x));
+    for ((name, _), new) in mesh.surfaces.iter_mut().zip(surfaces) {
+        *name = new.to_owned();
+    }
+    mesh
+}
+
+/// Names of the surfaces of a quarter of a body around the z axis, from the inside to the outside, from the plane y = 0 to x = 0, and upwards.
+const QUARTER: [&str; 6] = ["inner", "outer", "y0", "x0", "bottom", "top"];
+
+/// `cells` equal parts of the interval from `start` to `end`.
+fn divided(start: f64, end: f64, cells: usize) -> Vec<f64> {
+    (0..=cells).map(|i| start + (end - start) * i as f64 / cells as f64).collect()
+}
+
+/// Quarter of a hollow cylinder around the z axis, from `z = 0` to `height`, with `cells` along the radius, around the axis and along z. The
+/// surfaces are `inner`, `outer`, `bottom`, `top`, and `y0` and `x0` in the planes y = 0 and x = 0.
+pub fn hollow_cylinder(degree: Degree, radii: [f64; 2], height: f64, cells: [usize; 3]) -> MeshData {
+    let planes = [
+        divided(radii[0], radii[1], cells[0]),
+        divided(0.0, 0.5 * PI, cells[1]),
+        divided(0.0, height, cells[2]),
+    ];
+    mapped(degree, [&planes[0], &planes[1], &planes[2]], QUARTER, |[r, angle, z]| {
+        [r * angle.cos(), r * angle.sin(), z]
+    })
+}
+
+/// Quarter of a plate of 0.6 m between the ellipses `(x/2)² + y² = 1` and `(x/3.25)² + (y/2.75)² = 1` in m, with `cells` between the ellipses,
+/// around the z axis and along z. Cells at the inner ellipse and at the plane y = 0 are smaller by the factor `ratio` than those at the other
+/// end. The surfaces have the names of [`hollow_cylinder`], and the node set `rim` is the line halfway up the outer surface.
+///
+/// # Panics
+/// If the number of cells along z is odd.
+pub fn elliptic_plate(degree: Degree, cells: [usize; 3], ratio: f64) -> MeshData {
+    assert!(cells[2].is_multiple_of(2), "a layer of nodes lies halfway up");
+    const HEIGHT: f64 = 0.6;
+    let across = graded(1.0, cells[0], ratio);
+    let around = graded(0.5 * PI, cells[1], ratio);
+    let along = divided(0.0, HEIGHT, cells[2]);
+    let planes: [&[f64]; 3] = [&across, &around, &along];
+    let flat = grid(degree, planes);
+    let is_on_rim = |&n: &usize| flat.nodes[n][0] == 1.0 && flat.nodes[n][2] == along[cells[2] / 2];
+    let rim = (0..flat.nodes.len()).filter(is_on_rim).collect();
+    let mut mesh = mapped(degree, planes, QUARTER, |[s, angle, z]| {
+        [(2.0 + 1.25 * s) * angle.cos(), (1.0 + 1.75 * s) * angle.sin(), z]
+    });
+    mesh.node_sets.push(("rim".to_owned(), rim));
+    mesh
+}
+
+/// Quarter of a body of revolution around the z axis, with lengths in m: a hollow sphere that becomes a cone outside and a cylinder inside. In
+/// the plane of r and z, its inner side is an arc of radius 1 from (1, 0) to 45 degrees and a vertical line to z = 1.79. The outer side is an arc of
+/// radius 1.4 from (1.4, 0) to 30 degrees, a straight line to (1, 1.39) and a vertical line to (1, 1.79).
+///
+/// There are `cells` between both sides, around the axis, and in each of five sections along z. Cells at the inner edge of the bottom are smaller
+/// by the factor `ratio` than those at the outer side and at the end of the first section. The surfaces have the names of [`hollow_cylinder`].
+pub fn tapered_cylinder(degree: Degree, cells: [usize; 3], ratio: f64) -> MeshData {
+    const TOP: f64 = 1.79;
+    const SHOULDER: f64 = 1.39;
+    // Kinks lie between two sections, so that no element contains one.
+    let section = |level: f64| (PI / 12.0 * level).sin_cos();
+    let inner = |level: f64| {
+        let (sin, cos) = section(level.min(3.0));
+        [cos, sin + (TOP - sin) * (0.5 * (level - 3.0)).max(0.0)]
+    };
+    let outer = |level: f64| {
+        let (sin, cos) = section(level.min(2.0));
+        let [r, z] = [1.4 * cos, 1.4 * sin];
+        let share = (0.5 * (level - 2.0)).clamp(0.0, 1.0);
+        [r + (1.0 - r) * share, z + (SHOULDER - z) * share + (TOP - SHOULDER) * (level - 4.0).max(0.0)]
+    };
+    let mut levels = graded(1.0, cells[2], ratio);
+    levels.extend(&divided(1.0, 5.0, 4 * cells[2])[1..]);
+    let planes = [graded(1.0, cells[0], ratio), divided(0.0, 0.5 * PI, cells[1]), levels];
+    mapped(degree, [&planes[0], &planes[1], &planes[2]], QUARTER, |[s, angle, level]| {
+        let (inner, outer) = (inner(level), outer(level));
+        let [r, z] = [0, 1].map(|d| inner[d] + s * (outer[d] - inner[d]));
+        [r * angle.cos(), r * angle.sin(), z]
+    })
 }
 
 /// Coordinates from 0 to `length` of `cells` cells, each longer than the one before by the same factor. The last

@@ -10,7 +10,7 @@ use thermo_fem::elastic::{
     Displacement, ElasticError, ElasticLoads, ElasticModel, Elastostatics, ForceBalance, Support, VectorValue,
 };
 use thermo_fem::linsolve::{Analysis, Factorization, LinearSolver, SolveError, SparseCholesky, Structure};
-use thermo_fem::material::{Elasticity, EngineeringConstants, MaterialError, Orientation};
+use thermo_fem::material::{Elasticity, EngineeringConstants, Expansion, MaterialError, Orientation};
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem::thermal::Value;
 
@@ -335,6 +335,7 @@ fn body(supports: impl IntoIterator<Item = (&'static str, Support)>) -> ElasticM
         elasticities: named([("body", isotropic())]),
         densities: named([("body", 2400.0)]),
         supports: named(supports),
+        ..Default::default()
     }
 }
 
@@ -401,6 +402,7 @@ fn one_linear_element_by_hand() {
         tractions: named([("side", VectorValue::Uniform([600.0, 1200.0, -1800.0]))]),
         body_forces: named([("body", VectorValue::Uniform([2400.0, -4800.0, 7200.0]))]),
         gravity: Some([0.5, -1.0, -9.5]),
+        ..Default::default()
     };
     let model = body([("bottom", Support::fixed())]);
     let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
@@ -408,7 +410,7 @@ fn one_linear_element_by_hand() {
     assert_eq!(found.values[..3], [[0.0; 3]; 3], "prescribed values are kept as they are");
     assert_near(found.values[3], [-0.15e-6, -0.82e-6, 0.2e-6], TOLERANCE * 0.82e-6, "displacement");
 
-    let stresses = problem.stresses(&found.values).expect("a value per node");
+    let stresses = problem.stresses(&found.values, None).expect("a value per node");
     assert_eq!(stresses.len(), 1);
     for stress in stresses[0] {
         assert_near(stress, [9e3, 9e3, 21e3, -24.6e3, -4.5e3, 0.0], TOLERANCE * 24.6e3, "stress");
@@ -466,7 +468,7 @@ fn all_nodes_can_be_prescribed() {
         for (value, &x) in found.values.iter().zip(mesh.nodes()) {
             assert_near(*value, field(x), ROUNDING * 6e-6, "displacement");
         }
-        for found in problem.stresses(&found.values).expect("a value per node")[0] {
+        for found in problem.stresses(&found.values, None).expect("a value per node")[0] {
             assert_near(found, stress, ROUNDING * 330e3, "stress");
         }
         let [_, _, zz, yz, xz, _] = stress;
@@ -650,6 +652,7 @@ fn valid_model() -> ElasticModel {
         ]),
         densities: named([("lower", 3000.0), ("upper", 1200.0)]),
         supports: named([("bottom", Support::fixed())]),
+        ..Default::default()
     }
 }
 
@@ -661,6 +664,7 @@ fn valid_loads() -> ElasticLoads<'static> {
         forces: named([("tip", VectorValue::Uniform([10.0, 20.0, 30.0]))]),
         body_forces: named([("upper", VectorValue::Uniform([5e3, 6e3, 7e3]))]),
         gravity: Some([0.0, 0.0, -9.81]),
+        ..Default::default()
     }
 }
 
@@ -1163,8 +1167,14 @@ fn loads_do_not_depend_on_time() {
 fn stresses_need_a_displacement_for_every_node() {
     let mesh = Mesh::new(two_elements()).expect("valid mesh");
     let problem = Elastostatics::new(&mesh, &valid_model(), &SparseCholesky).expect("valid model");
-    let error = problem.stresses(&[[0.0; 3]; 4]).err();
-    assert_eq!(error, Some(ElasticError::Size { expected: 5, found: 4 }));
+    let error = problem.stresses(&[[0.0; 3]; 4], None).err();
+    assert_eq!(error, Some(ElasticError::Size { quantity: "displacement", expected: 5, found: 4 }));
+    for bad in [f64::NAN, f64::INFINITY] {
+        let mut displacement = [[0.0; 3]; 5];
+        displacement[3][1] = bad;
+        let error = problem.stresses(&displacement, None).err();
+        assert_eq!(error, Some(ElasticError::DisplacementNotFinite(mesh.node_tags()[3])));
+    }
 }
 
 /// Three supports of one direction each: the third direction depends on both others together, but on neither alone.
@@ -1211,4 +1221,215 @@ fn errors_of_the_solver_are_passed_on() {
     let mesh = Mesh::new(two_elements()).expect("valid mesh");
     let error = Elastostatics::new(&mesh, &valid_model(), &Failing).err();
     assert_eq!(error, Some(ElasticError::Solve(FAILURE)));
+}
+
+// Thermal expansion.
+
+/// α = 20e-6 1/K, so that `E α / (1 - 2 ν)` = 3.9 MPa/K for [`isotropic`].
+fn expansion() -> Expansion {
+    Expansion::isotropic(20e-6).expect("finite")
+}
+
+const STRESS_FREE: f64 = 300.0;
+
+/// A linear element whose nodes cannot move and are 10, 20, 30 and 40 K above the stress-free temperature. Its stress belongs to the mean of 25 K:
+/// `-3.9 MPa/K · 25 K` = -97.5 MPa in all directions. It presses on the top node with `V σ·∇z`, a sixth of it, and the support holds it back.
+#[test]
+fn a_linear_element_has_its_mean_temperature() {
+    let mesh = Mesh::new(one_element()).expect("valid mesh");
+    let mut model = body([("bottom", Support::fixed()), ("top", Support::fixed())]);
+    model.expansions = named([("body", expansion())]);
+    model.stress_free_temperatures = named([("body", STRESS_FREE)]);
+    let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
+    let temperature = [310.0, 320.0, 330.0, 340.0];
+    let loads = ElasticLoads { temperature: Some(&temperature), ..Default::default() };
+    let found = problem.solve(&loads).expect("valid loads");
+    assert_eq!(found.values, vec![[0.0; 3]; 4]);
+    let push = [0.0, 0.0, 97.5e6 / 6.0];
+    let expected = [("bottom", push), ("top", push.map(|f| -f))];
+    assert_forces(&found.forces.supports, expected, 97.5e6 / 6.0, "supports");
+    for stress in problem.stresses(&found.values, Some(&temperature)).expect("a value per node")[0] {
+        assert_near(stress, [-97.5e6, -97.5e6, -97.5e6, 0.0, 0.0, 0.0], ROUNDING * 97.5e6, "stress");
+    }
+}
+
+/// The reference tetrahedron as a quadratic element, held at all nodes, of which only the middle of the edge from node 0 to node 1 is warmer, by Θ = 30 K.
+///
+/// With barycentric coordinates L, the temperature difference is `4 L₀ L₁ Θ`. At the four stress points, one coordinate is b = (5 + 3√5) / 20 and the others are
+/// a = (5 - √5) / 20, so that `4 L₀ L₁` is `4 a b = (1 + √5) / 10` twice and `4 a² = (3 - √5) / 10` twice. The stress is -3.9 MPa/K times this.
+///
+/// The shape function of the warm node is `4 L₀ L₁`, with the gradient `4 (L₀ ∇L₁ + L₁ ∇L₀)`, where `∇L₀` = (-1, -1, -1) and `∇L₁` = (1, 0, 0). With a quarter of the
+/// volume for each point, its force is
+///
+/// ```text
+/// V/4 · 3.9 MPa/K · Θ · 16 Σ L₀² L₁ (∇L₀ + ∇L₁) = 2/3 · 117 MPa · S (0, -1, -1),   S = a b² + a² b + 2 a³ = (15 - √5) / 200 .
+/// ```
+///
+/// Exact integration would give 1/15 instead of `S` = 0.0638, and a temperature interpolated between the corners no force at all.
+#[test]
+fn a_quadratic_element_uses_the_temperatures_of_its_edges() {
+    let corners = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let edges = [[0, 1], [1, 2], [0, 2], [0, 3], [1, 3], [2, 3]];
+    let middle = |[i, j]: [usize; 2]| std::array::from_fn(|d| 0.5 * (corners[i][d] + corners[j][d]));
+    let data = MeshData {
+        nodes: corners.into_iter().chain(edges.map(middle)).collect(),
+        node_tags: (1..=10).collect(),
+        elements: Elements::Tet10(vec![std::array::from_fn(|n| n)]),
+        element_tags: vec![1],
+        regions: vec![("body".into(), vec![0])],
+        surfaces: vec![],
+        node_sets: vec![("warm".into(), vec![4]), ("others".into(), vec![0, 1, 2, 3, 5, 6, 7, 8, 9])],
+    };
+    let mesh = Mesh::new(data).expect("valid mesh");
+    let mut model = body([("warm", Support::fixed()), ("others", Support::fixed())]);
+    model.expansions = named([("body", expansion())]);
+    model.stress_free_temperatures = named([("body", STRESS_FREE)]);
+    let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
+    let temperature: [f64; 10] = std::array::from_fn(|n| STRESS_FREE + if n == 4 { 30.0 } else { 0.0 });
+    let loads = ElasticLoads { temperature: Some(&temperature), ..Default::default() };
+    let found = problem.solve(&loads).expect("valid loads");
+
+    let root = 5.0_f64.sqrt();
+    let force = 2.0 / 3.0 * 117e6 * (15.0 - root) / 200.0;
+    let expected = [("others", [0.0, -force, -force]), ("warm", [0.0, force, force])];
+    assert_forces(&found.forces.supports, expected, force, "supports");
+    let stresses = problem.stresses(&found.values, Some(&temperature)).expect("a value per node");
+    for (found, share) in stresses[0].iter().zip([1.0 + root, 1.0 + root, 3.0 - root, 3.0 - root]) {
+        let normal = -11.7e6 * share;
+        assert_near(*found, [normal, normal, normal, 0.0, 0.0, 0.0], ROUNDING * 117e6, "stress");
+    }
+}
+
+/// [`valid_model`] with everything that a temperature needs.
+fn heated_model() -> ElasticModel {
+    ElasticModel {
+        expansions: named([("lower", expansion()), ("upper", Expansion::isotropic(-3e-6).expect("finite"))]),
+        stress_free_temperatures: named([("lower", STRESS_FREE), ("upper", 410.0)]),
+        ..valid_model()
+    }
+}
+
+/// Without a temperature nothing expands, and regions may lack the data for it.
+#[test]
+fn nothing_expands_without_a_temperature() {
+    let mesh = Mesh::new(two_elements()).expect("valid mesh");
+    let run = |model: &ElasticModel| {
+        let problem = Elastostatics::new(&mesh, model, &SparseCholesky).expect("valid model");
+        let found = problem.solve(&valid_loads()).expect("valid loads");
+        let stresses = problem.stresses(&found.values, None).expect("a value per node");
+        (found, stresses)
+    };
+    let expected = run(&valid_model());
+    assert_eq!(run(&heated_model()), expected);
+    let mut partial = heated_model();
+    partial.expansions.remove("upper");
+    partial.stress_free_temperatures.remove("lower");
+    assert_eq!(run(&partial), expected);
+}
+
+/// One problem serves load cases with and without a temperature, and after a case with errors.
+#[test]
+fn load_cases_may_have_different_temperatures() {
+    let mesh = Mesh::new(two_elements()).expect("valid mesh");
+    let model = heated_model();
+    let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
+    let (warm, invalid) = ([350.0, 360.0, 370.0, 380.0, 390.0], [350.0, 360.0, 0.0, 380.0, 390.0]);
+    let heated = ElasticLoads { temperature: Some(&warm), ..valid_loads() };
+    let cold = problem.solve(&valid_loads()).expect("valid loads");
+    let first = problem.solve(&heated).expect("valid loads");
+    assert_ne!(first, cold);
+    assert!(problem.solve(&ElasticLoads { temperature: Some(&invalid), ..valid_loads() }).is_err());
+    assert_eq!(problem.solve(&valid_loads()).expect("valid loads"), cold);
+    assert_eq!(problem.solve(&heated).expect("valid loads"), first);
+}
+
+/// A temperature needs the expansion and the stress-free temperature of every region, for displacements and for stresses.
+#[test]
+fn a_temperature_needs_data_of_every_region() {
+    let mesh = Mesh::new(two_elements()).expect("valid mesh");
+    let temperature = [350.0; 5];
+    let loads = ElasticLoads { temperature: Some(&temperature), ..Default::default() };
+    assert!(solve(&mesh, &heated_model(), &loads).is_ok());
+    for region in ["lower", "upper"] {
+        let (mut no_expansion, mut no_temperature) = (heated_model(), heated_model());
+        no_expansion.expansions.remove(region);
+        no_temperature.stress_free_temperatures.remove(region);
+        for (model, property) in
+            [(no_expansion, "thermal expansion"), (no_temperature, "stress-free temperature")]
+        {
+            let expected = ElasticError::MissingExpansion { region: region.into(), property };
+            let problem =
+                Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid without a temperature");
+            assert_eq!(problem.solve(&loads).err(), Some(expected.clone()));
+            assert_eq!(problem.stresses(&[[0.0; 3]; 5], Some(&temperature)).err(), Some(expected));
+        }
+    }
+}
+
+#[track_caller]
+fn assert_temperature_error(error: Option<ElasticError>, expected: &str, at: &str, bad: f64) {
+    match error {
+        Some(ElasticError::Temperature { quantity, place, value }) => {
+            assert_eq!((quantity, place.as_str(), value.to_bits()), (expected, at, bad.to_bits()));
+        }
+        other => panic!("{expected} {bad}: {other:?}"),
+    }
+}
+
+/// Temperatures are absolute. Zero and negative values are the sign of degrees Celsius.
+#[test]
+fn temperatures_must_be_positive_and_finite() {
+    let mesh = Mesh::new(two_elements()).expect("valid mesh");
+    for bad in [0.0, -20.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut model = heated_model();
+        model.stress_free_temperatures.insert("upper".into(), bad);
+        // A model is checked when it is given, also without a temperature in the load case.
+        let error = Elastostatics::new(&mesh, &model, &SparseCholesky).err();
+        assert_temperature_error(error, "stress-free temperature", "region `upper`", bad);
+
+        let model = heated_model();
+        let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
+        for node in 0..5 {
+            let mut temperature = [350.0; 5];
+            temperature[node] = bad;
+            let loads = ElasticLoads { temperature: Some(&temperature), ..Default::default() };
+            let at = format!("node {}", mesh.node_tags()[node]);
+            assert_temperature_error(problem.solve(&loads).err(), "temperature", &at, bad);
+            let error = problem.stresses(&[[0.0; 3]; 5], Some(&temperature)).err();
+            assert_temperature_error(error, "temperature", &at, bad);
+        }
+    }
+}
+
+#[test]
+fn a_temperature_has_a_value_for_every_node() {
+    let mesh = Mesh::new(two_elements()).expect("valid mesh");
+    let model = heated_model();
+    let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
+    for found in [0, 4, 6] {
+        let temperature = vec![350.0; found];
+        let loads = ElasticLoads { temperature: Some(&temperature), ..Default::default() };
+        let expected = Some(ElasticError::Size { quantity: "temperature", expected: 5, found });
+        assert_eq!(problem.solve(&loads).err(), expected);
+        assert_eq!(problem.stresses(&[[0.0; 3]; 5], Some(&temperature)).err(), expected);
+    }
+    let error = problem.stresses(&[[0.0; 3]; 4], Some(&[350.0; 5])).err();
+    assert_eq!(error, Some(ElasticError::Size { quantity: "displacement", expected: 5, found: 4 }));
+}
+
+/// Names that are no region of the mesh, in both maps of the model.
+#[test]
+fn names_of_expanding_regions_are_checked() {
+    let mesh = Mesh::new(two_elements()).expect("valid mesh");
+    for name in ["nowhere", "bottom", "tip"] {
+        let (mut with_expansion, mut with_temperature) = (heated_model(), heated_model());
+        with_expansion.expansions.insert(name.into(), expansion());
+        with_temperature.stress_free_temperatures.insert(name.into(), 300.0);
+        for model in [with_expansion, with_temperature] {
+            assert_eq!(
+                model_error(&mesh, &model),
+                ElasticError::UnknownName { kind: "region", name: name.into() }
+            );
+        }
+    }
 }

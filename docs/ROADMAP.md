@@ -72,13 +72,13 @@ of T and u at points of a named surface, area weights of a surface, supports lis
 displacement continuity.
 
 - [x] Constant-strain patch test on a distorted mesh; six rigid-body modes give zero force. *Below 1e-12 of the largest value*
-- [ ] `free_gradient_block`: exact displacement, stress below 1e-8 of `E α ΔT`
+- [x] `free_gradient_block`: exact displacement, stress below 1e-8 of `E α ΔT`. *Displacement 2e-12, stress 1e-12*
 - [x] Manufactured solution: displacement L2 order 3 (Tet10). *3.01*
 - [x] Slender cantilever: Tet10 within 1 % of beam theory; Tet4 locking shown for comparison. *Clamped 0.993 and 0.994 of Timoshenko; Tet4 0.39 and 0.48*
-- [ ] Bimetallic strip, equal Poisson ratios: mid-length curvature within 0.5 % of Timoshenko's formula (not tip
-      deflection, which includes end effects); with suppressed lateral strain, larger by the factor 1 + ν
-- [ ] Hollow cylinder with radial conduction, solved end to end: hoop stress against the exact solution
-- [ ] NAFEMS LE10 (−5.38 MPa, within 3 %) and LE11 (−105 MPa, within 2 %)
+- [x] Bimetallic strip, equal Poisson ratios: mid-length curvature within 0.5 % of Timoshenko's formula (not tip
+      deflection, which includes end effects); with suppressed lateral strain, larger by the factor 1 + ν. *Both within 1e-6*
+- [x] Hollow cylinder with radial conduction, solved end to end: hoop stress against the exact solution. *0.27 % of `E α ΔT`; orders 2.94 in displacement, 1.90 in stress*
+- [x] NAFEMS LE10 (−5.38 MPa, within 3 %) and LE11 (−105 MPa, within 2 %). *−5.37 and −105.5 MPa*
 - [ ] Orthotropic board and a housing-like part: CalculiX parity 1e-4
 - [x] Each missing support is reported as the right free motion. *3-2-1 supports with each one removed, hinges, guides, screws, parts joined at an edge; directions within 1e-9*
 - [ ] Area weights sum to the surface area; the rigid motion fitted to a warped face differs by less
