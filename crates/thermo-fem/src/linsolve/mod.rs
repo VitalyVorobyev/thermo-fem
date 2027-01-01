@@ -66,6 +66,11 @@ impl<'a> Structure<'a> {
 }
 
 impl Structure<'_> {
+    /// Whether every entity has one value, such as a temperature, and not components of a vector.
+    fn is_scalar(&self) -> bool {
+        self.axes.is_empty() && self.unknowns.iter().all(|unknown| unknown.component == 0)
+    }
+
     fn entity(&self, entity: usize) -> Entity {
         self.entities.get(entity).copied().unwrap_or(Entity::Node)
     }

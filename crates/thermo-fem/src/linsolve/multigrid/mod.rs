@@ -47,13 +47,13 @@ const MARGINS: [f64; 2] = [1.5, 3.0];
 /// of flat elements can bend freely, and for [nearly incompressible](crate::elastic::Formulation::NearlyIncompressible) regions. Use [`SparseCholesky`](super::SparseCholesky) there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Multigrid {
-    /// Largest number of iterations for one load. The default is 1000. It also applies to the arbitrary load with which the first solution checks that the matrix holds every part, and which can need more iterations than the given one.
+    /// Largest number of iterations for one load. The default is 10 000: most models need less than 100, but plates of cells 30 times wider than high took 2400. It also applies to the arbitrary load with which the first solution checks that the matrix holds every part, and which can need more iterations than the given one.
     pub max_iterations: usize,
 }
 
 impl Default for Multigrid {
     fn default() -> Self {
-        Self { max_iterations: 1000 }
+        Self { max_iterations: 10_000 }
     }
 }
 
@@ -131,7 +131,7 @@ fn motions(structure: &Structure<'_>) -> Vec<Motion> {
         high = std::array::from_fn(|i| high[i].max(place[i]));
     }
     let size = (0..3).map(|i| high[i] - low[i]).fold(f64::MIN_POSITIVE, f64::max);
-    let is_scalar = unknowns.iter().all(|unknown| unknown.component == 0) && structure.axes.is_empty();
+    let is_scalar = structure.is_scalar();
     let motion = |unknown: &Unknown| {
         if structure.entity(unknown.entity) == Entity::Bubble {
             return [0.0; MOTIONS];

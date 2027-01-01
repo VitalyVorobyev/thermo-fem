@@ -23,8 +23,8 @@ use thermo_fem::elastic::{
     VectorValue,
 };
 use thermo_fem::linsolve::{
-    Analysis, ConjugateGradients, Factorization, LinearSolver, MAX_BACKWARD_ERROR, Multigrid, Solution,
-    SolveError, SparseCholesky, Structure, Unknown,
+    Analysis, Automatic, ConjugateGradients, Factorization, LinearSolver, MAX_BACKWARD_ERROR, Multigrid,
+    Solution, SolveError, SparseCholesky, Structure, Unknown,
 };
 use thermo_fem::material::Expansion;
 use thermo_fem::mesh::{Elements, Mesh, MeshData};
@@ -242,9 +242,9 @@ fn assert_accurate(
     // The nodal values of an exact displacement fulfil the equations only up to the rounding of matrix and load: their backward error, in the blocks with a clamped end, is below 1e-16.
     let other = direct.last().backward_error.max(1e-16);
     let (error, direct_error, limit) = (error(&found), error(&reference), limit(condition, other));
+    let limit = limit.min(at_most);
     // Where everything may differ, nothing is tested.
     assert!(limit < 1e-2, "{case}: condition number {condition:e}");
-    let limit = limit.min(at_most);
     println!(
         "{case}: {unknowns} unknowns, {iterations} iterations, error {error:.1e}, direct {direct_error:.1e}, limit {limit:.1e}"
     );
@@ -481,6 +481,25 @@ fn bent_plates_turn_far_from_their_supports() {
         let model = model(&material, &held);
         assert_exact(&format!("plate {case}"), &mesh, &model, (&displacement, &stress, [0.0; 3]), q, at_most);
     }
+}
+
+/// Cells 30 times wider than high in a plate that bends freely take the most iterations. They must not be an error, as such a model can be too large for the direct solver.
+///
+/// The plate is so flexible that the limit from the condition number allows any error. Instead, the error may be a tenth of the change by rounding that the solvers accept, 1 %.
+#[test]
+#[ignore = "slow: more than a thousand iterations"]
+fn plates_of_very_flat_cells_are_solved() {
+    const HEIGHT: f64 = 0.001;
+    let material = Material::isotropic(200e9, 0.3);
+    let mut data = block(Degree::Quadratic, [0.3, 0.3, HEIGHT], [20, 20, 2], 0.1);
+    // Its middle is where the exact solution does not stretch it.
+    data.nodes.iter_mut().for_each(|x| x[2] += 0.5 * (PLATE[2] - HEIGHT));
+    let mesh = Mesh::new(data).expect("valid mesh");
+    let displacement = |x: Vector| bent_plate(&material, x).0;
+    let stress = |x: Vector| bent_plate(&material, x).1;
+    let model = model(&material, &[("x0", IDENTITY.to_vec())]);
+    let exact: (VectorField<'_>, TensorField<'_>, Vector) = (&displacement, &stress, [0.0; 3]);
+    assert_exact("very flat cells", &mesh, &model, exact, IDENTITY, 1e-3);
 }
 
 /// Forces on the faces of the plate and its weight, without an exact solution.
@@ -951,6 +970,45 @@ fn the_number_of_threads_changes_no_digit() {
         let (found, count) = solve(threads);
         assert_eq!(count, iterations, "{threads} threads");
         assert!(found == expected, "{threads} threads: other digits");
+    }
+}
+
+// Choice of the solver.
+
+/// Notes the predicted size of the factor of the direct solver.
+#[derive(Default)]
+struct Predicted(Mutex<usize>);
+
+impl LinearSolver for Predicted {
+    fn analyse(
+        &self,
+        matrix: &SymmetricMatrix,
+        structure: &Structure<'_>,
+    ) -> Result<Box<dyn Analysis>, SolveError> {
+        let analysis = SparseCholesky.analyse(matrix, structure)?;
+        *self.0.lock().expect("no panic") = analysis.factor_bytes();
+        Ok(analysis)
+    }
+}
+
+/// Large elastic problems are solved with multigrid. With nearly incompressible regions, which take many more iterations, the factor may be four times as large before.
+#[test]
+fn the_automatic_choice_depends_on_the_factor_and_the_formulation() {
+    let mesh = Mesh::new(block(Degree::Quadratic, [0.1; 3], [3; 3], 0.0)).expect("valid mesh");
+    let standard = model(&Material::isotropic(2e6, 0.3), &[("x0", IDENTITY.to_vec())]);
+    let soft = ElasticModel { formulations: named([("body", NearlyIncompressible)]), ..standard.clone() };
+    for (model, times) in [(standard, 1), (soft, 4)] {
+        let predicted = Predicted::default();
+        let direct = Elastostatics::new(&mesh, &model, &predicted).expect("valid model").solver_name();
+        let bytes = *predicted.0.lock().expect("no panic");
+        let chosen = |max_factor_bytes| {
+            let problem = Elastostatics::new(&mesh, &model, &Automatic { max_factor_bytes });
+            problem.expect("valid model").solver_name()
+        };
+        assert_eq!(direct, "sparse Cholesky");
+        assert_eq!(chosen(bytes.div_ceil(times)), direct);
+        assert_eq!(chosen(bytes.div_ceil(times) - 1), "conjugate gradients with multigrid");
+        assert_eq!(chosen(Automatic::default().max_factor_bytes), direct);
     }
 }
 

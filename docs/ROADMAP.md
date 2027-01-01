@@ -125,7 +125,8 @@ linear elements.
 - [x] Iteration count grows by less than 1.5 times from 100k to 1M DoF. *19 to 18 for the cube, 17 to 17 for a plate 8:8:1*
 - [x] Converges on the thin plate where block-Jacobi CG fails. *17 iterations with 112k and with 842k DoF. Block-Jacobi CG does converge
       with 112k, but only after 2500*
-- [ ] Chosen automatically for large elastic models, and available from the command line
+- [x] Chosen automatically for large elastic models, and available from the command line. *From a predicted factor of 2 GB, or 8 GB with
+      nearly incompressible regions*
 
 ## Later candidates
 

@@ -8,8 +8,8 @@ thermo-fem solve problem.toml --output results
 
 reads a problem file and the mesh it names, solves every load case and writes the results. With `--csv` it also writes `nodal.csv`.
 
-Temperatures are solved directly as long as that takes less than 2 GB for the factor of the matrix, and iteratively in larger models. `--solver direct` or `--solver iterative` overrides this choice, and `report.json` names the solver used.
-The [direct solver](linear-solvers.md) is faster for thin parts, and for many load cases or time steps if there is enough memory. Deformation is always solved directly.
+Temperatures and displacements are solved directly as long as that takes less than 2 GB for the factor of the matrix, and iteratively in larger models. For the displacement of models with nearly incompressible regions, the limit is 8 GB. `--solver direct` or `--solver iterative` overrides this choice, and `report.json` names the solver used.
+The [direct solver](linear-solvers.md) is faster for thin parts, and for many load cases or time steps if there is enough memory. For deformation, this also applies to large plates of flat elements.
 
 ## Problem file
 
