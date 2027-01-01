@@ -37,7 +37,7 @@ pub const TET10_FACES: [[usize; 6]; 4] =
     [[0, 2, 1, 6, 5, 4], [0, 1, 3, 4, 8, 7], [1, 2, 3, 5, 9, 8], [0, 3, 2, 7, 9, 6]];
 
 /// Corners joined by each mid-edge node, in node order.
-const TET_EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [0, 2], [0, 3], [1, 3], [2, 3]];
+pub(crate) const TET_EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [0, 2], [0, 3], [1, 3], [2, 3]];
 const TRI_EDGES: [[usize; 2]; 3] = [[0, 1], [1, 2], [0, 2]];
 
 /// Barycentric coordinate of corner `i`: `λ_0 = 1 - Σ ξ`, `λ_i = ξ_{i-1}`.

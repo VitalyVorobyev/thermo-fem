@@ -5,10 +5,7 @@ use std::collections::{HashMap, HashSet};
 use super::{
     Elements, Face, Facet, GroupKind, Mesh, MeshData, MeshError, NodeSet, Region, Surface, Triangles,
 };
-use crate::element::{GeometryError, TET4_FACES, Tet4, check_everywhere, map_volume};
-
-/// Corners joined by the mid-edge nodes 4 to 9.
-const EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [0, 2], [0, 3], [1, 3], [2, 3]];
+use crate::element::{GeometryError, TET_EDGES, TET4_FACES, Tet4, check_everywhere, map_volume};
 
 pub(super) fn build(data: MeshData) -> Result<Mesh, MeshError> {
     let MeshData { nodes, node_tags, elements, element_tags, regions, surfaces, node_sets } = data;
@@ -196,7 +193,7 @@ fn match_edges(
     let mut mid_nodes = HashMap::new();
     let mut edge_of = vec![None; node_tags.len()];
     for (e, element) in elements.iter().enumerate() {
-        for (corners, &mid) in EDGES.iter().zip(&element[4..]) {
+        for (corners, &mid) in TET_EDGES.iter().zip(&element[4..]) {
             if is_corner[mid] {
                 return Err(error(e, mid, "a mid-edge node is the corner of another element"));
             }
@@ -252,7 +249,7 @@ fn check_coincidence(nodes: &[[f64; 3]], elements: &Elements, node_tags: &[u64])
         let squares = nodes[a].iter().zip(nodes[b]).map(|(a, b)| (a - b).powi(2));
         squares.sum::<f64>().sqrt()
     };
-    let edges = (0..elements.len()).flat_map(|e| EDGES.map(|edge| edge.map(|c| elements.nodes(e)[c])));
+    let edges = (0..elements.len()).flat_map(|e| TET_EDGES.map(|edge| edge.map(|c| elements.nodes(e)[c])));
     let shortest = edges.map(|[a, b]| distance(a, b)).fold(f64::INFINITY, f64::min);
     // Far above round-off in the file, far below any intended gap.
     let tolerance = 1e-6 * shortest;

@@ -24,7 +24,7 @@ integrate   integrals over regions and surfaces for loads (private)
 linsolve    solver trait, direct and iterative solvers, orderings
 thermal     steady, nonlinear and transient conduction (one private `System` holds matrix, loads and heat flows of all)
 elastic     elastostatics; supports in any direction by unknowns along the axes of each supported node, check for free rigid motions
-recover     fluxes, strains, stresses, reactions
+recover     stress at the nodes of each region by patches of elements, von Mises and principal stresses
 surface     fields, area weights and rigid motion on one side of a named surface; depends only on element, mesh and integrate
 ```
 

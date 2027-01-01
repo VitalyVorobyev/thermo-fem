@@ -93,7 +93,7 @@ Used from Rust or with a [problem file](usage.md#deformation), alone or after st
 - Pressure and traction on surfaces, forces on nodes, volume forces and gravity. Values may depend on position, but not on time.
 - [Thermal expansion](thermo-elasticity.md#interpolation-of-the-thermal-strain), isotropic or orthotropic, by an absolute temperature at every node, such as a result of heat conduction on the same mesh. Every region has its own stress-free temperature. The coefficients do not depend on temperature. On both sides of a [joint](#joints), each part expands with its own temperature.
 - Any number of load cases that differ in loads, temperatures and given displacements share one factorization.
-- Displacement at every node, and stress at four points in each element. Stress is not extrapolated to the nodes.
+- Displacement at every node, and stress at four points in each element. From Rust, `thermo_fem::recover` gives a [smooth stress at the nodes](thermo-elasticity.md#stress-recovery) of each region, and its von Mises and principal stresses.
 - Every result reports the force on each support and the resultant of each load. Their sum is zero up to rounding, which [grows](incompressibility.md#using-it) for nearly incompressible materials.
 - Parts that share faces are bonded, also where a [joint](#joints) resists heat.
 - Supports that leave a part free to move are an error that [names the part and its free motions](thermo-elasticity.md#missing-supports).
@@ -152,6 +152,8 @@ A [circuit board glued to a housing](benchmarks.md#circuit-board-glued-to-a-hous
 The element for nearly incompressible materials reproduces linear strain and free thermal expansion to rounding error, also next to standard elements. Displacement and stress converge with the third and second power of the element size for Poisson's ratios up to 0.4999.
 In a thick cylinder under pressure, the error in stress at 0.4999 is four times that at 0.3 and stops growing towards ½. That of standard elements is 190 times larger.
 A [thin bond](incompressibility.md#locking) with one layer of cells is 6 % too stiff.
+
+Stress recovered at the nodes reproduces quadratic stress (Tet10) and linear stress (Tet4) to rounding error, also at the interface of bonded layers, where each side has its own. For smooth solutions it is [more accurate](thermo-elasticity.md#stress-recovery) than the stress in the elements and approaches the exact one faster, with a power between 2.3 and 3 of the element size for Tet10. Bars with one cell in their section gain nothing, and values within about four elements of the rim of a bond or a re-entrant corner can be several times too large.
 
 VTU files are read back with [meshio](https://github.com/nschloe/meshio), which must return the same coordinates, elements and fields bit for bit.
 
