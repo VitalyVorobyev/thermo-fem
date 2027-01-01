@@ -163,7 +163,7 @@ For elasticity, the library offers conjugate gradients with one multigrid cycle 
 On every level, a Chebyshev polynomial of degree 3, scaled by the diagonal blocks of the nodes, smooths the error before and after the correction. It needs only products with the matrix, which run in parallel. It
 acts on eigenvalues between 0.1 and 1.1 times the estimated largest one, as in {{#cite brown2022performance}}. The estimate must not be much too low, because the polynomial grows steeply above its interval {{#cite baker2011multigrid}}.
 
-At a tie, all nodes opposite one dependent face depend on each other through it, firmly if its side is much stiffer, and so do edges that the other side covers only in part. These unknowns form one more block, which a sparse Cholesky factorization solves. They lie on a surface, so this takes little time.
+At a tie, all nodes opposite one dependent face depend on each other through it, firmly if its side is much stiffer, and so do edges that the other side covers only in part. These unknowns form one more block, which a sparse Cholesky factorization solves. They lie on a surface, so this takes little time in large models. In small ones, and if the surface opposite is much finer, it can double time and memory.
 With ties between meshes of different size, cubes of quadratic elements needed 18 to 21 iterations, and 19 in one piece. If the stiffer side depends and is $10^4$ times as stiff, 11 to 23 were needed, at most 1.75 times as many as in one piece. Without the common block, it was up to 1523.
 
 Measured on an Apple M4 Pro, down to a backward error below $10^{-15}$. The time is that of the first load, with the assembly and the check for parts that nothing holds. Every further load takes about a third of it:

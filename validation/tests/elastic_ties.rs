@@ -26,10 +26,13 @@ use validation::elasticity::{
     named, scaled, sum,
 };
 use validation::exact::{Condition, Ring, orders, short, under_pressure};
-use validation::meshes::{Degree, add_part, distorted_grid, divide, grid, hollow_cylinder, mapped};
+use validation::meshes::{
+    Degree, add_faces, add_part, distorted_grid, divide, grid, hollow_cylinder, mapped,
+};
 use validation::ties::{
     Affine, Frame, HEIGHTS, Mounted, SECTION, alone, both_ways, chip_in_one_piece, cuboid,
     for_all_directions, join, moved, part, ratio, separate, shells, stacked, stacked_smoothly, tie, tilted,
+    without,
 };
 
 use Condition::{Along, Fixed, Pressure, Traction};
@@ -629,6 +632,33 @@ fn a_contact_is_not_held_by_edges_alone() {
         }
     }
     assert!(accepted > 0, "the largest contact has enough vertices");
+}
+
+/// A bridge stands with two feet of 1.2 mm on a plate with faces of 1 mm, which depend. Conditions at edges of either foot hold the bridge if the other foot keeps its own, so only both ties together leave it loose. The message names one of them, and not the
+/// good tie under the plate that comes first.
+#[test]
+fn the_tie_of_a_loose_part_is_named() {
+    let x: Vec<_> = (0..=10).map(|i| 0.001 * f64::from(i)).collect();
+    let mut plate = grid(Degree::Quadratic, [&x, &MILLIMETRES, &[-0.002, -0.001, 0.0]]);
+    add_part(&mut plate, "z1", "left", |x| x[0] < 0.005);
+    add_part(&mut plate, "z1", "right", |x| x[0] > 0.005);
+    plate.surfaces.retain(|(name, _)| name != "z1");
+    let y = [0.0024, 0.0028, 0.0032, 0.0036];
+    let along = [0.0024, 0.0028, 0.0032, 0.0036, 0.005, 0.0064, 0.0068, 0.0072, 0.0076];
+    let bridge = grid(Degree::Quadratic, [&along, &y, &[0.0, 0.0005, 0.001]]);
+    let is_gap = |[x, _, z]: Vector| z < 0.0005 && x > 0.0036 && x < 0.0064;
+    let mut bridge = without(&bridge, is_gap);
+    add_faces(&mut bridge, "foot_a", |x| x[2] == 0.0 && x[0] < 0.005);
+    add_faces(&mut bridge, "foot_b", |x| x[2] == 0.0 && x[0] > 0.005);
+    let base = cuboid(Degree::Quadratic, "base", [0.0, 0.0, -0.004], [0.01, 0.007, -0.002], [6, 5, 1]);
+    let data = join([part(plate, "plate"), part(bridge, "bridge"), base]);
+    let ties = [
+        tie("good", "plate_z0", "base_z1"),
+        tie("small", "plate_left", "bridge_foot_a"),
+        tie("post", "plate_right", "bridge_foot_b"),
+    ];
+    let found = check_supports(&tied(data, &ties), &[("base_z0", Support::fixed())]);
+    assert_eq!(found, Err(ElasticError::Tie(MeshError::TieTooCoarse("post".into()))));
 }
 
 const MILLIMETRES: [f64; 8] = [0.0, 0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007];

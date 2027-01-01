@@ -385,22 +385,6 @@ impl Weights {
         Some(result)
     }
 
-    /// Takes the conditions from edges at vertices that `is_prescribed` accepts, if it accepts no node opposite. Their own unknown then absorbs the step between both sides. With the conditions, a jump of a prescribed temperature
-    /// made the next nodes overshoot by up to twice the jump.
-    pub(crate) fn release_edges(&mut self, is_prescribed: impl Fn(usize) -> bool) {
-        let own: HashSet<_> =
-            self.multipliers.iter().map(|m| m.node).chain(self.edges.iter().map(|e| e.node)).collect();
-        let is_step = |vertex: &&Multiplier| {
-            let mut opposite = vertex.weights.keys().filter(|node| !own.contains(node));
-            is_prescribed(vertex.node) && !opposite.any(|&node| is_prescribed(node))
-        };
-        let steps: HashSet<_> = self.multipliers.iter().filter(is_step).map(|vertex| vertex.node).collect();
-        for edge in self.edges.iter_mut().filter(|edge| edge.ends.iter().any(|(end, _)| steps.contains(end)))
-        {
-            edge.condition = None;
-        }
-    }
-
     /// Weights of vertices near vertex `i` that give the value of every linear function at `i`. In a single row of vertices, they give it
     /// for constants and along the row. None if none of the vertices that are `kept` is within `first` rings. Only common parts of the surfaces connect vertices, because the flux
     /// through one contact says nothing about another.

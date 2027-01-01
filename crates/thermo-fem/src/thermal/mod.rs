@@ -823,8 +823,7 @@ impl<'a> System<'a> {
         for tie in mesh.ties().iter().filter(|tie| !joints.contains_key(tie.name())) {
             let is_prescribed = |node: usize| all.contains(&node);
             let weights = tie.weights.without(mesh.nodes(), is_prescribed, is_prescribed);
-            let mut weights = weights.ok_or_else(|| ThermalError::Tie(tie.too_coarse()))?;
-            weights.release_edges(is_prescribed);
+            let weights = weights.ok_or_else(|| ThermalError::Tie(tie.too_coarse()))?;
             bonded.push(tie.name().to_owned());
             conditions.push(Conditions::of_values(&weights));
             bonds.push((tie, weights));

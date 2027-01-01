@@ -19,7 +19,7 @@ use thermo_fem::thermal::{
 };
 use validation::elasticity::{difference, scaled, sum};
 use validation::exact::{orders, short};
-use validation::meshes::{Degree, add_part, distorted_grid, divide, grid, hollow_cylinder};
+use validation::meshes::{Degree, add_part, distorted_grid, divide, graded, grid, hollow_cylinder};
 use validation::quadrature::l2_error_by_region;
 use validation::ties::{
     Affine, Frame, HEIGHTS, Mounted, SECTION, Vector, both_ways, chip_in_one_piece, cross, cuboid, dot,
@@ -2634,48 +2634,56 @@ fn jumps_at_a_tie_conserve_heat() {
     }
 }
 
-/// A prescribed temperature jumps on one side of the tie only. Nodes next to it have to go beyond the given temperatures, because the conditions hold in the mean. No rule gives a limit for this, but it has to stay below the jump itself. With conditions
-/// at the edges next to the prescribed side, it was up to 1.9 times the jump.
+/// Heat enters a plate of 20 x 10 mm at one end and leaves through a chip of 1 mm that conducts worse, whose other end has 300 K. Only the chip depends and has the prescribed temperature, so the heat has to pass the tie right next to it. Conditions at the vertices alone would force it
+/// through the chip farther away: the plate became 43 % and 19 % too warm on these meshes.
+///
+/// The expected rise comes from a mesh in one piece whose cells become smaller towards the end of the joint, where the flux is singular. With half as many cells, it changes by less than 1 %. The meshes here are as coarse there as elsewhere, hence the limit.
 #[test]
-fn a_jump_on_one_side_overshoots_little() {
-    const JUMP: f64 = 100.0;
-    let mut farthest = 0.0_f64;
-    for cells in [[3, 8], [8, 3], [5, 5]] {
-        for ties in both_ways("lower_z1", "upper_z0") {
-            for name in ["lower_x0", "upper_x0"] {
-                let cells = cells.map(|n: usize| [n, n, n.div_ceil(2)]);
-                let data = stacked(Degree::Quadratic, [0.02; 2], [0.01; 2], cells, &Affine::IDENTITY);
-                let mesh = tied(data, std::slice::from_ref(&ties));
-                let model = ConductionModel {
-                    conductivities: named([("lower", isotropic(10.0)), ("upper", isotropic(1.0))]),
-                    prescribed: [name.to_owned()].into(),
-                    ..Default::default()
-                };
-                let problem = TransientConduction::new(&mesh, &model, &capacities(), &SparseCholesky)
-                    .expect("valid model");
-                let temperatures = named([(name, Value::Uniform(500.0 + JUMP))]);
-                let loads = ThermalLoads { temperatures, ..Default::default() };
-                let mut lowest = f64::INFINITY;
-                let output = |state: &_| {
-                    let state: &thermo_fem::thermal::TransientTemperature = state;
-                    lowest = state.values.iter().copied().fold(lowest, f64::min);
-                };
-                problem
-                    .solve(
-                        Value::Uniform(500.0),
-                        &loads,
-                        &[Interval { end: 1.0, steps: 2 }],
-                        TimeMethod::default(),
-                        output,
-                    )
-                    .expect("valid loads");
-                let overshoot = (500.0 - lowest) / JUMP;
-                println!("{cells:?}, {} depends, {name} jumps: {overshoot:.2}", ties.dependent);
-                farthest = farthest.max(overshoot);
-            }
-        }
+fn heat_leaves_next_to_a_prescribed_side() {
+    const SIZE: [f64; 2] = [0.02, 0.01];
+    let rise = |mesh: &Mesh, [inlet, outlet]: [&str; 2]| {
+        let model = ConductionModel {
+            conductivities: named([("plate", isotropic(10.0)), ("chip", isotropic(3.0))]),
+            prescribed: [outlet.to_owned()].into(),
+            ..Default::default()
+        };
+        let loads = ThermalLoads {
+            temperatures: named([(outlet, Value::Uniform(300.0))]),
+            fluxes: named([(inlet, Value::Uniform(1e4))]),
+            ..Default::default()
+        };
+        let found = solve(mesh, &model, &loads);
+        let at_inlet = mesh.nodes().iter().zip(&found.values).filter(|(x, _)| x[0] == 0.0 && x[2] < 0.0);
+        let rises: Vec<_> = at_inlet.map(|(_, value)| value - 300.0).collect();
+        rises.iter().sum::<f64>() / rises.len() as f64
+    };
+    let in_one_piece = |cells: usize| {
+        // Planes from 0 to `length`, closer to each other near `length`.
+        let towards = |length: f64, n: usize| {
+            graded(length, n, 200.0).iter().rev().map(|x| length - x).collect::<Vec<_>>()
+        };
+        let x = towards(SIZE[0], 2 * cells);
+        let below = towards(SIZE[1], cells).into_iter().map(|z| z - SIZE[1]);
+        let above = graded(0.001, cells, 50.0).into_iter().skip(1);
+        let z: Vec<_> = below.chain(above).collect();
+        let data = grid(Degree::Quadratic, [&x, &[0.0, 0.01], &z]);
+        let mut data = divide(data, ["plate", "chip"], "joint", |x| x[2] > 0.0);
+        add_part(&mut data, "x0", "inlet", |x| x[2] < 0.0);
+        add_part(&mut data, "x1", "outlet", |x| x[2] > 0.0);
+        rise(&Mesh::new(data).expect("valid mesh"), ["inlet", "outlet"])
+    };
+    let (coarse, expected) = (in_one_piece(8), in_one_piece(16));
+    println!("In one piece {coarse} and {expected} K");
+    assert!((coarse / expected - 1.0).abs() < 0.01, "{coarse} and {expected} K");
+    for [n, m] in [[6, 4], [12, 8]] {
+        let plate =
+            cuboid(Degree::Quadratic, "plate", [0.0, 0.0, -SIZE[1]], [SIZE[0], 0.01, 0.0], [n, n / 2, n / 2]);
+        let chip = cuboid(Degree::Quadratic, "chip", [0.0; 3], [SIZE[0], 0.01, 0.001], [m, m / 2, 1]);
+        let mesh = tied(join([plate, chip]), &[tie("tie", "chip_z0", "plate_z1")]);
+        let found = rise(&mesh, ["plate_x0", "chip_x1"]);
+        println!("{n} and {m} cells: {found} K, {:+.3}", found / expected - 1.0);
+        assert!((found / expected - 1.0).abs() < 0.15, "{n} and {m} cells: {found} K, expected {expected} K");
     }
-    assert!(farthest < 1.0, "{farthest} of the jump");
 }
 
 /// Mistakes in the choice of surfaces are named, not hidden by a message about coincident nodes, and nothing is tied twice or left open without an error.

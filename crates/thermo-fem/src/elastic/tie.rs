@@ -116,7 +116,8 @@ impl<'a> ElasticTies<'a> {
         if !self.ties.iter().any(has_edges) || check(&|_| true).is_ok() {
             return Ok(());
         }
-        let is_cause = |&i: &usize| check(&|tie| tie == i).is_err();
+        // Several ties can hold a part together, so they are reduced one after the other until it is loose.
+        let is_cause = |&last: &usize| check(&|tie| tie <= last).is_err();
         let cause = (0..self.ties.len()).find(is_cause).unwrap_or(0);
         Err(ElasticError::Tie(self.ties[cause].tie.too_coarse()))
     }

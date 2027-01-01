@@ -39,9 +39,9 @@ $$
 \int_\Gamma \psi_e \, \Phi_i \, dA = 0 , \qquad \int_\Gamma \psi_e \, \varphi_f \, dA = 0 \quad (f \neq e) .
 $$
 
-It gives $x_e$ directly from the other side. Together, there are as many conditions as nodes, and the linear functions are still among the multipliers. Two flat meshes that match are therefore joined exactly, as if they were one, also where a contact ends at the edges of faces. Nearly incompressible regions are an exception: both sides have functions on their faces, which the conditions join only in the mean.
+It gives $x_e$ directly from the other side. Together, there are as many conditions as nodes, and the linear functions are still among the multipliers. Two flat meshes that match are therefore joined exactly, as if they were one, also where a contact ends at the edges of faces. If their nodes differ by only $10^{-7}$ of a cell there, other rules apply at the end of the contact, and single displacements can differ by a few percent. Nearly incompressible regions are an exception: both sides have functions on their faces, which the conditions join only in the mean.
 
-Edges without a face that is covered by at least a half keep the unknown $x_e$. So do those next to a prescribed temperature that only the dependent side has, see [Jumps in time](#jumps-in-time).
+Edges without a face that is covered by at least a half keep the unknown $x_e$.
 
 With the matrix $T$ that gives all nodal values $u = T x$ from the remaining unknowns, the system becomes $T^T K T x = T^T f$.
 
@@ -94,7 +94,7 @@ A uniform flux does not pass a curved interface exactly, because the integrals o
 A prescribed temperature can jump, and parts can start with different temperatures. Just after that, the nodal values $u^*$ contradict the tie. The solution starts from the values $u = T x$ closest to them in the norm of the heat capacity $C$, which satisfy $T^T C \, (u - u^*) = 0$
 at all unknowns that are not prescribed. This is a time step without duration, so no heat is lost: what the nodes of one side release passes through the tie or comes from the prescribed temperature.
 
-If only one side of the tie has the prescribed temperature, values near its edge can lie beyond the given ones at first, in tests by 10 % to 70 % of the jump with quadratic elements and by up to 110 % with linear ones. Conditions for the edges there would force more of the jump into the next nodes, up to 190 %, so these edges have none. The values even out during the first steps, more slowly in a poor conductor. Prescribe the temperature on both sides, or let it rise within a short time, if these first moments matter. After a very large jump, they can lie below absolute zero or outside a table of a property, which is an error.
+If only one side of the tie has the prescribed temperature, values near its edge can lie beyond the given ones at first, in tests by up to 190 % of the jump if that side depends, and by up to 90 % otherwise. The values even out during the first steps, more slowly in a poor conductor. Prescribe the temperature on both sides, let the other side depend, or let the temperature rise within a short time, if these first moments matter. After a very large jump, they can lie below absolute zero or outside a table of a property, which is an error.
 
 ## Ties with a conductance
 
