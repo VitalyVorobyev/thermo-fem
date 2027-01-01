@@ -705,6 +705,48 @@ fn steps_that_lead_below_absolute_zero_are_an_error() {
     follow(&problem, 3000.0, 4.0, 0.05, 3, TimeMethod::TrBdf2);
 }
 
+/// Slow warming after a hot phase with steps of the same length, which are 30 time constants at 20 K and 10⁸ at 3000 K. With the slope of the radiation
+/// from then, the temperature would hardly follow. Its changes are then small in every step, which must not count as being solved.
+#[test]
+fn slow_changes_after_a_hot_phase() {
+    const STEP: f64 = 1e6;
+    const SLOW: usize = 300;
+    let radiator = Radiator::new();
+    let problem = radiator.problem();
+    let start = 41.0 * STEP;
+    let end = start + SLOW as f64 * STEP;
+    let table = [(0.0, 3000.0), (STEP, 3000.0), (STEP, 20.0), (start, 20.0), (end, 20.3)];
+    let loads = Radiator::loads(Value::Table(&table));
+    let intervals = [interval(STEP, 1), interval(start, 20), interval(end, SLOW)];
+    let found = integrate(&problem, 3000.0, &loads, &intervals, TimeMethod::BackwardEuler).expect("valid");
+    let flow = |time: f64, t: f64| {
+        let around: f64 = 20.0 + 0.3 * (time - start) / (end - start);
+        BETA * (around.powi(4) - t.powi(4))
+    };
+    let equation = Scalar { capacity: 1.0, held: &|_| 0.0, flow: &flow, zero: 0.0 };
+    let mut expected = found[21].values[0];
+    for pair in found[21..].windows(2) {
+        let stages =
+            equation.step(TimeMethod::BackwardEuler, pair[0].time, STEP, expected).expect("above 0 K");
+        expected = stages[0].temperature;
+        for value in &pair[1].values {
+            assert_close(*value, expected, ITERATION * 20.0, &format!("{} s", pair[1].time));
+        }
+    }
+}
+
+/// While a body cools from 1000 K to 300 K, one factorization serves as long as the slope of the radiation changes by a tenth, which is a change of the temperature by
+/// 3 %: ln(1000 / 300) / 0.033 = 36 times, and at least once more than at the start. Automatic steps add a few for their lengths.
+#[test]
+fn factorizations_serve_many_steps() {
+    let radiator = Radiator::new();
+    let problem = radiator.problem();
+    let loads = Radiator::loads(Value::Uniform(300.0));
+    let (_, statistics) = adapt(&problem, 1000.0, &loads, &[20.0], 1e-4).expect("valid");
+    assert!(statistics.accepted > 200, "{statistics:?}");
+    assert!((2..=50).contains(&statistics.factorizations), "{statistics:?}");
+}
+
 /// A tolerance that is large compared with the temperature lets the error estimate accept steps past 0 K, where shorter ones stay above it.
 #[test]
 fn automatic_steps_stay_above_absolute_zero_with_any_tolerance() {

@@ -117,8 +117,11 @@ consistent mass cannot satisfy a maximum principle at all {{#cite thomee2008exis
 
 $$ \Delta t \ge \frac{\rho c_p\, \ell^2}{6 k} $$
 
-with element size $\ell$. Minimum steps for quadratic elements have also been derived {{#cite cui2016timestep}}. The overshoot is local and decays. Refining the
-mesh at the surface, or replacing the jump by a short ramp or a film condition, removes it. In a body near 0 K, it can lead below absolute zero, which is reported as an error.
+with element size $\ell$. Minimum steps for quadratic elements have also been derived {{#cite cui2016timestep}}. The overshoot is local and decays. With
+given steps, it disappears if the mesh at the surface is fine enough for this condition. Automatic steps become shorter with the elements, so that refining the mesh does not help there. A ramp instead of the jump helps if it is long compared with the time
+$\rho c_p \ell^2 / k$ of the first elements, and so does a moderate film coefficient.
+
+In a body near 0 K, the overshoot can lead below absolute zero, which is reported as an error, with and without radiation. For example, a body at 4 K whose surface jumps to 300 K needs equal steps that satisfy the condition, or a slower change.
 
 Lumping the capacity matrix by row sums avoids the problem for Tet4 but is **wrong for Tet10**: the integral of a corner shape function over the element is
 $-V/20$, so corners would receive negative heat capacity. Mass-lumped quadratic tetrahedra need additional nodes {{#cite geevers2018new}}. Diagonal scaling

@@ -363,8 +363,9 @@ impl System<'_> {
         Err(ThermalError::NoConvergence { iterations: MAX_ITERATIONS, correction })
     }
 
-    /// Uniform temperature relative to the reference of `case` that is not below the solution on any radiating surface that holds the temperature of
-    /// its part alone: none is hotter than all surroundings and all of `temperature`, unless it has to emit heat supplied.
+    /// Uniform temperature relative to the reference of `case` at which radiation holds the temperature of every part about as strongly as at the
+    /// solution. None is hotter than all surroundings and all of `temperature`, unless it has to emit heat supplied. In the second stage of a step of TR-BDF2,
+    /// the heat flow at its start counts again, so the solution can be 2^(1/4) times as high.
     fn warm_start(&self, case: Case<'_>, time: Instant, temperature: &[f64]) -> Result<f64, ThermalError> {
         let mut highest = temperature.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         for (name, value) in &case.loads.surroundings {

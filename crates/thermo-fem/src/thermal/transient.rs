@@ -209,7 +209,8 @@ impl<'a> TransientConduction<'a> {
     /// Prescribed temperatures take effect at once, also at time 0, where they replace
     /// `initial`. Other nodes do not jump. The output at the end of an interval shows the state before a jump there.
     ///
-    /// Each call factorizes once for each step size; sizes that differ only by rounding count as the same.
+    /// Each call factorizes once for each step size; sizes that differ only by rounding count as the same. With radiation, a factorization is also
+    /// replaced when the temperature has changed too much for it.
     ///
     /// # Errors
     /// Names, intervals and tables are checked before the first output, values when they are needed.
@@ -480,7 +481,8 @@ impl<'a> TransientConduction<'a> {
         let initial = nodes
             .map(|&at| initial.temperature_at("initial temperature", "all nodes", at, Instant::At(0.0)))
             .collect::<Result<Vec<_>, _>>()?;
-        // The equations are linear, so any temperature can count as zero. With one close to the solution, rounding errors
+        // Any temperature can count as zero: the equations are linear apart from radiation, which is calculated from absolute
+        // temperatures. With one close to the solution, rounding errors
         // of `K T` stay small; with absolute zero they heat bodies of thin layers noticeably in long steps. An insulated
         // body ends at the mean weighted with the heat capacity.
         let weighted: f64 = initial.iter().zip(&self.nodal_capacity).map(|(value, c)| value * c).sum();

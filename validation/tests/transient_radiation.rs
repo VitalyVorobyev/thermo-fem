@@ -825,6 +825,8 @@ fn a_radiating_body_in_equilibrium_does_not_drift() {
 /// What the step leaves, with `r = ρ c L / (Δt h)`, `h = 4 ε σ T_s³`, and heat flows of at least `h |T_s - T| / 4` for `0 < T < T_s`: backward Euler leaves `ρ c L (T - T_0) / Δt`
 /// of the flux, so `|T_s - T| ≤ 4 r T_s`. In TR-BDF2, the flux at `γ Δt` is that at the start with the opposite sign, up to `ρ c L (T_1 - T_0) / (d Δt)`, and `T_1 < 2^(1/4) T_s`.
 /// At the end `ρ c L / (d Δt) (1 + 2^(1/4) w / d) T_s` = 8.4 r h T_s remains, so `|T_s - T| ≤ 34 r T_s`.
+///
+/// With a heat flux `q` into the other end, the same holds for `(T_s⁴ + q / (ε σ))^(1/4)` instead of `T_s`, and `q x / k` is added at the distance `x` from the radiating end.
 #[test]
 fn a_very_long_step_from_a_few_kelvin() {
     const K: f64 = 237.0;
@@ -843,16 +845,32 @@ fn a_very_long_step_from_a_few_kelvin() {
         let capacities = named([("body", CAPACITY)]);
         let problem =
             TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
-        for (around, step) in [(30.0, 1e12), (30.0, 1e15), (300.0, 1e11), (300.0, 1e13), (3000.0, 1e11)] {
-            let loads =
-                ThermalLoads { surroundings: named([(end, Value::Uniform(around))]), ..Default::default() };
-            let film = 4.0 * EMISSIVITY * STEFAN_BOLTZMANN * f64::powi(around, 3);
+        let other = if end == "x0" { "x1" } else { "x0" };
+        for (around, flux, step) in [
+            (30.0, 0.0, 1e12),
+            (30.0, 0.0, 1e15),
+            (300.0, 0.0, 1e11),
+            (300.0, 0.0, 1e13),
+            (3000.0, 0.0, 1e11),
+            (START, 100.0, 1e13),
+        ] {
+            let loads = ThermalLoads {
+                surroundings: named([(end, Value::Uniform(around))]),
+                fluxes: named([(other, Value::Uniform(flux))]),
+                ..Default::default()
+            };
+            let level = (f64::powi(around, 4) + flux / (EMISSIVITY * STEFAN_BOLTZMANN)).sqrt().sqrt();
+            let film = 4.0 * EMISSIVITY * STEFAN_BOLTZMANN * level.powi(3);
             let remains = CAPACITY * 0.02 / (step * film);
             for method in METHODS {
                 let intervals = [Interval { end: step, steps: 1 }];
                 let found = integrate(&problem, Value::Uniform(START), &loads, &intervals, method);
-                let error = largest(found[1].values.iter().map(|t| (t / around - 1.0).abs()));
-                let case = format!("{degree:?}, {method:?}, {ratio} {end}, {around} K, {step:e} s");
+                let error = largest(mesh.nodes().iter().zip(&found[1].values).map(|(x, t)| {
+                    let distance = if end == "x0" { x[0] } else { 0.02 - x[0] };
+                    ((t - flux * distance / K) / level - 1.0).abs()
+                }));
+                let case =
+                    format!("{degree:?}, {method:?}, {ratio} {end}, {around} K, {flux} W/m², {step:e} s");
                 println!("{case}: {error:.1e} of {:.1e}", 34.0 * remains);
                 assert!(error <= 34.0 * remains + SOLVER_PRECISION, "{case}: {error:e}");
             }

@@ -347,8 +347,8 @@ pub enum ThermalError {
     /// Radiation on a surface that has material on both sides, at least in part.
     #[error("surface `{0}` lies inside the body and cannot radiate to the surroundings")]
     InternalRadiation(String),
-    /// The equations have a solution, but it is no possible state: more heat is removed than the surroundings can supply, the mesh is too
-    /// coarse for steep changes near absolute zero, or the steps of TR-BDF2 are too long for a body that cools towards it.
+    /// The equations have a solution, but it is no possible state: more heat is removed than the surroundings can supply, the
+    /// temperature changes too steeply near absolute zero for the mesh and the steps, or the steps of TR-BDF2 are too long for a body that cools towards it.
     #[error("the temperature at ({}, {}, {}) would be {temperature} K, below absolute zero", at[0], at[1], at[2])]
     BelowAbsoluteZero {
         /// Lowest temperature in K.
