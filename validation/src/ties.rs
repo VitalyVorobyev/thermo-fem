@@ -9,7 +9,7 @@ use std::f64::consts::PI;
 use thermo_fem::element::{ReferenceElement, TET4_FACES, Tet4, Tet10, map_volume};
 use thermo_fem::mesh::{Elements, Mesh, MeshData, TiedSurfaces, Triangles};
 
-use crate::meshes::{Degree, distorted_grid, grid, hollow_cylinder};
+use crate::meshes::{Degree, add_faces, distorted_grid, divide, grid, hollow_cylinder};
 use crate::quadrature::tetrahedron;
 
 /// Position or direction.
@@ -142,6 +142,54 @@ pub fn join(parts: impl IntoIterator<Item = MeshData>) -> MeshData {
     all
 }
 
+/// The mesh without the elements whose centroid (of the corners) `is_removed` accepts, without surfaces and with one region `body`.
+pub fn without(data: &MeshData, is_removed: impl Fn(Vector) -> bool) -> MeshData {
+    let centre = |e: usize| -> Vector {
+        std::array::from_fn(|d| {
+            data.elements.nodes(e)[..4].iter().map(|&n| data.nodes[n][d]).sum::<f64>() / 4.0
+        })
+    };
+    let kept: Vec<_> = (0..data.elements.len()).filter(|&e| !is_removed(centre(e))).collect();
+    let mut nodes = Vec::new();
+    let mut index = HashMap::new();
+    let mut own = |n: usize| {
+        *index.entry(n).or_insert_with(|| {
+            nodes.push(data.nodes[n]);
+            nodes.len() - 1
+        })
+    };
+    let elements = match &data.elements {
+        Elements::Tet4(all) => Elements::Tet4(kept.iter().map(|&e| all[e].map(&mut own)).collect()),
+        Elements::Tet10(all) => Elements::Tet10(kept.iter().map(|&e| all[e].map(&mut own)).collect()),
+    };
+    MeshData {
+        node_tags: (1..=nodes.len() as u64).collect(),
+        nodes,
+        elements,
+        element_tags: (1..=kept.len() as u64).collect(),
+        regions: vec![("body".into(), (0..kept.len()).collect())],
+        surfaces: Vec::new(),
+        node_sets: Vec::new(),
+    }
+}
+
+/// A chip of 4 x 3 cells on a plate of 7 x 6 cells of 2 mm in one piece, with distorted elements. The plane x = 4 mm between the regions `plate` and `chip` is the surface `top`, also beside the chip. The faces `base` of the plate and `end` of the chip are opposite it.
+pub fn chip_in_one_piece(degree: Degree) -> MeshData {
+    const CELL: f64 = 0.002;
+    let planes = |n: usize| (0..=n).map(|i| CELL * i as f64).collect::<Vec<_>>();
+    let top = 2.0 * CELL;
+    let data = distorted_grid(degree, [&planes(4), &planes(7), &planes(6)], DISTORTION, &[top]);
+    let is_beside = |[x, y, z]: Vector| {
+        let is_inside = |v: f64, low: f64, high: f64| v > low * CELL && v < high * CELL;
+        x > top && !(is_inside(y, 2.0, 6.0) && is_inside(z, 1.0, 4.0))
+    };
+    let mut data = divide(without(&data, is_beside), ["plate", "chip"], "contact", |x| x[0] > top);
+    add_faces(&mut data, "top", |x| x[0] == top);
+    add_faces(&mut data, "base", |x| x[0] == 0.0);
+    add_faces(&mut data, "end", |x| x[0] == 2.0 * top);
+    data
+}
+
 /// Gives every region of a mesh its own nodes, so that the regions are separate parts, as [`part`] makes them, whose meshes match. Each part gets the triangles that
 /// are faces of its elements: a surface `joint` between the regions `a` and `b` becomes `a_joint` and `b_joint`. Node sets are left out.
 pub fn separate(mesh: &MeshData) -> MeshData {
@@ -191,6 +239,36 @@ pub fn separate(mesh: &MeshData) -> MeshData {
         };
         part(data, name)
     }))
+}
+
+/// The part with the given index alone: its elements, its nodes and its surfaces, without the other parts of a mesh that [`join`] has made. Node sets are left out.
+pub fn alone(mesh: &MeshData, index: usize) -> MeshData {
+    let (name, members) = &mesh.regions[index];
+    // The elements and nodes of a part follow each other.
+    let first = members.iter().flat_map(|&e| mesh.elements.nodes(e)).copied().min().expect("elements");
+    let last = members.iter().flat_map(|&e| mesh.elements.nodes(e)).copied().max().expect("elements");
+    let own = |n: usize| n - first;
+    let elements = match &mesh.elements {
+        Elements::Tet4(all) => Elements::Tet4(members.iter().map(|&e| all[e].map(own)).collect()),
+        Elements::Tet10(all) => Elements::Tet10(members.iter().map(|&e| all[e].map(own)).collect()),
+    };
+    let of_part = mesh.surfaces.iter().filter(|(surface, _)| surface.starts_with(&format!("{name}_")));
+    let surfaces = of_part.map(|(surface, triangles)| {
+        let triangles = match triangles {
+            Triangles::Tri3(all) => Triangles::Tri3(all.iter().map(|t| t.map(own)).collect()),
+            Triangles::Tri6(all) => Triangles::Tri6(all.iter().map(|t| t.map(own)).collect()),
+        };
+        (surface.clone(), triangles)
+    });
+    MeshData {
+        node_tags: (1..=(last - first + 1) as u64).collect(),
+        nodes: mesh.nodes[first..=last].to_vec(),
+        elements,
+        element_tags: (1..=members.len() as u64).collect(),
+        regions: vec![(name.clone(), (0..members.len()).collect())],
+        surfaces: surfaces.collect(),
+        node_sets: Vec::new(),
+    }
 }
 
 /// The [`part`] `name`: a cuboid between the corners `low` and `high` in m, with distorted elements. Nodes on its faces are also shifted, but stay in
@@ -312,6 +390,71 @@ pub fn tie(name: &str, dependent: &str, independent: &str) -> TiedSurfaces {
         dependent: dependent.into(),
         independent: independent.into(),
         max_gap: None,
+    }
+}
+
+/// Coordinates with the axes `t₁`, `t₂` and `n`, of which the last one is the normal of an interface through the origin.
+#[derive(Debug, Clone, Copy)]
+pub struct Frame {
+    /// Point of the plane in m.
+    pub origin: Vector,
+    /// Unit vectors `t₁`, `t₂` and `n`.
+    pub axes: [Vector; 3],
+}
+
+impl Frame {
+    /// The interface contains `origin` and the directions `a` and `b`; its normal is that of `a × b`.
+    pub fn new(origin: Vector, a: Vector, b: Vector) -> Self {
+        let (t, n) = (unit(a), unit(cross(a, b)));
+        Self { origin, axes: [t, cross(n, t), n] }
+    }
+
+    /// Coordinates `ξ`, `η` and `s` of a point in m.
+    pub fn local(&self, x: Vector) -> Vector {
+        let from_origin = std::array::from_fn(|i| x[i] - self.origin[i]);
+        self.axes.map(|axis| dot(axis, from_origin))
+    }
+
+    /// Global components of a vector with the components `v` along the axes.
+    pub fn global(&self, v: Vector) -> Vector {
+        std::array::from_fn(|i| (0..3).map(|a| v[a] * self.axes[a][i]).sum())
+    }
+}
+
+/// Cross-section and heights of both parts of a [`stacked`] body in m.
+pub const SECTION: [f64; 2] = [0.06, 0.05];
+/// See [`SECTION`].
+pub const HEIGHTS: [f64; 2] = [0.025, 0.03];
+
+/// An interface that is not perpendicular to the sides of the body, in a body whose faces are not parallel to any axis.
+pub fn tilted() -> (Affine, Frame) {
+    let place = Affine { shift: [0.1, -0.2, 0.3], ..Affine::tilt([0.3, -0.2], [0.5, 0.7]) };
+    let [a, b] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].map(|v| place.direction(v));
+    (place, Frame::new(place.shift, a, b))
+}
+
+/// Both choices of the dependent side for the surfaces `a` and `b`, as the tie `tie`.
+pub fn both_ways(a: &str, b: &str) -> [TiedSurfaces; 2] {
+    [tie("tie", a, b), tie("tie", b, a)]
+}
+
+/// Cells of the lower and the upper part for a tie of `m` by `n` cells of the same area.
+pub fn ratio(m: usize, n: usize) -> [[usize; 3]; 2] {
+    [[m, m, m.div_ceil(4)], [n, n, n.div_ceil(4)]]
+}
+
+/// Applies each choice of the dependent sides, and both orders of the ties.
+pub fn for_all_directions(pairs: &[[&str; 2]], mut check: impl FnMut(&[TiedSurfaces], &str)) {
+    for choice in 0..1 << pairs.len() {
+        let directed = pairs.iter().enumerate().map(|(i, &[a, b])| match choice >> i & 1 {
+            0 => tie(&format!("tie_{i}"), a, b),
+            _ => tie(&format!("tie_{i}"), b, a),
+        });
+        let mut ties: Vec<_> = directed.collect();
+        for order in ["in order", "reversed"] {
+            check(&ties, &format!("directions {choice:b} {order}"));
+            ties.reverse();
+        }
     }
 }
 

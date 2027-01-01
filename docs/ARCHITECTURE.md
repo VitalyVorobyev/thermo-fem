@@ -69,11 +69,11 @@ manifest lists surfaces and node sets that are deliberately unused.
    Regions share nodes, so perfect bonding needs nothing. An interface with finite conductance is made by
    duplicating nodes along a named internal surface; by default displacement stays continuous. Coincident nodes
    that are not shared are an error, because an unmerged assembly would act as an insulating crack. Parts that
-   touch or overlap without coincident nodes are not recognized. Surfaces whose triangles do not match are tied by name (`Mesh::with_ties`), never by proximity alone;
+   touch or overlap without coincident nodes are not recognized. Surfaces whose triangles do not match are tied by name (`Mesh::with_ties`), never by proximity alone. If a distance can be a gap or the sagitta of a coarse chord, `max_gap` must decide: every rule that guessed from angles or neighbours failed on some shape;
    a tie moves the dependent nodes once to close gaps, so the mesh holds the final coordinates and physics sees only weights.
 2. **Global matrices are symmetric positive definite.** Constraints are eliminated, never penalized or enforced with
-   multipliers. Ties use the mortar method with continuous linear multipliers at the vertices (`book/src/ties.md`): joining nodes to faces fails the patch test, and
-   biorthogonal functions for all nodes of a quadratic triangle contain only constants, which costs half an order in the flux. Nearly incompressible regions use the 3D Crouzeix-Raviart element (quadratic plus face and cell bubbles,
+   multipliers. Ties use the mortar method with continuous linear multipliers at the vertices and local ones at the edges (`book/src/ties.md`): joining nodes to faces fails the patch test,
+   biorthogonal functions for all nodes of a quadratic triangle contain only constants, which costs half an order in the flux, and multipliers at the vertices alone make thin bonds several percent too soft. Nearly incompressible regions use the 3D Crouzeix-Raviart element (quadratic plus face and cell bubbles,
    discontinuous linear pressure), with pressure and cell bubble condensed out. The simpler quadratic / constant-pressure
    element (B-bar) is unstable in 3D; do not use it (`book/src/incompressibility.md`). Elements of other regions carry the
    bubbles of the faces they share with such a region and need a rule of degree 3 or more. One Cholesky or CG path
@@ -83,7 +83,7 @@ manifest lists surfaces and node sets that are deliberately unused.
    time stepping and Newton iterations reuse work. A factorization owns its matrix, so that every solve can check the
    true residual; copies of a matrix share its pattern. The solver receives a problem description, not a bare matrix: the
    matrix, a map from each unknown to (entity, component) and entity coordinates. For multigrid, `Structure` also
-   tells which entities are mid-edge nodes, with their two ends, and along which axes the unknowns of held nodes point; rigid-body modes follow from that. A block size
+   tells which entities are mid-edge nodes, with their two ends, and along which axes the unknowns of held nodes point; rigid-body modes follow from that. At ties it also names the nodes that a middle follows instead, and the unknowns to solve together. A block size
    alone is not enough, because a roller support removes one component of a node. Entities are nodes or faces: the nearly
    incompressible element has unknowns on faces. Every solve returns the
    backward error; not converging is an error.
@@ -127,7 +127,8 @@ Measured with faer 0.24 on Tet10 elasticity, Apple M4 Pro:
   plate within 2100 (relative residual 0.17). On a smaller plate held at one end, with 112k DoF, it took 2500.
 - **Multigrid for large elasticity** (`linsolve/multigrid`): Tet10 → Tet4 on the same mesh → smoothed aggregation with rigid-body modes →
   Cholesky at 3000 unknowns, 17 to 18 iterations from 50k to 970k DoF. The strength threshold must fall from level to level, or coarse levels
-  become dense. Coarse matrices need exact symmetry: where a stiff part moves rigidly in a soft one, rounding makes their triangles differ. Flat elements in
+  become dense. Coarse matrices need exact symmetry: where a stiff part moves rigidly in a soft one, rounding makes their triangles differ. At ties, middles of edges must follow the face opposite and not their own ends, and the nodes opposite need a common
+  sparse factorization with the edges that keep an unknown: without it, up to 1523 instead of 23 iterations if the dependent side is much stiffer. Flat elements in
   freely bending parts (10:1: 290 iterations) and nearly incompressible regions (ν 0.4999: 820) belong to the direct solver.
   `Automatic` uses multigrid above a predicted factor of 2 GB, and of 8 GB if there are bubble unknowns.
 - **A small residual does not prove that a part is held.** `check_held` estimates the change by rounding, once per factorization, for an arbitrary load: the real one can hide a loose part. Pivots and coarse

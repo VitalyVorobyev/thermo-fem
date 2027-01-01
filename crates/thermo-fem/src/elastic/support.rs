@@ -10,7 +10,7 @@ use crate::integrate::{dot, length};
 
 /// Sine of the angle below which a direction counts as contained in others. Directions may be rounded to six decimals, as those of
 /// a material may.
-const PARALLEL: f64 = 1e-5;
+pub(super) const PARALLEL: f64 = 1e-5;
 
 /// Sine of the smallest angle between a direction and others that it is independent of. Forces and differences between prescribed displacements grow
 /// as its inverse.
@@ -26,6 +26,8 @@ const ROUNDING: f64 = 1e-14;
 pub(super) struct HeldNode {
     /// Perpendicular unit vectors as rows. Unknown `i` of the node is the displacement along row `i`.
     pub axes: [[f64; 3]; 3],
+    /// Number of axes, the first ones, along which a tie does not give the displacement. At least as many as are held.
+    kept: usize,
     /// Independent directions, as many as there are prescribed unknowns. Each one lies in the span of as many axes as its position says,
     /// counted from one.
     held: Vec<Direction>,
@@ -118,7 +120,7 @@ impl HeldNode {
             support.directions.iter().map(move |&vector| (name.clone(), vector)).collect::<Vec<_>>()
         };
         let all: Vec<_> = supports.into_iter().flat_map(named).collect();
-        let (independent, mut axes) = select(&all.iter().map(|(_, vector)| *vector).collect::<Vec<_>>());
+        let (independent, axes) = select(&all.iter().map(|(_, vector)| *vector).collect::<Vec<_>>());
         let direction = |i: usize| {
             let (support, vector) = all[i].clone();
             let mut along = [0.0; 3];
@@ -137,14 +139,36 @@ impl HeldNode {
                 return Err(ElasticError::NearlyParallel { first, second, at });
             }
         }
-        for unit_vector in Self::fixed_axes() {
-            // At least one global axis is far enough from two others; the threshold is below 1/√3.
-            if axes.len() < 3 && length(perpendicular(unit_vector, &axes)) > 0.5 {
-                axes.push(unit(perpendicular(unit_vector, &axes)));
+        Ok(Self { kept: axes.len(), axes: completed(axes), held, repeated })
+    }
+
+    /// A node without supports, along the global axes.
+    pub fn free() -> Self {
+        Self { axes: Self::fixed_axes(), kept: 0, held: Vec::new(), repeated: Vec::new() }
+    }
+
+    /// Turns the axes that are not held so that the next ones span further unit vectors, along which a tie does not give the displacement either.
+    pub fn turn(&mut self, others: &[[f64; 3]]) {
+        let mut axes = self.axes[..self.kept].to_vec();
+        for &other in others {
+            let outside = perpendicular(other, &axes);
+            if axes.len() < 3 && length(outside) > PARALLEL {
+                // Again, because rounding errors of a small part are not small beside it.
+                axes.push(unit(perpendicular(unit(outside), &axes)));
             }
         }
-        let axes = std::array::from_fn(|i| axes[i]);
-        Ok(Self { axes, held, repeated })
+        self.kept = axes.len();
+        self.axes = completed(axes);
+    }
+
+    /// Number of axes along which a tie does not give the displacement, which come first.
+    pub fn kept(&self) -> usize {
+        self.kept
+    }
+
+    /// Axes that are held.
+    pub fn directions(&self) -> &[[f64; 3]] {
+        &self.axes[..self.count()]
     }
 
     pub fn fixed_axes() -> [[f64; 3]; 3] {
@@ -207,6 +231,17 @@ impl HeldNode {
     pub fn to_global(&self, v: [f64; 3]) -> [f64; 3] {
         std::array::from_fn(|i| (0..3).map(|j| self.axes[j][i] * v[j]).sum())
     }
+}
+
+/// Three perpendicular axes that begin with the given ones.
+fn completed(mut axes: Vec<[f64; 3]>) -> [[f64; 3]; 3] {
+    for unit_vector in HeldNode::fixed_axes() {
+        // At least one global axis is far enough from two others; the threshold is below 1/√3.
+        if axes.len() < 3 && length(perpendicular(unit_vector, &axes)) > 0.5 {
+            axes.push(unit(perpendicular(unit_vector, &axes)));
+        }
+    }
+    std::array::from_fn(|i| axes[i])
 }
 
 /// The support other than that of `direction` with the most similar direction.

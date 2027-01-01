@@ -8,8 +8,8 @@ All three packages share one version. In 0.x releases, the interface and the fil
 
 - `Automatic` also solves elastic problems: directly if the factor needs less than 2 GB, or 8 GB with nearly incompressible regions, and otherwise with multigrid.
 - `Elastostatics::solver_name`.
+- `Mesh::with_ties` connects surfaces whose triangles do not match, for heat conduction and elasticity, so that parts can be meshed one by one. `ForceBalance::ties` has the forces.
 - Transients can start from temperatures by node, such as an earlier result: `TransientConduction::solve` and its variants take an `InitialTemperature`, into which a `Value` and a slice convert.
-- `Mesh::with_ties` connects surfaces whose triangles do not match, for heat conduction, so that parts can be meshed one by one.
 - Conductivity, heat capacity, elasticity and thermal expansion can depend on temperature: `Conductivity::table`, `HeatCapacity::table`, `Elasticity::table`, `Expansion::table`, and lists of temperatures and values in problem files.
 
 ### Changed

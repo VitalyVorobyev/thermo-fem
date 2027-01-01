@@ -9,10 +9,12 @@ use crate::element::quadrature::TRI_7;
 use crate::element::{ReferenceElement, TET_EDGES, Tri3, Tri6, map_surface};
 use crate::integrate::face_array;
 
+mod slow;
 #[cfg(test)]
 mod tests;
 mod weights;
 
+pub(crate) use slow::{SlowChanges, corners_and_middles};
 use weights::close_gaps;
 pub(crate) use weights::{Edge, Multiplier, Weights};
 
@@ -39,7 +41,7 @@ const MAX_MOVE: f64 = 10.0;
 pub struct TiedSurfaces {
     /// Name of the tie. It must differ from the names of surfaces.
     pub name: String,
-    /// Surface whose temperatures follow the other one.
+    /// Surface whose temperatures and displacements follow the other one.
     pub dependent: String,
     /// Surface of the other part.
     pub independent: String,
@@ -57,7 +59,10 @@ pub struct Tie {
     covered_area: f64,
     largest_gap: f64,
     pub(crate) pairs: Vec<Pair>,
+    /// For values of their own at every node.
     pub(crate) weights: Weights,
+    /// For displacements, which the copies of a node at a [split](Mesh::split) surface share under the number of the first one.
+    pub(crate) joined: Weights,
 }
 
 impl Tie {
@@ -160,6 +165,7 @@ pub(super) fn tie(mesh: &mut Mesh, ties: &[TiedSurfaces]) -> Result<(), MeshErro
     }
     let original = mesh.nodes.clone();
     let mut used = BTreeSet::new();
+    let mut widest = 0.0_f64;
     for surfaces in ties {
         let mut tie = match mesh.elements {
             Elements::Tet4(_) => Builder::<Tri3, 3>::new(mesh, &original, surfaces)?.build(),
@@ -174,14 +180,17 @@ pub(super) fn tie(mesh: &mut Mesh, ties: &[TiedSurfaces]) -> Result<(), MeshErro
         close_gaps(&mut mesh.nodes, &tie.weights, &spread, is_used);
         // Rounding of the coordinates can look like a gap.
         let size = mesh.nodes.iter().flatten().fold(0.0, |size: f64, x| size.max(x.abs()));
-        let limit = MAX_MOVE * tie.largest_gap + 1e-9 * size;
-        for vertex in &spread.multipliers {
-            let moved = length(sub(mesh.nodes[vertex.node], before[vertex.node]));
+        // Ties before this one have moved nodes that both share by up to the width of their own gaps.
+        widest = widest.max(tie.largest_gap);
+        let limit = MAX_MOVE * widest + 1e-9 * size;
+        let vertices = spread.multipliers.iter().map(|vertex| vertex.node);
+        for node in vertices.chain(spread.edges.iter().map(|edge| edge.node)) {
+            let moved = length(sub(mesh.nodes[node], before[node]));
             if moved.is_nan() || moved > limit {
-                return Err(MeshError::TieGap { tie: tie.name().into(), node: mesh.node_tags[vertex.node] });
+                return Err(MeshError::TieGap { tie: tie.name().into(), node: mesh.node_tags[node] });
             }
         }
-        tie.weights = spread;
+        (tie.weights, tie.joined) = (spread.clone(), spread);
         straighten(mesh, &before, &tie.weights);
         used.extend(tie.nodes(mesh));
         mesh.ties.push(tie);
@@ -363,11 +372,18 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
             });
         let pairs: Vec<_> = pairs.collect();
         let weights = Weights::new::<S, N>(self.mesh, &self.sides[0], &pairs);
-        let coupled = weights.multipliers.iter().map(|multiplier| multiplier.weights.len()).max();
-        if let Some(nodes) = coupled.filter(|&nodes| nodes > MAX_COUPLED) {
+        let nodes = weights.most_coupled();
+        if nodes > MAX_COUPLED {
             return Err(MeshError::TieTooUneven { tie: self.surfaces.name.clone(), nodes });
         }
-        Ok(Tie { surfaces: self.surfaces.clone(), covered_area, largest_gap, pairs, weights })
+        Ok(Tie {
+            surfaces: self.surfaces.clone(),
+            covered_area,
+            largest_gap,
+            pairs,
+            joined: weights.clone(),
+            weights,
+        })
     }
 
     /// Checks that no face lies opposite several layers of the other surface, which would all be tied to it.

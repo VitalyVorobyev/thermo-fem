@@ -17,7 +17,7 @@ pub use cholesky::SparseCholesky;
 pub use conjugate_gradients::ConjugateGradients;
 pub use multigrid::Multigrid;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use rayon::prelude::*;
@@ -43,6 +43,11 @@ pub struct Structure<'a> {
     pub coordinates: &'a [[f64; 3]],
     /// How each entity moves, for [`Multigrid`]. If empty, all are [nodes](Entity::Node).
     pub entities: &'a [Entity],
+    /// Entities of the kind [`Middle`](Entity::Middle) that do not move by the mean of their two ends, but by these multiples of the motions of nodes. This is so next to a [tie](crate::mesh::Tie),
+    /// which eliminates unknowns of the ends.
+    pub means: BTreeMap<usize, Vec<(usize, f64)>>,
+    /// Entities that depend on each other so strongly that [`Multigrid`] has to solve for them together, such as the nodes opposite the dependent side of a tie, which this side connects. They should lie on surfaces, so that this takes little time and memory.
+    pub coupled: BTreeSet<usize>,
     /// Axes of the entities whose components are not those along the global axes, as perpendicular unit vectors: component `i` is the one along `axes[i]`.
     pub axes: BTreeMap<usize, [[f64; 3]; 3]>,
 }
@@ -62,7 +67,8 @@ pub enum Entity {
 impl<'a> Structure<'a> {
     /// Structure of a system whose `unknowns` belong to entities at `coordinates`.
     pub fn new(unknowns: &'a [Unknown], coordinates: &'a [[f64; 3]]) -> Self {
-        Self { unknowns, coordinates, entities: &[], axes: BTreeMap::new() }
+        let (means, coupled, axes) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
+        Self { unknowns, coordinates, entities: &[], means, coupled, axes }
     }
 }
 
@@ -238,7 +244,8 @@ fn check_structure(matrix: &SymmetricMatrix, structure: &Structure<'_>) -> Resul
         Entity::Middle(ends) => Some(ends[0].max(ends[1]) + 1),
         _ => None,
     });
-    match ends.max() {
+    let nodes = structure.means.values().flatten().map(|(node, _)| node + 1);
+    match ends.chain(nodes).max() {
         Some(needed) if needed > expected => {
             Err(SolveError::Size { what: "the list of entities", expected: needed, found })
         }

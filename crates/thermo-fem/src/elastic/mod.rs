@@ -6,22 +6,24 @@ mod bubble;
 mod motion;
 mod properties;
 mod support;
+mod tie;
 
 use std::collections::{BTreeMap, HashMap};
 
 use crate::assembly::SymmetricMatrix;
 use crate::constraint::{Elimination, residual};
 use crate::element::quadrature::{QuadratureRule, TET_1, TET_4};
-use crate::element::{ReferenceElement, TET_EDGES, Tet4, Tet10, map_volume};
+use crate::element::{ReferenceElement, Tet4, Tet10, map_volume};
 use crate::integrate::{self, Point};
 use crate::linsolve::{Analysis, Entity, Factorization, LinearSolver, SolveError, Structure, Unknown};
 use crate::material::{Elasticity, Expansion};
-use crate::mesh::{Elements, LookupError, Mesh, Region};
+use crate::mesh::{Elements, LookupError, Mesh, MeshError, Region, Surface, corners_and_middles};
 use crate::thermal::Value;
 use bubble::{BubbleMap, Eliminated};
 pub use motion::RigidMotion;
 use properties::{Heat, Stiffnesses};
 use support::{HeldNode, largest_displacement};
+use tie::ElasticTies;
 
 /// Everything that determines the matrix, and that all load cases share. Keys are names in the mesh.
 ///
@@ -170,6 +172,8 @@ pub struct ForceBalance {
     pub body_forces: BTreeMap<String, [f64; 3]>,
     /// Of gravity on each region.
     pub gravity: BTreeMap<String, [f64; 3]>,
+    /// Through [ties](crate::mesh::Tie), on the part with the dependent surface. The opposite force acts on the other part, so these do not count in the sum.
+    pub ties: BTreeMap<String, [f64; 3]>,
 }
 
 /// An elastic problem is not valid or could not be solved.
@@ -187,9 +191,17 @@ pub enum ElasticError {
     /// The mesh has both a surface and a node set of this name.
     #[error("`{0}` is the name of a surface and of a node set")]
     AmbiguousName(String),
-    /// The mesh has a tie, which only heat conduction supports.
-    #[error("deformation cannot be calculated on a mesh with ties, and the mesh has the tie `{0}`")]
-    Tied(String),
+    /// A load acts on a surface that is tied to another one.
+    #[error("surface `{name}` has a load, but belongs to the tie `{tie}`; divide it in the mesh")]
+    TiedSurface {
+        /// Name of the surface.
+        name: String,
+        /// Name of the tie.
+        tie: String,
+    },
+    /// Supports leave a tie without enough vertices of its own.
+    #[error(transparent)]
+    Tie(MeshError),
     /// A region of linear tetrahedra has a formulation that needs quadratic ones.
     #[error("the formulation of region `{0}` needs quadratic elements (Tet10)")]
     LinearElements(String),
@@ -388,9 +400,6 @@ impl<'a> Elastostatics<'a> {
         model: &ElasticModel,
         solver: &dyn LinearSolver,
     ) -> Result<Self, ElasticError> {
-        if let Some(tie) = mesh.ties().first() {
-            return Err(ElasticError::Tied(tie.name().into()));
-        }
         for name in model.elasticities.keys() {
             mesh.find_region(name)?;
         }
@@ -442,7 +451,8 @@ impl<'a> Elastostatics<'a> {
         }
         let hold = |(node, supports)| Ok((node, HeldNode::new(supports, mesh.nodes()[node])?));
         let mut held = supports_of.into_iter().map(hold).collect::<Result<BTreeMap<_, _>, ElasticError>>()?;
-        motion::check_supports(mesh, &owners, &held)?;
+        let ties = ElasticTies::new(mesh, &owners, &mut held)?;
+        ties.check_supports(&held)?;
         // Faces do not matter for rigid motions, in which their bubbles are zero.
         let mut supports_of: BTreeMap<usize, BTreeMap<&String, &Support>> = BTreeMap::new();
         for (name, support) in &model.supports {
@@ -461,7 +471,7 @@ impl<'a> Elastostatics<'a> {
         let unused = (0..owners.len()).filter(|&node| owners[node] != node);
         let unused = unused.flat_map(|node| (0..3).map(move |i| 3 * node + i));
         let prescribed: Vec<_> = supported.chain(unused).collect();
-        let elimination = Elimination::new(matrix.size(), &prescribed);
+        let elimination = Elimination::new(matrix.size(), &prescribed, ties.for_unknowns(&held, &bubbles));
 
         let reduced = elimination.reduce_matrix(&matrix);
         let unknown = |&index: &usize| Unknown { entity: index / 3, component: index % 3 };
@@ -470,6 +480,8 @@ impl<'a> Elastostatics<'a> {
         let mut structure = Structure::new(&unknowns, &places);
         let entities = entities(mesh, &owners, centres.len());
         structure.entities = &entities;
+        let changes = ties.slow_changes(&entities);
+        (structure.means, structure.coupled) = (changes.means, changes.coupled);
         structure.axes = held.iter().map(|(&entity, held)| (entity, held.axes)).collect();
         let analysis = solver.analyse(&reduced, &structure)?;
         let mut problem = Self {
@@ -541,10 +553,12 @@ impl<'a> Elastostatics<'a> {
         let solution = factorization.solve(&reduced)?;
         let unknowns = self.elimination.expand(&solution.values, &prescribed);
 
-        let reactions = self.elimination.reactions(&residual(matrix, &load, &unknowns)).prescribed;
+        let reactions = self.elimination.reactions(&residual(matrix, &load, &unknowns));
+        let ties = self.mesh.ties().iter().map(|tie| tie.name().to_owned());
+        forces.ties = ties.zip(reactions.ties).collect();
         // The shape functions of the nodes alone add up to one, so their forces already balance the loads.
         for (&node, held) in self.held.range(..self.owners.len()) {
-            held.add_reactions(triple(&reactions, node), &mut forces.supports);
+            held.add_reactions(triple(&reactions.prescribed, node), &mut forces.supports);
         }
         let displacement = |entity: usize| {
             let along = triple(&unknowns, entity);
@@ -801,6 +815,7 @@ impl<'a> Elastostatics<'a> {
             if surface.facets().iter().any(|facet| facet.opposite.is_some()) {
                 return Err(ElasticError::InternalPressure(name.clone()));
             }
+            check_untied(self.mesh, surface)?;
             let mut total = [0.0; 3];
             integrate::over_facets(self.mesh, surface.facets(), |point, area| {
                 let pressure = static_value(value, "pressure", name, point.position)?;
@@ -813,6 +828,7 @@ impl<'a> Elastostatics<'a> {
         }
         for (name, value) in &loads.tractions {
             let surface = self.mesh.find_surface(name)?;
+            check_untied(self.mesh, surface)?;
             let mut total = [0.0; 3];
             integrate::over_facets(self.mesh, surface.facets(), |point, _| {
                 let force = value.at("traction", name, point.position)?.map(|t| t * point.measure);
@@ -1081,16 +1097,17 @@ fn joined_nodes(mesh: &Mesh) -> Vec<usize> {
     mesh.node_tags().iter().enumerate().map(|(node, tag)| *first.entry(tag).or_insert(node)).collect()
 }
 
+/// A load on a surface would also act on the part of it that the other side of a tie covers.
+fn check_untied(mesh: &Mesh, surface: &Surface) -> Result<(), ElasticError> {
+    match mesh.tie_at(surface) {
+        Some(tie) => Err(ElasticError::TiedSurface { name: surface.name().into(), tie: tie.name().into() }),
+        None => Ok(()),
+    }
+}
+
 /// How the displacement of every node and of the `faces` with bubbles follows a slowly varying one.
 fn entities(mesh: &Mesh, owners: &[usize], faces: usize) -> Vec<Entity> {
-    let mut entities = vec![Entity::Node; owners.len()];
-    if let Elements::Tet10(elements) = mesh.elements() {
-        for nodes in elements {
-            for (&middle, ends) in nodes[4..].iter().zip(TET_EDGES) {
-                entities[owners[middle]] = Entity::Middle(ends.map(|end| owners[nodes[end]]));
-            }
-        }
-    }
+    let mut entities = corners_and_middles(mesh, owners);
     entities.resize(owners.len() + faces, Entity::Bubble);
     entities
 }

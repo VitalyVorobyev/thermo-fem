@@ -3,6 +3,7 @@
 use rayon::prelude::*;
 
 use crate::assembly::SymmetricMatrix;
+use crate::linsolve::cholesky::CholeskyFactorization;
 use crate::linsolve::conjugate_gradients::{add_scaled, dot};
 use crate::linsolve::{SolveError, arbitrary_load};
 
@@ -97,15 +98,34 @@ fn invert(a: &mut [f64], size: usize) -> Result<(), usize> {
 
 pub(super) struct Smoother {
     pub blocks: Blocks,
+    /// Unknowns that form one more block, and its factorization.
+    coupled: Option<(Vec<usize>, CholeskyFactorization)>,
     /// Estimate of the largest eigenvalue of the scaled matrix.
     pub largest: f64,
 }
 
 impl Smoother {
-    pub fn new(matrix: &SymmetricMatrix, nodes: &[usize]) -> Result<Self, SolveError> {
-        let blocks = Blocks::new(matrix, nodes)?;
-        let largest = largest_eigenvalue(matrix, &blocks);
-        Ok(Self { blocks, largest })
+    /// The nodes of the unknowns `coupled` form one block instead of one each.
+    pub fn new(
+        matrix: &SymmetricMatrix,
+        nodes: &[usize],
+        coupled: Option<(Vec<usize>, CholeskyFactorization)>,
+    ) -> Result<Self, SolveError> {
+        let mut smoother = Self { blocks: Blocks::new(matrix, nodes)?, coupled, largest: 0.0 };
+        smoother.largest = largest_eigenvalue(matrix, &smoother)?;
+        Ok(smoother)
+    }
+
+    /// The solution for `load` if only the blocks of the matrix were not zero.
+    fn scaled(&self, load: &[f64]) -> Result<Vec<f64>, SolveError> {
+        let mut x = self.blocks.multiply(load);
+        if let Some((unknowns, factors)) = &self.coupled {
+            let load: Vec<_> = unknowns.iter().map(|&i| load[i]).collect();
+            for (&i, value) in unknowns.iter().zip(factors.substitute(&load)?) {
+                x[i] = value;
+            }
+        }
+        Ok(x)
     }
 
     /// Improves the solution `x` for `load`, or zero if there is none. Without one, the result is a symmetric positive definite matrix times `load`, and with one, the transposed
@@ -116,7 +136,7 @@ impl Smoother {
         load: &[f64],
         x: Option<Vec<f64>>,
         margin: f64,
-    ) -> Vec<f64> {
+    ) -> Result<Vec<f64>, SolveError> {
         let [low, high] = INTERVAL.map(|factor| factor * margin * self.largest);
         let (centre, half) = (0.5 * (high + low), 0.5 * (high - low));
         let (mut x, mut residual) = match x {
@@ -128,19 +148,19 @@ impl Smoother {
         };
         // Recurrence of the Chebyshev polynomials, with the ratio of two consecutive ones at zero.
         let mut ratio = half / centre;
-        let mut change = self.blocks.multiply(&residual);
+        let mut change = self.scaled(&residual)?;
         change.par_iter_mut().for_each(|change| *change /= centre);
         add_scaled(&mut x, 1.0, &change);
         for _ in 1..DEGREE {
             add_scaled(&mut residual, -1.0, &matrix.multiply(&change));
             let next = 1.0 / (2.0 * centre / half - ratio);
-            let scaled = self.blocks.multiply(&residual);
+            let scaled = self.scaled(&residual)?;
             let pairs = change.par_iter_mut().zip(&scaled);
             pairs.for_each(|(change, r)| *change = next * ratio * *change + 2.0 * next / half * r);
             ratio = next;
             add_scaled(&mut x, 1.0, &change);
         }
-        x
+        Ok(x)
     }
 }
 
@@ -152,10 +172,10 @@ pub(super) fn residual(matrix: &SymmetricMatrix, load: &[f64], x: &[f64]) -> Vec
 }
 
 /// Estimates the largest eigenvalue of the scaled matrix. Conjugate gradients give the tridiagonal matrix of the Lanczos method, whose eigenvalues do not exceed those of the scaled matrix.
-fn largest_eigenvalue(matrix: &SymmetricMatrix, blocks: &Blocks) -> f64 {
+fn largest_eigenvalue(matrix: &SymmetricMatrix, smoother: &Smoother) -> Result<f64, SolveError> {
     // It contains the vector of the largest eigenvalue even if that belongs to a small stiff part.
     let mut residual = arbitrary_load(matrix);
-    let mut direction = blocks.multiply(&residual);
+    let mut direction = smoother.scaled(&residual)?;
     let mut energy = dot(&residual, &direction);
     let (mut diagonal, mut squares) = (Vec::new(), Vec::new());
     let mut from_last = 0.0;
@@ -167,7 +187,7 @@ fn largest_eigenvalue(matrix: &SymmetricMatrix, blocks: &Blocks) -> f64 {
         }
         diagonal.push(1.0 / step + from_last);
         add_scaled(&mut residual, -step, &force);
-        let scaled = blocks.multiply(&residual);
+        let scaled = smoother.scaled(&residual)?;
         let next = dot(&residual, &scaled);
         let ratio = next / energy;
         // Nothing is left: the matrix has fewer different eigenvalues than there are steps.
@@ -194,5 +214,5 @@ fn largest_eigenvalue(matrix: &SymmetricMatrix, blocks: &Blocks) -> f64 {
         let middle = 0.5 * (low + high);
         if is_above(middle) { high = middle } else { low = middle }
     }
-    high
+    Ok(high)
 }

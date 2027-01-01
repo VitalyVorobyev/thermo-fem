@@ -1,10 +1,12 @@
 //! Prescribed values and ties between surfaces, eliminated from the system so that its matrix stays symmetric positive definite
 //! (book chapters "Linear solvers" and "Ties").
 
+use std::collections::BTreeMap;
+
 use rayon::prelude::*;
 
 use crate::assembly::SymmetricMatrix;
-use crate::mesh::{Edge, Multiplier, Weights};
+use crate::mesh::{Edge, Weights};
 
 #[cfg(test)]
 mod tests;
@@ -55,20 +57,38 @@ pub(crate) struct Change {
 impl Conditions {
     /// Conditions for one value per node, such as a temperature.
     pub(crate) fn of_values(weights: &Weights) -> Self {
-        let condition = |multiplier: &Multiplier| {
-            Some(Condition {
-                dependent: multiplier.node,
-                pivot: multiplier.pivot?,
-                weights: multiplier.weights.iter().map(|(&node, &weight)| (node, weight)).collect(),
-                total: [multiplier.area, 0.0, 0.0],
-            })
-        };
+        let edges: BTreeMap<_, _> =
+            weights.edges.iter().filter_map(|edge| Some((edge.node, edge.condition.as_ref()?))).collect();
+        let mut conditions: BTreeMap<usize, Condition> = BTreeMap::new();
+        for (&node, edge) in &edges {
+            let weights = edge.weights.iter().map(|(&node, &weight)| (node, weight)).collect();
+            let condition =
+                Condition { dependent: node, pivot: edge.pivot, weights, total: [edge.area, 0.0, 0.0] };
+            conditions.insert(node, condition);
+        }
+        for multiplier in &weights.multipliers {
+            let Some(pivot) = multiplier.pivot else { continue };
+            // Without the unknowns of edges that have their own conditions.
+            let (mut weights, mut area) = (multiplier.weights.clone(), multiplier.area);
+            for (&node, &weight) in &multiplier.weights {
+                let Some(edge) = edges.get(&node) else { continue };
+                let factor = weight / edge.pivot;
+                for (&other, weight) in &edge.weights {
+                    *weights.entry(other).or_default() -= factor * weight;
+                }
+                weights.remove(&node);
+                area -= factor * edge.area;
+            }
+            let dependent = multiplier.node;
+            let weights = weights.into_iter().collect();
+            conditions.insert(dependent, Condition { dependent, pivot, weights, total: [area, 0.0, 0.0] });
+        }
         let change = |edge: &Edge| {
             let others: Vec<_> = edge.ends.iter().copied().filter(|(_, c)| *c != 0.0).collect();
             (!others.is_empty()).then_some(Change { index: edge.node, others })
         };
         Self {
-            conditions: weights.multipliers.iter().filter_map(condition).collect(),
+            conditions: conditions.into_values().collect(),
             changes: weights.edges.iter().filter_map(change).collect(),
         }
     }
@@ -92,19 +112,12 @@ pub(crate) struct Reactions {
 }
 
 impl Elimination {
-    /// Eliminates the unknowns `prescribed`, in any order and possibly repeated, from a system of size `size`.
+    /// Eliminates the unknowns `prescribed`, in any order and possibly repeated, and the dependent unknowns of ties from a system of size `size`. Dependent unknowns
+    /// must not be prescribed, and neither must they belong to a tie before, see [`Weights::without`].
     ///
     /// # Panics
     /// If an index is not below `size`.
-    pub(crate) fn new(size: usize, prescribed: &[usize]) -> Self {
-        Self::with_ties(size, prescribed, Vec::new())
-    }
-
-    /// Also eliminates the dependent unknowns of ties. They must not be prescribed, and neither must they belong to a tie before, see [`Weights::without`].
-    ///
-    /// # Panics
-    /// If an index is not below `size`.
-    pub(crate) fn with_ties(size: usize, prescribed: &[usize], ties: Vec<Conditions>) -> Self {
+    pub(crate) fn new(size: usize, prescribed: &[usize], ties: Vec<Conditions>) -> Self {
         let mut is_prescribed = vec![false; size];
         for &index in prescribed {
             is_prescribed[index] = true;
@@ -130,7 +143,8 @@ impl Elimination {
             let found: Vec<_> = tie.conditions.iter().map(row).collect();
             found.into_iter().for_each(|(index, row)| rows[index] = Some(row));
             for Change { index, others } in &tie.changes {
-                let mut row = vec![(*index, 1.0)];
+                let own = rows[*index].take().unwrap_or_else(|| vec![(*index, 1.0)]);
+                let mut row = own;
                 for &(other, factor) in others {
                     add_scaled(&mut row, factor, rows[other].as_deref().unwrap_or(&[(other, 1.0)]));
                 }

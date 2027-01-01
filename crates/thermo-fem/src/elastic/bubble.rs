@@ -106,7 +106,7 @@ impl BubbleMap {
         if let Some(faces) = self.of(element) {
             for (face, corners) in faces.into_iter().zip(TET4_FACES) {
                 if let Some(face) = face {
-                    to_face(face, 27.0 * corners.map(|i| l[i]).iter().product::<f64>());
+                    to_face(face, on_face(corners.map(|i| l[i])));
                 }
             }
         }
@@ -114,6 +114,11 @@ impl BubbleMap {
             to_cell(cell, 256.0 * l.iter().product::<f64>());
         }
     }
+}
+
+/// Bubble of a face, which is one at its centre, by the barycentric coordinates on the face.
+pub(super) fn on_face(l: [f64; 3]) -> f64 {
+    27.0 * l[0] * l[1] * l[2]
 }
 
 fn key(corners: [usize; 3], owners: &[usize]) -> [usize; 3] {

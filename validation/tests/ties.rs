@@ -6,7 +6,7 @@
 #![allow(clippy::print_stdout, reason = "measured errors, shown with --nocapture")]
 
 use std::collections::BTreeMap;
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 use thermo_fem::element::quadrature::TRI_7;
 use thermo_fem::element::{ReferenceElement, Tri3, Tri6, map_surface};
@@ -19,11 +19,12 @@ use thermo_fem::thermal::{
 };
 use validation::elasticity::{difference, scaled, sum};
 use validation::exact::{orders, short};
-use validation::meshes::{Degree, add_part, distorted_grid, divide, grid, hollow_cylinder};
+use validation::meshes::{Degree, add_part, distorted_grid, divide, graded, grid, hollow_cylinder};
 use validation::quadrature::l2_error_by_region;
 use validation::ties::{
-    Affine, Mounted, Vector, cross, cuboid, dot, gradient_error_by_region, integrals_by_region, join, length,
-    moved, part, separate, shells, stacked, stacked_smoothly, tie, unit,
+    Affine, Frame, HEIGHTS, Mounted, SECTION, Vector, both_ways, chip_in_one_piece, cross, cuboid, dot,
+    for_all_directions, gradient_error_by_region, integrals_by_region, join, length, moved, part, ratio,
+    separate, shells, stacked, stacked_smoothly, tie, tilted, unit, without,
 };
 
 /// Error of exactly representable solutions: precision of the direct solver with margin.
@@ -261,30 +262,6 @@ fn assert_interface(exact: &impl Exact, [a, b]: [usize; 2], x: Vector, n: Vector
 
 // Fields that the elements contain.
 
-/// Coordinates with the axes `t₁`, `t₂` and `n`, of which the last one is the normal of an interface through the origin.
-#[derive(Debug, Clone, Copy)]
-struct Frame {
-    origin: Vector,
-    axes: [Vector; 3],
-}
-
-impl Frame {
-    /// The interface contains `origin` and the directions `a` and `b`; its normal is that of `a × b`.
-    fn new(origin: Vector, a: Vector, b: Vector) -> Self {
-        let (t, n) = (unit(a), unit(cross(a, b)));
-        Self { origin, axes: [t, cross(n, t), n] }
-    }
-
-    fn local(&self, x: Vector) -> Vector {
-        let from_origin = std::array::from_fn(|i| x[i] - self.origin[i]);
-        self.axes.map(|axis| dot(axis, from_origin))
-    }
-
-    fn global(&self, v: Vector) -> Vector {
-        std::array::from_fn(|i| (0..3).map(|a| v[a] * self.axes[a][i]).sum())
-    }
-}
-
 /// Two materials that meet at the plane `s = 0` of a [`Frame`] with the coordinates `ξ`, `η` and `s`. For a temperature `U(ξ, η)` on the lower side of the plane and a
 /// flux `q(ξ, η)` through it from below,
 ///
@@ -373,27 +350,6 @@ impl Exact for Layered {
         let side = Self::side(part);
         -2.0 * self.conductivities[side] * (self.u[3] + self.u[5] + self.c[side])
     }
-}
-
-/// Cross-section and heights of both parts of a [`stacked`] body in m.
-const SECTION: [f64; 2] = [0.06, 0.05];
-const HEIGHTS: [f64; 2] = [0.025, 0.03];
-
-/// An interface that is not perpendicular to the sides of the body, in a body whose faces are not parallel to any axis.
-fn tilted() -> (Affine, Frame) {
-    let place = Affine { shift: [0.1, -0.2, 0.3], ..Affine::tilt([0.3, -0.2], [0.5, 0.7]) };
-    let [a, b] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].map(|v| place.direction(v));
-    (place, Frame::new(place.shift, a, b))
-}
-
-/// Both choices of the dependent side for the surfaces `a` and `b`, as the tie `tie`.
-fn both_ways(a: &str, b: &str) -> [TiedSurfaces; 2] {
-    [tie("tie", a, b), tie("tie", b, a)]
-}
-
-/// Cells of the lower and the upper part for a tie of `m` by `n` cells of the same area.
-fn ratio(m: usize, n: usize) -> [[usize; 3]; 2] {
-    [[m, m, m.div_ceil(4)], [n, n, n.div_ceil(4)]]
 }
 
 #[test]
@@ -616,21 +572,6 @@ fn a_tie_closes_a_uniform_gap() {
 
 // Several ties that meet.
 
-/// Applies each choice of the dependent sides, and both orders of the ties.
-fn for_all_directions(pairs: &[[&str; 2]], mut check: impl FnMut(&[TiedSurfaces], &str)) {
-    for choice in 0..1 << pairs.len() {
-        let directed = pairs.iter().enumerate().map(|(i, &[a, b])| match choice >> i & 1 {
-            0 => tie(&format!("tie_{i}"), a, b),
-            _ => tie(&format!("tie_{i}"), b, a),
-        });
-        let mut ties: Vec<_> = directed.collect();
-        for order in ["in order", "reversed"] {
-            check(&ties, &format!("directions {choice:b} {order}"));
-            ties.reverse();
-        }
-    }
-}
-
 /// Three parts that meet at one edge, with a tie between each two: `a` lies below the plane x = 30 mm, and above it `b` and `c` meet at y = 20 mm. Their field is that
 /// of [`Layered`] with this plane. Above it, one smooth field continues through `b` and `c`, so that the plane between them also carries a flux that
 /// quadratic elements contain.
@@ -848,44 +789,8 @@ fn merged_chip(degree: Degree, n: usize) -> Mesh {
     };
     let z: Vec<_> = planes(0.018, 9).iter().map(|z| z - 0.01).collect();
     let data = grid(degree, [&planes(0.06, 30), &planes(0.05, 25), &z]);
-    // Without the cells beside the chip.
-    let centre = |e: usize| -> Vector {
-        std::array::from_fn(|d| {
-            data.elements.nodes(e)[..4].iter().map(|&n| data.nodes[n][d]).sum::<f64>() / 4.0
-        })
-    };
-    let kept = |e: &usize| {
-        let [x, y, z] = centre(*e);
-        z < 0.0 || ((x - 0.032).abs() < 0.012 && (y - 0.025).abs() < 0.009)
-    };
-    let all: Vec<_> = (0..data.elements.len()).filter(kept).collect();
-    let (chip, plate): (Vec<_>, Vec<_>) = all.into_iter().partition(|&e| centre(e)[2] > 0.0);
-    let (count, chips) = (plate.len(), chip.len());
-    let mut nodes = Vec::new();
-    let mut index = BTreeMap::new();
-    let mut own = |n: usize| {
-        *index.entry(n).or_insert_with(|| {
-            nodes.push(data.nodes[n]);
-            nodes.len() - 1
-        })
-    };
-    let order: Vec<_> = plate.into_iter().chain(chip).collect();
-    let elements = match &data.elements {
-        Elements::Tet4(all) => Elements::Tet4(order.iter().map(|&e| all[e].map(&mut own)).collect()),
-        Elements::Tet10(all) => Elements::Tet10(order.iter().map(|&e| all[e].map(&mut own)).collect()),
-    };
-    let mut mesh = MeshData {
-        node_tags: (1..=nodes.len() as u64).collect(),
-        nodes,
-        elements,
-        element_tags: (1..=(count + chips) as u64).collect(),
-        regions: vec![
-            ("plate".into(), (0..count).collect()),
-            ("chip".into(), (count..count + chips).collect()),
-        ],
-        surfaces: Vec::new(),
-        node_sets: Vec::new(),
-    };
+    let is_beside = |[x, y, z]: Vector| z > 0.0 && ((x - 0.032).abs() > 0.012 || (y - 0.025).abs() > 0.009);
+    let mut mesh = divide(without(&data, is_beside), ["plate", "chip"], "contact", |x| x[2] > 0.0);
     validation::meshes::add_faces(&mut mesh, "plate_z0", |x| x[2] == -0.01);
     Mesh::new(mesh).expect("valid mesh")
 }
@@ -963,42 +868,52 @@ fn matching(degree: Degree, cells: usize, held: bool, ties: Option<&TiedSurfaces
     (elements.flat_map(|&e| mesh.elements().nodes(e)).map(|&n| found.values[n]).collect(), work)
 }
 
-/// With linear elements, a tie between matching meshes gives the solution of the mesh in one piece: the jump is a linear combination of the shape functions of the vertices, and there is one
-/// multiplier for each vertex. The matrix `∫ λ_i N_j dA` of both is regular, so that the jump is zero at every vertex. At an edge with prescribed
-/// temperatures, the jump is zero anyway, and the other vertices keep their multipliers.
+/// A tie between matching meshes gives the solution of the mesh in one piece: the jump is a linear combination of the shape functions of the nodes at the interface, and there is one condition for each of them.
+/// At an edge with prescribed temperatures, the jump is zero anyway, and the other nodes keep their conditions.
 #[test]
-fn matching_linear_meshes_are_joined_exactly() {
-    for held in [false, true] {
-        let (expected, _) = matching(Degree::Linear, 4, held, None);
+fn matching_meshes_are_joined_exactly() {
+    for (degree, held) in DEGREES.into_iter().flat_map(|degree| [(degree, false), (degree, true)]) {
+        let (expected, _) = matching(degree, 4, held, None);
         let highest = expected.iter().copied().fold(0.0, f64::max);
         for ties in both_ways("lower_joint", "upper_joint") {
-            let (found, _) = matching(Degree::Linear, 4, held, Some(&ties));
+            let (found, _) = matching(degree, 4, held, Some(&ties));
             assert_eq!(found.len(), expected.len());
             let error = found.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
             let error = error / (highest - 300.0);
-            assert!(error <= SOLVER_PRECISION, "{} depends, held: {held}: {error:e}", ties.dependent);
+            let case = format!("{degree:?}, {} depends, held: {held}", ties.dependent);
+            println!("{case}: {error:.1e}");
+            assert!(error <= SOLVER_PRECISION, "{case}: {error:e}");
         }
     }
 }
 
-/// With quadratic elements, this is **not** so, and need not be: the jump has one degree of freedom for each vertex and each edge of the interface, but there are only multipliers for the vertices. The
-/// solutions agree only if the flux is a multiplier, as in [`Layered`].
-///
-/// The continuous temperatures are still among those that the tie admits. The solution minimizes the potential `a(T, T) / 2 - ∫ Q T dV`, whose minimum is `-W / 2` with the work
-/// `W = ∫ Q (T - 300 K) dV`. A larger space lowers it, so a tie can only increase W. The increase is `a(d, d)` with the difference d of the solutions. The
-/// gradient of d has the order 2 like the errors of both solutions, so the increase has the order 4. All sides are insulated except one end, which keeps the temperature smooth enough for this.
+/// The same for a chip that covers only a part of the plate, whose whole upper face is tied. The edges beside the chip have no condition and must not disturb those at its rim.
 #[test]
-fn matching_quadratic_meshes_are_joined_up_to_their_error() {
-    let cells = [2, 4, 6];
-    let single = cells.map(|n| matching(Degree::Quadratic, n, false, None).1);
-    for ties in both_ways("lower_joint", "upper_joint") {
-        let increase: Vec<_> = (0..cells.len())
-            .map(|i| matching(Degree::Quadratic, cells[i], false, Some(&ties)).1 / single[i] - 1.0)
-            .collect();
-        let found = orders(&increase, &cells);
-        println!("{} depends: increase {}, orders {found:.2?}", ties.dependent, short(&increase));
-        assert!(increase.iter().all(|&by| by > 0.0), "{} depends: {increase:?}", ties.dependent);
-        assert!(found[1] >= 4.0 - 0.15, "{} depends: orders {found:?}", ties.dependent);
+fn a_chip_on_matching_faces_is_joined_exactly() {
+    for degree in DEGREES {
+        let data = chip_in_one_piece(degree);
+        let rises = |mesh: &Mesh, base: &str| {
+            let model = ConductionModel {
+                conductivities: named([("plate", isotropic(20.0)), ("chip", isotropic(120.0))]),
+                prescribed: [base.to_owned()].into(),
+                ..Default::default()
+            };
+            let loads = ThermalLoads {
+                temperatures: named([(base, Value::Uniform(300.0))]),
+                sources: named([("chip", Value::Uniform(1e7))]),
+                ..Default::default()
+            };
+            let found = solve(mesh, &model, &loads).values;
+            let elements = mesh.regions().iter().flat_map(|region| region.elements());
+            elements.flat_map(|&e| mesh.elements().nodes(e)).map(|&n| found[n] - 300.0).collect::<Vec<_>>()
+        };
+        let expected = rises(&Mesh::new(data.clone()).expect("valid mesh"), "base");
+        let highest = expected.iter().copied().fold(0.0, f64::max);
+        for ties in both_ways("plate_top", "chip_top") {
+            let found = rises(&tied(separate(&data), std::slice::from_ref(&ties)), "plate_base");
+            let error = found.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) / highest;
+            assert!(error <= SOLVER_PRECISION, "{degree:?}, {} depends: {error:e}", ties.dependent);
+        }
     }
 }
 
@@ -2079,6 +1994,59 @@ fn gaps_over_part_of_a_surface_close_without_distortion() {
     }
 }
 
+/// A wavy plate `z = A sin(2π x / 6 mm + 0.5) cos(2π y / 6 mm)` under chips of many places and heights A, with quadratic elements whose nodes lie on the wave. Both surfaces describe it within a few micrometres, so the nodes have to
+/// move by distances of this size only. That holds for vertices of the plate too that a chip hardly covers.
+#[test]
+fn wavy_surfaces_close_without_distortion() {
+    const SIZE: f64 = 0.006;
+    let step = |i: usize, k: usize| (i as f64 * [0.618_034, 0.754_878, 0.569_840][k]).fract();
+    let mut refused = Vec::new();
+    for i in 1..=60 {
+        let height = 4e-4 * step(i, 0);
+        let low = [0, 1].map(|k| 2e-3 * step(i, 1 + k));
+        let n = 4 + i % 4;
+        let plate = cuboid(Degree::Quadratic, "plate", [0.0, 0.0, -0.002], [SIZE, SIZE, 0.0], [n, n, 1]);
+        let high = [low[0] + 0.0035, low[1] + 0.0035, 0.002];
+        let chip = cuboid(Degree::Quadratic, "chip", [low[0], low[1], 0.0], high, [5, 5, 1]);
+        let wave = |[x, y, z]: Vector| {
+            let [a, b] = [x, y].map(|v| 2.0 * PI * v / SIZE);
+            [x, y, z + height * (a + 0.5).sin() * b.cos()]
+        };
+        let data = moved(join([plate, chip]), wave);
+        for ties in both_ways("plate_z1", "chip_z0") {
+            match Mesh::with_ties(data.clone(), std::slice::from_ref(&ties)) {
+                Ok(_) | Err(MeshError::TieTooCoarse(_)) => {}
+                Err(error) => refused.push(format!("{n} cells, chip {i}, {}: {error}", ties.dependent)),
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{} of 120 refused: {refused:#?}", refused.len());
+}
+
+/// Two shells with a lid across both. The tie between the shells moves nodes along the radius, which leaves no gap to the flat lid. So the order of the ties does not matter.
+#[test]
+fn a_lid_across_a_curved_tie_may_come_last() {
+    let degree = Degree::Quadratic;
+    {
+        let shells = shells(degree, [0.01, 0.02, 0.03], 0.01, [[2, 5, 2], [2, 7, 2]]);
+        let lid =
+            moved(hollow_cylinder(degree, [0.01, 0.03], 0.005, [5, 9, 1]), |[x, y, z]| [x, y, z + 0.01]);
+        let mut data = join([shells, part(lid, "lid")]);
+        add_union(&mut data, "ends", &["inside_top", "outside_top"]);
+        for lid in both_ways("ends", "lid_bottom") {
+            let mut ties = vec![
+                tie("shells", "inside_outer", "outside_inner"),
+                TiedSurfaces { name: "lid".into(), ..lid },
+            ];
+            for order in ["lid last", "lid first"] {
+                let error = Mesh::with_ties(data.clone(), &ties).err();
+                assert_eq!(error, None, "{degree:?}, {}, {order}", ties[0].dependent);
+                ties.reverse();
+            }
+        }
+    }
+}
+
 /// A rib as in [`a_rib_thinner_than_the_faces_is_not_guessed`], but only 20 mm long, with its heat at the far end. The plate depends on it, and its vertices beside the pad stand for the rib. The calculation cannot know where
 /// heat will enter, but the result shows that both sides differ. With the body as the dependent side, they agree much better.
 #[test]
@@ -2353,6 +2321,30 @@ fn a_curved_face_around_a_quarter_is_covered() {
     let covered = mesh.ties()[0].covered_area() / (0.02 * FRAC_PI_2 * 0.02);
     println!("covered {covered:.4}, gap {:.1e} m", mesh.ties()[0].largest_gap());
     assert!((covered - 1.0).abs() < 0.01, "{covered}");
+}
+
+/// Edges of a square face that bow in turn up and down by `a`. `∫ λ_i 4 λ_j λ_k dA` is `2 A / 15` if the vertex i belongs to the edge, else `A / 15`, so the sum over both edges at each corner vanishes: no linear function notices
+/// the gap. It has to be closed all the same, or a rotation would cause stress.
+#[test]
+fn edges_that_bow_in_turn_are_straightened() {
+    for bow in [1e-7, 1e-4] {
+        let lower = part(grid(Degree::Quadratic, [&[0.0, 0.01], &[0.0, 0.01], &[-0.01, 0.0]]), "lower");
+        let upper = part(grid(Degree::Quadratic, [&[0.0, 0.01], &[0.0, 0.01], &[0.0, 0.01]]), "upper");
+        let is_middle = |x: f64| (x - 0.005).abs() < 1e-9;
+        let upper = moved(upper, |[x, y, z]| {
+            let shift = match (z.abs() < 1e-9, is_middle(x), is_middle(y)) {
+                (true, true, false) => bow,
+                (true, false, true) => -bow,
+                _ => 0.0,
+            };
+            [x, y, z + shift]
+        });
+        let mesh = tied(join([lower, upper]), &[tie("glue", "upper_z0", "lower_z1")]);
+        let surface = mesh.surface("upper_z0").expect("surface");
+        let nodes = surface.facets().iter().flat_map(|facet| mesh.face_nodes(facet.face));
+        let highest = nodes.map(|node| mesh.nodes()[node][2].abs()).fold(0.0, f64::max);
+        assert!(highest < 1e-15, "{bow}: {highest:e} m");
+    }
 }
 
 /// A block that lies flat on a plate for the first half and then rises. Faces at the kink are partly close, and must not stay open without a question.
@@ -2642,6 +2634,58 @@ fn jumps_at_a_tie_conserve_heat() {
     }
 }
 
+/// Heat enters a plate of 20 x 10 mm at one end and leaves through a chip of 1 mm that conducts worse, whose other end has 300 K. Only the chip depends and has the prescribed temperature, so the heat has to pass the tie right next to it. Conditions at the vertices alone would force it
+/// through the chip farther away: the plate became 43 % and 19 % too warm on these meshes.
+///
+/// The expected rise comes from a mesh in one piece whose cells become smaller towards the end of the joint, where the flux is singular. With half as many cells, it changes by less than 1 %. The meshes here are as coarse there as elsewhere, hence the limit.
+#[test]
+fn heat_leaves_next_to_a_prescribed_side() {
+    const SIZE: [f64; 2] = [0.02, 0.01];
+    let rise = |mesh: &Mesh, [inlet, outlet]: [&str; 2]| {
+        let model = ConductionModel {
+            conductivities: named([("plate", isotropic(10.0)), ("chip", isotropic(3.0))]),
+            prescribed: [outlet.to_owned()].into(),
+            ..Default::default()
+        };
+        let loads = ThermalLoads {
+            temperatures: named([(outlet, Value::Uniform(300.0))]),
+            fluxes: named([(inlet, Value::Uniform(1e4))]),
+            ..Default::default()
+        };
+        let found = solve(mesh, &model, &loads);
+        let at_inlet = mesh.nodes().iter().zip(&found.values).filter(|(x, _)| x[0] == 0.0 && x[2] < 0.0);
+        let rises: Vec<_> = at_inlet.map(|(_, value)| value - 300.0).collect();
+        rises.iter().sum::<f64>() / rises.len() as f64
+    };
+    let in_one_piece = |cells: usize| {
+        // Planes from 0 to `length`, closer to each other near `length`.
+        let towards = |length: f64, n: usize| {
+            graded(length, n, 200.0).iter().rev().map(|x| length - x).collect::<Vec<_>>()
+        };
+        let x = towards(SIZE[0], 2 * cells);
+        let below = towards(SIZE[1], cells).into_iter().map(|z| z - SIZE[1]);
+        let above = graded(0.001, cells, 50.0).into_iter().skip(1);
+        let z: Vec<_> = below.chain(above).collect();
+        let data = grid(Degree::Quadratic, [&x, &[0.0, 0.01], &z]);
+        let mut data = divide(data, ["plate", "chip"], "joint", |x| x[2] > 0.0);
+        add_part(&mut data, "x0", "inlet", |x| x[2] < 0.0);
+        add_part(&mut data, "x1", "outlet", |x| x[2] > 0.0);
+        rise(&Mesh::new(data).expect("valid mesh"), ["inlet", "outlet"])
+    };
+    let (coarse, expected) = (in_one_piece(8), in_one_piece(16));
+    println!("In one piece {coarse} and {expected} K");
+    assert!((coarse / expected - 1.0).abs() < 0.01, "{coarse} and {expected} K");
+    for [n, m] in [[6, 4], [12, 8]] {
+        let plate =
+            cuboid(Degree::Quadratic, "plate", [0.0, 0.0, -SIZE[1]], [SIZE[0], 0.01, 0.0], [n, n / 2, n / 2]);
+        let chip = cuboid(Degree::Quadratic, "chip", [0.0; 3], [SIZE[0], 0.01, 0.001], [m, m / 2, 1]);
+        let mesh = tied(join([plate, chip]), &[tie("tie", "chip_z0", "plate_z1")]);
+        let found = rise(&mesh, ["plate_x0", "chip_x1"]);
+        println!("{n} and {m} cells: {found} K, {:+.3}", found / expected - 1.0);
+        assert!((found / expected - 1.0).abs() < 0.15, "{n} and {m} cells: {found} K, expected {expected} K");
+    }
+}
+
 /// Mistakes in the choice of surfaces are named, not hidden by a message about coincident nodes, and nothing is tied twice or left open without an error.
 #[test]
 fn unsuitable_surfaces_are_refused() {
@@ -2695,8 +2739,8 @@ fn unsuitable_surfaces_are_refused() {
             assert!(!matches!(error, MeshError::CoincidentNodes { .. }), "{error}");
         }
     }
-    // One vertex in the middle of 72 x 72 quadratic cells.
-    let data = stacked(Degree::Quadratic, [0.02; 2], [0.01; 2], [[72, 72, 1], [2, 2, 1]], &Affine::IDENTITY);
+    // One vertex in the middle of 52 x 52 quadratic cells. Its own faces cover three quarters of the 105 x 105 nodes, and the edges around it depend on the others.
+    let data = stacked(Degree::Quadratic, [0.02; 2], [0.01; 2], [[52, 52, 1], [2, 2, 1]], &Affine::IDENTITY);
     let error = Mesh::with_ties(data, &[tie("t", "upper_z0", "lower_z1")]).expect_err("too uneven");
-    assert!(matches!(error, MeshError::TieTooUneven { nodes, .. } if nodes > 10_000), "{error}");
+    assert!(matches!(error, MeshError::TieTooUneven { nodes, .. } if nodes > 11_000), "{error}");
 }
