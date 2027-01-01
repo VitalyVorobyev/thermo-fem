@@ -3,6 +3,7 @@
 [Introduction](introduction.md)
 [Capabilities](capabilities.md)
 [Solving a problem](usage.md)
+[Embedding the library](embedding.md)
 
 # Theory
 

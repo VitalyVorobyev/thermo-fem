@@ -178,6 +178,9 @@ impl<'a> TransientConduction<'a> {
     /// J/(m³ K) of every region.
     ///
     /// Unlike in a steady problem, nothing has to hold the temperature of a part.
+    ///
+    /// # Errors
+    /// If a name is not in the mesh, a region has no conductivity or heat capacity, or a value is not valid.
     pub fn new(
         mesh: &'a Mesh,
         model: &ConductionModel,

@@ -347,6 +347,9 @@ impl<'a> Elastostatics<'a> {
     ///
     /// Use [`SparseCholesky`](crate::linsolve::SparseCholesky) as the solver. Conjugate gradients, which [`Automatic`](crate::linsolve::Automatic) chooses for large
     /// models, need far too many iterations for thin parts.
+    ///
+    /// # Errors
+    /// If a name is not in the mesh, a region has no elasticity, a value is not valid, the supports leave a part free to move, or the matrix cannot be factorized.
     pub fn new(
         mesh: &'a Mesh,
         model: &ElasticModel,
@@ -459,6 +462,9 @@ impl<'a> Elastostatics<'a> {
     }
 
     /// Solves one load case.
+    ///
+    /// # Errors
+    /// If a name does not belong to the model or the mesh, a value is not finite, a region lacks a property that the load needs, or the solution is not accurate.
     pub fn solve(&self, loads: &ElasticLoads<'_>) -> Result<Displacement, ElasticError> {
         let (Load { shared, cells }, mut forces) = self.load(loads)?;
         let mut load = self.to_unknowns(&shared);
@@ -506,6 +512,9 @@ impl<'a> Elastostatics<'a> {
     /// of the same load case. The only distinct value of a Tet4 element, which belongs to its mean temperature, is repeated.
     ///
     /// Without a temperature, nothing expands. After a load case with one, this would count the thermal strain as stress.
+    ///
+    /// # Errors
+    /// If the displacement or the temperature does not fit the mesh or is not finite, or a region has no expansion although there is a temperature.
     pub fn stresses(
         &self,
         displacement: &Displacement,

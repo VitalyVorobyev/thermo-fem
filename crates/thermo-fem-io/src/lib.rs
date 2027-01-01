@@ -1,4 +1,11 @@
-//! File formats for `thermo-fem`: meshes, problem definitions and results.
+//! File formats for [`thermo_fem`]: meshes, problem definitions and results.
+//!
+//! - [`read_msh`] reads meshes of Gmsh.
+//! - [`read_problem`] reads a problem file, whose format is described there. [`Problem::prepare_mesh`] makes the mesh ready for it.
+//! - [`write_vtu`] and [`write_collection`] write results for ParaView, [`NodalWriter`] and [`read_nodal`] handle [nodal results as CSV](NodalRecord), and [`Report`] is the summary that the
+//!   command-line program writes.
+//!
+//! The [book](https://vitalyvorobyev.github.io/thermo-fem/embedding.html) has complete examples.
 
 mod mechanical;
 mod msh;

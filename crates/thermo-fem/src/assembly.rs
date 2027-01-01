@@ -220,6 +220,9 @@ impl SymmetricMatrix {
     ///
     /// After an error the matrix holds an unspecified part of the contributions.
     ///
+    /// # Errors
+    /// That of `local` for the first group that fails.
+    ///
     /// # Panics
     /// If two indices of a group are not a pair of the pattern.
     pub fn add<const N: usize, E: Send>(

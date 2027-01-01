@@ -1,109 +1,4 @@
-//! Problem files: which mesh, materials, boundary conditions and load cases to solve.
-//!
-//! ```toml
-//! format = 1
-//! mesh = "block.msh"              # relative to this file
-//! unused = ["edge"]               # names in the mesh that have no role here
-//!
-//! [materials.aluminium]
-//! conductivity = 167.0            # W/(m K)
-//!
-//! [materials.board]
-//! conductivity = [20.0, 5.0, 0.4] # along the three material axes
-//!
-//! [regions]
-//! housing = { material = "aluminium" }
-//! # The material axes 1, 2 and 3 as vectors in global coordinates.
-//! board = { material = "board", axes = [[0.8, 0.6, 0.0], [-0.6, 0.8, 0.0], [0.0, 0.0, 1.0]] }
-//!
-//! [convection]                    # film coefficients in W/(m² K), the same for all cases
-//! sink = 2500.0
-//!
-//! [radiation]                     # emissivities, the same for all cases
-//! cover = 0.9
-//!
-//! [conductance]                   # of joints between parts in W/(m² K), the same for all cases
-//! joint = 5000.0
-//!
-//! [cases.operation]
-//! ambient = { sink = "15 °C" }    # a plain number is in K
-//! surroundings = { cover = "20 °C" } # what the surface radiates to
-//! temperature = { base = 293.15 }
-//! flux = { cover = 100.0 }        # W/m² into the body
-//! source = { board = 6e5 }        # W/m³
-//! ```
-//!
-//! A transient problem has a section for the time axis and heat capacities, and its loads may be lists of pairs of time
-//! and value, linear in between. Two pairs with the same time make a jump:
-//!
-//! ```toml
-//! [transient]
-//! initial = "20 °C"
-//! output_times = [60.0, 600.0]    # s; the calculation ends at the last one
-//! tolerance = 0.01                # K, for the error of one time step
-//!
-//! [materials.aluminium]
-//! conductivity = 167.0
-//! density = 2700.0                # kg/m³
-//! specific_heat = 900.0           # J/(kg K)
-//!
-//! [cases.warmup]
-//! source = { board = [[0.0, 0.0], [30.0, 6e5], [300.0, 6e5], [300.0, 0.0]] }
-//! ```
-//!
-//! With supports, the problem also has a deformation, in a transient problem at every output time:
-//!
-//! ```toml
-//! stress_free = "20 °C"           # before the first section; regions can have their own
-//!
-//! [materials.aluminium]
-//! conductivity = 167.0
-//! young = 70e9                    # Pa
-//! poisson = 0.33
-//! expansion = 23e-6               # 1/K
-//! density = 2700.0                # kg/m³, only needed for gravity
-//!
-//! [materials.board]
-//! conductivity = [20.0, 5.0, 0.4]
-//! young = [22e9, 19e9, 9e9]       # E1, E2, E3
-//! poisson = { 12 = 0.15, 13 = 0.4, 23 = 0.38 } # ν_ij is the contraction along j under stress along i
-//! shear = { 12 = 4e9, 13 = 2.5e9, 23 = 2.2e9 }
-//! expansion = [14e-6, 17e-6, 45e-6]
-//!
-//! [supports]                      # surfaces and node sets, the same for all cases
-//! base = "fixed"
-//! side = [[1.0, 0.0, 0.0]]        # held only along these directions
-//!
-//! [cases.operation]
-//! displacement = { base = [0.0, 0.0, 1e-6] } # m, of supports; others stay at zero
-//! pressure = { cover = 1e5 }      # Pa, pushes on the body
-//! traction = { side = [0.0, 1e4, 0.0] } # Pa
-//! force = { tip = [0.0, 0.0, -1.0] } # N on every node of a node set
-//! body_force = { board = [0.0, 0.0, -1e3] } # N/m³
-//! gravity = [0.0, 0.0, -9.81]     # m/s²
-//! ```
-//!
-//! Rubber, silicone and similar materials hardly change their volume. They have an element of their own, for meshes of quadratic
-//! elements, and can be given by their bulk modulus:
-//!
-//! ```toml
-//! [materials.silicone]
-//! conductivity = 0.2
-//! young = 2e6                     # Pa
-//! bulk = 1e9                      # Pa, instead of `poisson`
-//! expansion = 250e-6
-//!
-//! [regions]
-//! bond = { material = "silicone", formulation = "nearly_incompressible" }
-//! ```
-//!
-//! Regions with a Poisson's ratio of 0.49 or more must have a `formulation`, which can also be `"standard"`.
-//!
-//! If no material has a conductivity, there is no temperature, only the deformation by mechanical loads.
-//!
-//! Every case prescribes temperatures for the same names, because all cases share one matrix. Every region,
-//! surface and node set of the mesh is used or listed in `unused`, so that a misspelt name or a forgotten condition
-//! cannot go unnoticed; surfaces without a condition are insulated.
+//! Problem files, see [`read_problem`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -111,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use thermo_fem::elastic::ElasticModel;
 use thermo_fem::material::{Conductivity, Orientation};
-use thermo_fem::mesh::{Facet, Mesh};
+use thermo_fem::mesh::{Facet, Mesh, MeshError};
 use thermo_fem::thermal::{ConductionModel, ThermalLoads, Value};
 
 use crate::mechanical::{
@@ -215,6 +110,9 @@ pub enum ProblemError {
     /// contains the line.
     #[error("{0}")]
     Syntax(String),
+    /// The mesh cannot be split at the joints.
+    #[error("conductance: {0}")]
+    Split(MeshError),
     /// The file has another format version.
     #[error("format {0} is not supported, only format 1")]
     Format(i64),
@@ -376,7 +274,118 @@ enum NumberCourse {
     Table(Vec<Vec<f64>>),
 }
 
-/// Reads a problem file.
+/// Reads a problem file: which mesh, materials, boundary conditions and load cases to solve. Continue with [`Problem::prepare_mesh`].
+///
+/// # Format
+/// The file is written in [TOML](https://toml.io):
+///
+/// ```toml
+/// format = 1
+/// mesh = "block.msh"              # relative to this file
+/// unused = ["edge"]               # names in the mesh that have no role here
+///
+/// [materials.aluminium]
+/// conductivity = 167.0            # W/(m K)
+///
+/// [materials.board]
+/// conductivity = [20.0, 5.0, 0.4] # along the three material axes
+///
+/// [regions]
+/// housing = { material = "aluminium" }
+/// # The material axes 1, 2 and 3 as vectors in global coordinates.
+/// board = { material = "board", axes = [[0.8, 0.6, 0.0], [-0.6, 0.8, 0.0], [0.0, 0.0, 1.0]] }
+///
+/// [convection]                    # film coefficients in W/(m² K), the same for all cases
+/// sink = 2500.0
+///
+/// [radiation]                     # emissivities, the same for all cases
+/// cover = 0.9
+///
+/// [conductance]                   # of joints between parts in W/(m² K), the same for all cases
+/// joint = 5000.0
+///
+/// [cases.operation]
+/// ambient = { sink = "15 °C" }    # a plain number is in K
+/// surroundings = { cover = "20 °C" } # what the surface radiates to
+/// temperature = { base = 293.15 }
+/// flux = { cover = 100.0 }        # W/m² into the body
+/// source = { board = 6e5 }        # W/m³
+/// ```
+///
+/// A transient problem has a section for the time axis and heat capacities, and its loads may be lists of pairs of time
+/// and value, linear in between. Two pairs with the same time make a jump:
+///
+/// ```toml
+/// [transient]
+/// initial = "20 °C"
+/// output_times = [60.0, 600.0]    # s; the calculation ends at the last one
+/// tolerance = 0.01                # K, for the error of one time step
+///
+/// [materials.aluminium]
+/// conductivity = 167.0
+/// density = 2700.0                # kg/m³
+/// specific_heat = 900.0           # J/(kg K)
+///
+/// [cases.warmup]
+/// source = { board = [[0.0, 0.0], [30.0, 6e5], [300.0, 6e5], [300.0, 0.0]] }
+/// ```
+///
+/// With supports, the problem also has a deformation, in a transient problem at every output time:
+///
+/// ```toml
+/// stress_free = "20 °C"           # before the first section; regions can have their own
+///
+/// [materials.aluminium]
+/// conductivity = 167.0
+/// young = 70e9                    # Pa
+/// poisson = 0.33
+/// expansion = 23e-6               # 1/K
+/// density = 2700.0                # kg/m³, only needed for gravity
+///
+/// [materials.board]
+/// conductivity = [20.0, 5.0, 0.4]
+/// young = [22e9, 19e9, 9e9]       # E1, E2, E3
+/// poisson = { 12 = 0.15, 13 = 0.4, 23 = 0.38 } # ν_ij is the contraction along j under stress along i
+/// shear = { 12 = 4e9, 13 = 2.5e9, 23 = 2.2e9 }
+/// expansion = [14e-6, 17e-6, 45e-6]
+///
+/// [supports]                      # surfaces and node sets, the same for all cases
+/// base = "fixed"
+/// side = [[1.0, 0.0, 0.0]]        # held only along these directions
+///
+/// [cases.operation]
+/// displacement = { base = [0.0, 0.0, 1e-6] } # m, of supports; others stay at zero
+/// pressure = { cover = 1e5 }      # Pa, pushes on the body
+/// traction = { side = [0.0, 1e4, 0.0] } # Pa
+/// force = { tip = [0.0, 0.0, -1.0] } # N on every node of a node set
+/// body_force = { board = [0.0, 0.0, -1e3] } # N/m³
+/// gravity = [0.0, 0.0, -9.81]     # m/s²
+/// ```
+///
+/// Rubber, silicone and similar materials hardly change their volume. They have an element of their own, for meshes of quadratic
+/// elements, and can be given by their bulk modulus:
+///
+/// ```toml
+/// [materials.silicone]
+/// conductivity = 0.2
+/// young = 2e6                     # Pa
+/// bulk = 1e9                      # Pa, instead of `poisson`
+/// expansion = 250e-6
+///
+/// [regions]
+/// bond = { material = "silicone", formulation = "nearly_incompressible" }
+/// ```
+///
+/// Regions with a Poisson's ratio of 0.49 or more must have a `formulation`, which can also be `"standard"`.
+///
+/// If no material has a conductivity, there is no temperature, only the deformation by mechanical loads.
+///
+/// Every case prescribes temperatures for the same names, because all cases share one matrix. Every region,
+/// surface and node set of the mesh is used or listed in `unused`, so that a misspelt name or a forgotten condition
+/// cannot go unnoticed; surfaces without a condition are insulated.
+///
+/// # Errors
+/// If the file cannot be read, or is not valid. The message names the entry.
 pub fn read_problem(path: impl AsRef<Path>) -> Result<Problem, ProblemError> {
     let path = path.as_ref();
     let text =
@@ -388,7 +397,10 @@ pub fn read_problem(path: impl AsRef<Path>) -> Result<Problem, ProblemError> {
     Ok(problem)
 }
 
-/// Parses the text of a problem file. The path of the mesh is returned as written.
+/// Parses the text of a problem file as [`read_problem`] does. The path of the mesh is returned as written.
+///
+/// # Errors
+/// If the text is not valid. The message names the entry.
 pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
     let syntax = |error: toml::de::Error| ProblemError::Syntax(error.to_string().trim_end().into());
     let version: Version = toml::from_str(text).map_err(syntax)?;
@@ -548,9 +560,20 @@ impl Problem {
         !self.model.conductivities.is_empty()
     }
 
-    /// Checks that the names in the problem and in the mesh are the same, except for those in
-    /// [`unused`](Self::unused).
-    pub fn check_names(&self, mesh: &Mesh) -> Result<(), ProblemError> {
+    /// Checks that the mesh belongs to the problem, and [splits](Mesh::split) it at the joints with a conductance. Solve with the mesh returned.
+    ///
+    /// # Errors
+    /// If a name occurs only in the problem or only in the mesh, except for those in [`unused`](Self::unused), or if a joint does not lie between two regions.
+    pub fn prepare_mesh(&self, mesh: Mesh) -> Result<Mesh, ProblemError> {
+        self.check_names(&mesh)?;
+        let joints: Vec<_> = self.model.conductances.keys().map(String::as_str).collect();
+        if joints.is_empty() {
+            return Ok(mesh);
+        }
+        mesh.split(&joints).map_err(ProblemError::Split)
+    }
+
+    fn check_names(&self, mesh: &Mesh) -> Result<(), ProblemError> {
         let elastic = self.elastic.iter().flat_map(|model| model.elasticities.keys());
         let regions: BTreeSet<&String> = self.model.conductivities.keys().chain(elastic).collect();
         if let Some(name) = regions.iter().find(|name| mesh.region(name).is_none()) {

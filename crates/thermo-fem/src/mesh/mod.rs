@@ -192,6 +192,9 @@ pub struct Mesh {
 
 impl Mesh {
     /// Checks the data and builds the mesh. The checks are listed in [`MeshError`].
+    ///
+    /// # Errors
+    /// The first check that fails.
     pub fn new(data: MeshData) -> Result<Self, MeshError> {
         validate::build(data)
     }
@@ -206,6 +209,9 @@ impl Mesh {
     ///
     /// Give surfaces that adjoin each other in one call. One after the other gives the same mesh, but a surface that is too small to
     /// open without its neighbour is refused.
+    ///
+    /// # Errors
+    /// If a surface is unknown or not inside the body, or its sides stay connected everywhere.
     pub fn split(&self, surfaces: &[&str]) -> Result<Self, MeshError> {
         split::split(self, surfaces)
     }

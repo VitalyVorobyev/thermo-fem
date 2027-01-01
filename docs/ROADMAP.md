@@ -113,7 +113,8 @@ Nested dissection ordering, preconditioned CG for conduction, benchmarks, exampl
       214k. *2.29 GB, and 1.46 GB for 217k*
 - [x] Repeated right-hand sides reuse the factorization. *One factorization for all load cases and equal time steps; 0.11 s per
       further load against 5 s for the first*
-- [ ] API review findings resolved; crates ready to publish (publishing itself needs the owner)
+- [x] API review findings resolved; crates ready to publish (publishing itself needs the owner). *`just package` builds all three
+      from their packed form; CI also with Rust 1.90*
 
 ## 8. Multigrid for a million unknowns
 

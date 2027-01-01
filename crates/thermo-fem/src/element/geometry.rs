@@ -39,6 +39,9 @@ pub struct SurfaceMap {
 }
 
 /// Maps a volume element with node coordinates `x` (metres) at reference point `xi`.
+///
+/// # Errors
+/// If the element is flat, inverted or folded at this point.
 pub fn map_volume<E, const N: usize>(x: &[[f64; 3]; N], xi: [f64; 3]) -> Result<VolumeMap<N>, GeometryError>
 where
     E: ReferenceElement<3, N>,

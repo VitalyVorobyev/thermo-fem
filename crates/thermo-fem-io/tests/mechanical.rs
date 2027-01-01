@@ -290,7 +290,7 @@ fn mechanical_names_are_those_of_the_mesh() {
     let check = |from: &str, to: &str, node_set| {
         assert!(from.is_empty() || COLD.matches(from).count() == 1, "{from}");
         let text = if from.is_empty() { COLD.to_owned() } else { COLD.replace(from, to) };
-        read(&text).check_names(&mesh(node_set)).err().map(|e| e.to_string()).unwrap_or_default()
+        read(&text).prepare_mesh(mesh(node_set)).err().map(|e| e.to_string()).unwrap_or_default()
     };
     let force = |name: &str| format!("force = {{ {name} = [0.0, 0.0, 1.0] }}, pressure = {{");
     assert_eq!(check("pressure = {", &force("tip"), "tip"), "");
