@@ -71,7 +71,10 @@ fn the_solver_can_be_chosen() {
     };
     for (case, iterative) in [
         ("two_material_block", "conjugate gradients"),
-        ("bonded_board", "conjugate gradients for temperature, sparse Cholesky for deformation"),
+        (
+            "bonded_board",
+            "conjugate gradients for temperature, conjugate gradients with multigrid for deformation",
+        ),
     ] {
         let (expected, name) = solve(case, "direct");
         assert_eq!(name, "sparse Cholesky");
@@ -82,6 +85,14 @@ fn the_solver_can_be_chosen() {
         for (found, expected) in found.iter().zip(&expected) {
             let [a, b] = [found, expected].map(|row| row.temperature.expect("a temperature"));
             assert!((a - b).abs() <= 1e-9, "{case}: {a} instead of {b} K");
+        }
+        let size = |u: [f64; 3]| u.iter().map(|u| u * u).sum::<f64>().sqrt();
+        let largest = expected.iter().filter_map(|row| row.displacement).map(size).fold(0.0, f64::max);
+        for (found, expected) in found.iter().zip(&expected) {
+            if let (Some(a), Some(b)) = (found.displacement, expected.displacement) {
+                let difference = size(std::array::from_fn(|i| a[i] - b[i]));
+                assert!(difference <= 1e-9 * largest, "{case}: {a:?} instead of {b:?} m");
+            }
         }
     }
 }

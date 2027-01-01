@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use thermo_fem::elastic::Elastostatics;
-use thermo_fem::linsolve::{Automatic, ConjugateGradients, LinearSolver, SparseCholesky};
+use thermo_fem::linsolve::{Automatic, ConjugateGradients, LinearSolver, Multigrid, SparseCholesky};
 use thermo_fem::mesh::Mesh;
 use thermo_fem::recover::{nodal_stress, von_mises};
 use thermo_fem::thermal::{SteadyConduction, ThermalError, TransientConduction, Value};
@@ -25,9 +25,10 @@ stress by temperature and mechanical loads if the problem has supports.
 
   --output <directory>  where to write the results (default: results)
   --csv                 also write nodal.csv with temperature and displacement of every node
-  --solver <name>       how to solve for temperatures: direct, which is best for thin parts, many load cases
-                        and time steps, but needs much memory for large models; iterative; or automatic
-                        (default), which is direct as long as that takes less than 2 GB
+  --solver <name>       how to solve for temperature and displacement: direct, which is best for thin parts,
+                        many load cases and time steps, but needs much memory for large models; iterative;
+                        or automatic (default), which is direct as long as that takes less than 2 GB, or
+                        8 GB for the displacement of models with nearly incompressible regions
   --help, --version
 
 Results: report.json and, for each load case, <case>.vtu if the problem is steady. If it is transient,
@@ -78,8 +79,9 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     };
     let mut output = PathBuf::from("results");
     let mut csv = false;
-    let (automatic, iterative) = (Automatic::default(), ConjugateGradients::default());
-    let mut solver: &dyn LinearSolver = &automatic;
+    let (automatic, for_temperature, for_deformation) =
+        (Automatic::default(), ConjugateGradients::default(), Multigrid::default());
+    let mut solvers = Solvers { of_temperature: &automatic, of_deformation: &automatic };
     while let Some(option) = arguments.next() {
         match option.to_str() {
             Some("--csv") => csv = true,
@@ -88,10 +90,14 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
                 _ => return Err("--output needs a directory".into()),
             },
             Some("--solver") => {
-                solver = match arguments.next().and_then(|name| name.to_str()) {
-                    Some("automatic") => &automatic,
-                    Some("direct") => &SparseCholesky,
-                    Some("iterative") => &iterative,
+                solvers = match arguments.next().and_then(|name| name.to_str()) {
+                    Some("automatic") => Solvers { of_temperature: &automatic, of_deformation: &automatic },
+                    Some("direct") => {
+                        Solvers { of_temperature: &SparseCholesky, of_deformation: &SparseCholesky }
+                    }
+                    Some("iterative") => {
+                        Solvers { of_temperature: &for_temperature, of_deformation: &for_deformation }
+                    }
                     _ => return Err("--solver needs one of automatic, direct and iterative".into()),
                 }
             }
@@ -112,7 +118,12 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     let rows = csv.then(|| nodal_rows(&mesh)).transpose();
     let rows =
         rows.map_err(|error| format!("{}: {error}, or solve without --csv", problem.mesh.display()))?;
-    calculate(&mesh, &problem, solver, &output, rows)
+    calculate(&mesh, &problem, solvers, &output, rows)
+}
+
+struct Solvers<'a> {
+    of_temperature: &'a dyn LinearSolver,
+    of_deformation: &'a dyn LinearSolver,
 }
 
 /// Why a load case ended early.
@@ -167,21 +178,23 @@ fn deform(
 /// Solves all load cases and writes results as soon as they are known. A case that fails keeps the results it has, and does
 /// not stop the others.
 ///
-/// `solver` is used for temperatures. With `rows`, also writes `nodal.csv`.
+/// With `rows`, also writes `nodal.csv`.
 fn calculate(
     mesh: &Mesh,
     problem: &Problem,
-    solver: &dyn LinearSolver,
+    solvers: Solvers<'_>,
     output: &Path,
     rows: Option<Rows<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     let no_access = |error: Box<dyn Error>| format!("cannot write to {}: {error}", output.display());
+    let elastic = problem.elastic.as_ref();
+    let elastic = elastic.map(|model| Elastostatics::new(mesh, model, solvers.of_deformation)).transpose()?;
+    let elastic = elastic.as_ref();
     let open = |of_temperature: Option<&str>| {
-        // Deformation is always solved directly.
-        let direct = problem.elastic.as_ref().map(|_| "sparse Cholesky");
-        let solver = match (of_temperature, direct) {
-            (Some(of_temperature), Some(direct)) if of_temperature != direct => {
-                format!("{of_temperature} for temperature, {direct} for deformation")
+        let of_deformation = elastic.map(Elastostatics::solver_name);
+        let solver = match (of_temperature, of_deformation) {
+            (Some(of_temperature), Some(of_deformation)) if of_temperature != of_deformation => {
+                format!("{of_temperature} for temperature, {of_deformation} for deformation")
             }
             (Some(name), _) | (None, Some(name)) => name.to_owned(),
             (None, None) => String::new(),
@@ -199,15 +212,12 @@ fn calculate(
             Ok(())
         }
     };
-    let elastic = problem.elastic.as_ref();
-    let elastic = elastic.map(|model| Elastostatics::new(mesh, model, &SparseCholesky)).transpose()?;
-    let elastic = elastic.as_ref();
     let mut results;
     match &problem.transient {
         None => {
             let conduction = problem
                 .has_temperature()
-                .then(|| SteadyConduction::new(mesh, &problem.model, solver))
+                .then(|| SteadyConduction::new(mesh, &problem.model, solvers.of_temperature))
                 .transpose()?;
             results = open(conduction.as_ref().map(SteadyConduction::solver_name))?;
             for (name, case) in &problem.cases {
@@ -241,7 +251,12 @@ fn calculate(
             }
         }
         Some(transient) => {
-            let conduction = TransientConduction::new(mesh, &problem.model, &transient.capacities, solver)?;
+            let conduction = TransientConduction::new(
+                mesh,
+                &problem.model,
+                &transient.capacities,
+                solvers.of_temperature,
+            )?;
             results = open(Some(conduction.solver_name()))?;
             for (name, case) in &problem.cases {
                 let initial = Value::Uniform(transient.initial);

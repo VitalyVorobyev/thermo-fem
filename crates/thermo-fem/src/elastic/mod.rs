@@ -114,6 +114,7 @@ pub struct Elastostatics<'a> {
     bubbles: BubbleMap,
     /// For the elements with bubbles of their own, which are not in the matrix.
     eliminated: Vec<Eliminated>,
+    solver_name: &'static str,
     /// Supported nodes and faces.
     held: BTreeMap<usize, HeldNode>,
     /// Matrix of all nodes and faces in the [axes](HeldNode::axes) of their supports, before elimination.
@@ -336,7 +337,7 @@ impl ForceBalance {
 
 impl std::fmt::Debug for Elastostatics<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Elastostatics").finish_non_exhaustive()
+        f.debug_struct("Elastostatics").field("solver", &self.solver_name).finish_non_exhaustive()
     }
 }
 
@@ -450,6 +451,7 @@ impl<'a> Elastostatics<'a> {
         let analysis = solver.analyse(&reduced, &structure)?;
         let factorization = analysis.factorize(reduced)?;
         Ok(Self {
+            solver_name: analysis.name(),
             mesh,
             elasticities,
             densities,
@@ -463,6 +465,11 @@ impl<'a> Elastostatics<'a> {
             elimination,
             factorization,
         })
+    }
+
+    /// [Name](crate::linsolve::Analysis::name) of the linear solver, which may have been chosen for this problem.
+    pub fn solver_name(&self) -> &'static str {
+        self.solver_name
     }
 
     /// Solves one load case.

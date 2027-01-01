@@ -180,6 +180,19 @@ Flat cells are a problem only where a thin part can bend freely. An adhesive lay
 For thin plates, the cause is not the aggregation: with an exact solution for the linear elements, the number of iterations remained in the hundreds. Similar losses for flat elements are published {{#cite brown2022performance}}. Such parts and nearly incompressible ones
 are better solved directly, and their factor is small unless they are large in all directions.
 
+The command-line program (`Automatic` in the library) solves for displacements directly up to a predicted factor of 2 GB, and with multigrid beyond that. Total times for one load on both sides of this limit:
+
+| Model | Unknowns | Direct solver | Multigrid |
+|---|---|---|---|
+| Cube | 105 000 | 2.4 s, 0.9 GB | 0.7 s |
+| Cube | 173 000 | 5.2 s, 1.9 GB | 2.0 s |
+| Plate, 8:8:1 | 214 000 | 6.1 s, 1.5 GB | 2.1 s |
+| Plate, 8:8:1 | 842 000 | 10 GB (predicted) | 3.1 s |
+| Plate, 300:300:1, cells 10:1 | 218 000 | 4.6 s, 0.9 GB | 18 s |
+| Plate, 600:600:1, cells 10:1 | 868 000 | 22 s, 4.5 GB | 87 s |
+
+With cells 30:1, a plate with 218 000 unknowns even took 2400 iterations and 2 minutes. For large plates of flat cells, `--solver direct` is therefore faster if there is enough memory. The direct solver also gives further loads in less time. With nearly incompressible regions, multigrid takes so many iterations that the limit is 8 GB.
+
 With diagonal scaling alone, conjugate gradients needed about 2500 iterations for a plate 8:8:1 with 112 000 unknowns that is held at one end, and multigrid 17.
 
 If a model contains parts of very different size, the displacements of the small ones are less accurate than with the direct solver, because the accepted error is relative to the largest values. With a second cube $10^{-6}$ times as large as the first, its relative error was $2 \cdot 10^{-8}$.

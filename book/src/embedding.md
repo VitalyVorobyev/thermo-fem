@@ -75,7 +75,7 @@ In transient problems, the callback receives every accepted step, and the calcul
 | `SparseCholesky` | Direct. For elastic problems as long as the factor fits into memory, and for conduction with many load cases or time steps |
 | `ConjugateGradients` | Iterative, with little memory. For large steady conduction problems |
 | `Multigrid` | Iterative, for elastic problems with several hundred thousand unknowns or more. Not for thin parts of flat elements that bend freely, nor for nearly incompressible regions |
-| `Automatic` | Direct as long as the factorization needs less than 2 GB, otherwise iterative. For steady conduction of unknown size |
+| `Automatic` | Direct as long as the factorization needs less than 2 GB, or 8 GB with nearly incompressible regions, otherwise iterative. For models of unknown size |
 
 [Linear solvers](linear-solvers.md) gives the reasons and the limits. Own solvers can be connected through the trait `LinearSolver`.
 

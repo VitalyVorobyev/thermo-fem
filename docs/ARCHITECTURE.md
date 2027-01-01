@@ -125,6 +125,7 @@ Measured with faer 0.24 on Tet10 elasticity, Apple M4 Pro:
   Cholesky at 3000 unknowns, 17 to 18 iterations from 50k to 970k DoF. The strength threshold must fall from level to level, or coarse levels
   become dense. Coarse matrices need exact symmetry: where a stiff part moves rigidly in a soft one, rounding makes their triangles differ. Flat elements in
   freely bending parts (10:1: 290 iterations) and nearly incompressible regions (ν 0.4999: 820) belong to the direct solver.
+  `Automatic` uses multigrid above a predicted factor of 2 GB, and of 8 GB if there are bubble unknowns.
 - **A small residual does not prove that a part is held.** `check_held` estimates the change by rounding, once per factorization, for an arbitrary load: the real one can hide a loose part. Pivots and coarse
   levels miss hinges, whose motion involves many nodes. A fixed limit for `xᵀKx / xᵀDx` does not work: it falls with refinement while the sensitivity stays the same, so it refused valid slender beams.
 - **For conduction, CG with diagonal scaling is enough**: incomplete Cholesky saves iterations but no time, since its triangular solves are serial. `Automatic` picks it above a
