@@ -17,6 +17,7 @@ use thermo_fem::thermal::{
     ConductionModel, HeatBalance, Interval, SteadyConduction, SteadyTemperature, ThermalError, ThermalLoads,
     TimeMethod, TransientConduction, Value,
 };
+use validation::elasticity::{difference, scaled, sum};
 use validation::exact::{orders, short};
 use validation::meshes::{Degree, add_part, distorted_grid, divide, grid, hollow_cylinder};
 use validation::quadrature::l2_error_by_region;
@@ -1943,13 +1944,7 @@ fn separate_contacts_do_not_share_multipliers() {
             let small = cuboid(degree, "small", [low, 0.021, 0.0], [low + 0.008, 0.029, 0.004], [4, 4, 2]);
             let wide = cuboid(degree, "wide", [0.092, 0.004, 0.0], [0.138, 0.056, 0.004], [9, 10, 2]);
             let mut data = join([plate, small, wide]);
-            let chips: Vec<_> = data.surfaces.iter().filter(|(name, _)| name.ends_with("_z0")).collect();
-            let chips = match (&chips[1].1, &chips[2].1) {
-                (Triangles::Tri3(a), Triangles::Tri3(b)) => Triangles::Tri3([&a[..], b].concat()),
-                (Triangles::Tri6(a), Triangles::Tri6(b)) => Triangles::Tri6([&a[..], b].concat()),
-                _ => unreachable!("one degree"),
-            };
-            data.surfaces.push(("chips".into(), chips));
+            add_union(&mut data, "chips", &["small_z0", "wide_z0"]);
 
             let error = Mesh::with_ties(data.clone(), &[tie("glue", "plate_z1", "chips")]);
             assert_eq!(error.expect_err("too coarse"), MeshError::TieTooCoarse("glue".into()), "{degree:?}");
@@ -2088,14 +2083,14 @@ fn the_difference_at_a_tie_shows_faces_that_are_too_large() {
                     [f64::min, f64::max].map(|better| values.iter().copied().reduce(better).expect("nodes"));
                 high - low
             };
-            let share = mesh.ties()[0].largest_difference(&mesh, &found) / range(&found);
+            let share = mesh.ties()[0].mean_difference(&mesh, &found) / range(&found);
             println!("{dependent} depends: difference {share:.3} of the range {:.1} K", range(&found));
             share
         });
-    assert!(coarse > 0.3 && fine < 0.1, "{coarse}, {fine}");
+    assert!(coarse > 0.05 && fine < 0.001, "{coarse}, {fine}");
 }
 
-/// The difference between both sides is the mean over common parts of faces, here of a field with a step of 5 K and a slope.
+/// The difference between both sides of a field with a slope and a step of 5 K.
 #[test]
 fn the_difference_at_a_tie_is_that_of_both_sides() {
     for degree in DEGREES {
@@ -2103,13 +2098,50 @@ fn the_difference_at_a_tie_is_that_of_both_sides() {
         let mesh = tied(data, &[tie("tie", "lower_z1", "upper_z0")]);
         let upper: Vec<_> = mesh.regions().iter().filter(|region| region.name() == "upper").collect();
         let mut values: Vec<_> = mesh.nodes().iter().map(|x| 300.0 + 1e3 * x[0]).collect();
-        assert!(mesh.ties()[0].largest_difference(&mesh, &values) < 1e-10);
+        assert!(mesh.ties()[0].mean_difference(&mesh, &values) < 1e-10);
         let nodes: std::collections::BTreeSet<_> =
             upper[0].elements().iter().flat_map(|&e| mesh.elements().nodes(e)).copied().collect();
         nodes.into_iter().for_each(|node| values[node] += 5.0);
-        let found = mesh.ties()[0].largest_difference(&mesh, &values);
+        let found = mesh.ties()[0].mean_difference(&mesh, &values);
         assert!((found - 5.0).abs() < 1e-10, "{degree:?}: {found}");
     }
+}
+
+/// Adds the surface `name` with the faces of `others`.
+fn add_union(data: &mut MeshData, name: &str, others: &[&str]) {
+    let faces =
+        data.surfaces.iter().filter(|(other, _)| others.contains(&other.as_str())).map(|(_, faces)| faces);
+    let union = faces.cloned().reduce(|a, b| match (a, b) {
+        (Triangles::Tri3(a), Triangles::Tri3(b)) => Triangles::Tri3([a, b].concat()),
+        (Triangles::Tri6(a), Triangles::Tri6(b)) => Triangles::Tri6([a, b].concat()),
+        _ => unreachable!("one degree"),
+    });
+    data.surfaces.push((name.into(), union.expect("surfaces")));
+}
+
+/// Quadratic elements with straight edges in place of linear ones.
+fn straight_quadratic(mut data: MeshData) -> MeshData {
+    let mut middles: BTreeMap<[usize; 2], usize> = BTreeMap::new();
+    let mut nodes = data.nodes.clone();
+    let mut middle = |a: usize, b: usize| {
+        *middles.entry([a.min(b), a.max(b)]).or_insert_with(|| {
+            nodes.push(scaled(0.5, sum([nodes[a], nodes[b]])));
+            nodes.len() - 1
+        })
+    };
+    let Elements::Tet4(all) = &data.elements else { unreachable!("linear") };
+    let elements = all.iter().map(|&[a, b, c, d]| {
+        [a, b, c, d, middle(a, b), middle(b, c), middle(a, c), middle(a, d), middle(b, d), middle(c, d)]
+    });
+    let elements: Vec<_> = elements.collect();
+    for (_, faces) in &mut data.surfaces {
+        let Triangles::Tri3(all) = &*faces else { unreachable!("linear") };
+        let quadratic = all.iter().map(|&[a, b, c]| [a, b, c, middle(a, b), middle(b, c), middle(a, c)]);
+        *faces = Triangles::Tri6(quadratic.collect());
+    }
+    data.elements = Elements::Tet10(elements);
+    data.nodes = nodes;
+    data
 }
 
 /// Many small tiles on a plate whose faces are as large as the tiles. All of its vertices are covered, but each serves several tiles and would only control their mean.
@@ -2132,15 +2164,8 @@ fn tiles_as_small_as_the_faces_are_refused() {
             names.push(format!("{name}_z0"));
         }
         let mut data = join(parts);
-        let mut tiles: Option<Triangles> = None;
-        for (_, faces) in data.surfaces.iter().filter(|(name, _)| names.contains(name)) {
-            tiles = Some(match (tiles, faces) {
-                (Some(Triangles::Tri3(a)), Triangles::Tri3(b)) => Triangles::Tri3([a, b.clone()].concat()),
-                (Some(Triangles::Tri6(a)), Triangles::Tri6(b)) => Triangles::Tri6([a, b.clone()].concat()),
-                (_, first) => first.clone(),
-            });
-        }
-        data.surfaces.push(("tiles".into(), tiles.expect("tiles")));
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        add_union(&mut data, "tiles", &names);
         let error = Mesh::with_ties(data.clone(), &[tie("glue", "plate_z1", "tiles")]);
         assert_eq!(error.expect_err("too coarse"), MeshError::TieTooCoarse("glue".into()), "{degree:?}");
         tied(data, &[tie("glue", "tiles", "plate_z1")]);
@@ -2182,23 +2207,23 @@ fn surfaces_curved_in_two_directions_are_covered_once() {
     }
 }
 
-/// A step whose foot touches a base and whose shelf lies 1.5 mm above it, with a slit between both. The gap is real, however large the faces of the flat base are.
+/// A step whose foot touches a base and whose shelf lies 1.5 mm above it, with a slit between both. The gap is real, however large the faces of the flat base are, and also if it ends in a chamfer.
 #[test]
 fn large_flat_faces_do_not_close_a_real_gap() {
     for degree in DEGREES {
-        for cells in [1, 2, 8] {
-            let base = cuboid(degree, "base", [0.0, 0.0, -0.01], [0.04, 0.04, 0.0], [cells, cells, 1]);
+        for (cells, chamfer) in [(1, 0.0), (2, 0.0), (8, 0.0), (1, 0.003), (2, 0.003)] {
+            let mut x: Vec<f64> = (0..=cells).map(|i| 0.04 * i as f64 / cells as f64).collect();
+            x.extend((chamfer > 0.0).then_some(0.04 + chamfer));
+            let y: Vec<f64> = (0..=cells).map(|i| 0.04 * i as f64 / cells as f64).collect();
+            // At 45°, next to the large flat faces.
+            let base = moved(grid(degree, [&x, &y, &[-0.01, 0.0]]), |[x, y, z]| {
+                [x, y, z - (x - 0.04).max(0.0) * (1.0 + z / 0.01)]
+            });
+            let base = part(base, "base");
             let foot = cuboid(degree, "foot", [0.0, 0.0, 0.0], [0.02, 0.04, 0.01], [8, 16, 4]);
             let shelf = cuboid(degree, "shelf", [0.0201, 0.0, 0.0015], [0.04, 0.04, 0.01], [8, 16, 4]);
             let mut data = join([base, foot, shelf]);
-            let under =
-                |name: &str| &data.surfaces.iter().find(|(surface, _)| surface == name).expect("surface").1;
-            let both = match (under("foot_z0"), under("shelf_z0")) {
-                (Triangles::Tri3(a), Triangles::Tri3(b)) => Triangles::Tri3([&a[..], b].concat()),
-                (Triangles::Tri6(a), Triangles::Tri6(b)) => Triangles::Tri6([&a[..], b].concat()),
-                _ => unreachable!("one degree"),
-            };
-            data.surfaces.push(("step".into(), both));
+            add_union(&mut data, "step", &["foot_z0", "shelf_z0"]);
             for ties in both_ways("step", "base_z1") {
                 let mesh = match Mesh::with_ties(data.clone(), std::slice::from_ref(&ties)) {
                     Ok(mesh) => mesh,
@@ -2221,6 +2246,100 @@ fn large_flat_faces_do_not_close_a_real_gap() {
                 );
                 assert!(tie.largest_gap() < 1e-15, "{degree:?}: {} m", tie.largest_gap());
             }
+        }
+    }
+}
+
+/// Two layers on a sphere with faces close to equilateral, which lie farther below the sphere than others of the same size. With a conductance, every face that is left out insulates.
+#[test]
+fn equilateral_faces_on_a_sphere_stay_tied() {
+    const SIDE: f64 = 0.02;
+    for degree in DEGREES {
+        for (radius, coarse, fine) in [(0.05, 3, 15), (0.05, 2, 12), (0.03, 4, 20)] {
+            // Lines of the grid meet at 60°, and edges are straight.
+            let layer = |name: &str, cells: usize, heights: [f64; 2]| {
+                let mut data = cuboid(
+                    Degree::Linear,
+                    name,
+                    [0.0, 0.0, heights[0]],
+                    [SIDE, SIDE, heights[1]],
+                    [cells, cells, 1],
+                );
+                for node in &mut data.nodes {
+                    let plane =
+                        [node[0] - 0.5 * node[1] - 0.25 * SIDE, 0.75_f64.sqrt() * (node[1] - 0.5 * SIDE)];
+                    let direction = [plane[0], plane[1], radius];
+                    *node = scaled((radius + node[2]) / length(direction), direction);
+                }
+                match degree {
+                    Degree::Linear => data,
+                    Degree::Quadratic => straight_quadratic(data),
+                }
+            };
+            let data = join([layer("lower", coarse, [-0.002, 0.0]), layer("upper", fine, [0.0, 0.002])]);
+            let whole = tied(data.clone(), &[tie("joint", "upper_z0", "lower_z1")]);
+            let area: f64 = whole
+                .surface("upper_z0")
+                .expect("surface")
+                .facets()
+                .iter()
+                .map(|facet| {
+                    let x: Vec<_> =
+                        whole.face_nodes(facet.face).take(3).map(|node| whole.nodes()[node]).collect();
+                    0.5 * length(cross(difference(x[1], x[0]), difference(x[2], x[0])))
+                })
+                .sum();
+            for ties in both_ways("lower_z1", "upper_z0") {
+                let covered = tied(data.clone(), std::slice::from_ref(&ties)).ties()[0].covered_area() / area;
+                println!(
+                    "{degree:?}, R = {radius}, {coarse}:{fine}, {} depends: covered {covered:.4}",
+                    ties.dependent
+                );
+                // The sides of both layers are different polygons.
+                assert!((covered - 1.0).abs() < 0.03, "{covered}");
+            }
+        }
+    }
+}
+
+/// A sector of two shells with a single chord along the arc on one side, which has no neighbour that shows the bend.
+#[test]
+fn a_single_chord_stays_tied_to_fine_faces() {
+    const RADII: [f64; 3] = [0.018, 0.02, 0.022];
+    for (degrees, fine) in [(30.0_f64, 3), (30.0, 8), (45.0, 3), (45.0, 8)] {
+        let sector = |name: &str, radii: [f64; 2], around: usize| {
+            let data =
+                cuboid(Degree::Linear, name, [radii[0], 0.0, 0.0], [radii[1], 1.0, 0.01], [1, around, 2]);
+            moved(data, move |[r, share, z]| {
+                let (sin, cos) = (share * degrees.to_radians()).sin_cos();
+                [r * cos, r * sin, z]
+            })
+        };
+        let data =
+            join([sector("inside", [RADII[0], RADII[1]], 1), sector("outside", [RADII[1], RADII[2]], fine)]);
+        let arc = RADII[1] * degrees.to_radians() * 0.01;
+        for ties in both_ways("inside_x1", "outside_x0") {
+            let covered = tied(data.clone(), std::slice::from_ref(&ties)).ties()[0].covered_area() / arc;
+            println!("{degrees}°, 1:{fine}, {} depends: covered {covered:.4}", ties.dependent);
+            assert!((covered - 1.0).abs() < 0.04, "{covered}");
+        }
+    }
+}
+
+/// A chip that covers a plate, and a frame beside it that overlaps the plate by rounding of its coordinates. That is no contact that needs a vertex of its own.
+#[test]
+fn parts_that_overlap_by_rounding_are_no_contacts() {
+    for degree in DEGREES {
+        for width in [0.0, 1e-12, 1e-9, 1e-6] {
+            let plate = cuboid(degree, "plate", [0.0, 0.0, -0.01], [0.03, 0.03, 0.0], [3, 3, 1]);
+            let chip = cuboid(degree, "chip", [0.0, 0.0, 0.0], [0.0299, 0.03, 0.004], [7, 7, 1]);
+            let frame = cuboid(degree, "frame", [0.03 - width, 0.0, 0.0], [0.04, 0.03, 0.004], [2, 5, 1]);
+            let mut data = join([plate, chip, frame]);
+            add_union(&mut data, "above", &["chip_z0", "frame_z0"]);
+            let mesh = Mesh::with_ties(data, &[tie("glue", "plate_z1", "above")]);
+            let mesh = mesh.unwrap_or_else(|error| panic!("{degree:?}, {width} m: {error}"));
+            let covered = mesh.ties()[0].covered_area() / (0.0299 * 0.03);
+            assert!((covered - 1.0).abs() < 1e-4, "{degree:?}, {width} m: {covered}");
         }
     }
 }

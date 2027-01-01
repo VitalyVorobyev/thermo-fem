@@ -16,10 +16,11 @@ mod weights;
 use weights::close_gaps;
 pub(crate) use weights::{Edge, Multiplier, Weights};
 
-/// Largest distance between two faces that are tied, relative to the longest edge of the smaller one.
+/// Largest distance between two faces that are tied, relative to the longest edge of the smaller one. Where the surfaces are curved, more is possible, but never more than this
+/// relative to the larger one. Chords of 45° leave gaps of 0.1 edge lengths.
 const MAX_GAP: f64 = 0.1;
-/// Largest angle in rad between neighbouring faces that approximate a curved surface. Around a larger one, there is a corner. Six chords per circle have 60°.
-const MAX_TURN: f64 = 1.1;
+/// Distance between a face and a curved surface through its corners, relative to its longest edge and the largest angle in rad between both: 1/4 for a cylinder, and `1/√12` for an equilateral face on a sphere.
+const BEND: f64 = 0.3;
 /// Largest cosine between the outward normals of two faces that are tied, so at least 120° apart. Faces around a corner do not see each other.
 const MAX_COSINE: f64 = -0.5;
 /// Curved edges are divided until chords are closer to them than this, relative to the length of the edge. Points between an edge and its chord would belong to the wrong face, or to none at the end of the surface.
@@ -82,26 +83,30 @@ impl Tie {
         self.largest_gap
     }
 
-    /// Largest difference between the `values` of both sides at the tie, such as temperatures at the nodes of `mesh`: the largest mean over a common part of two faces.
+    /// Root mean square of the difference between the `values` of both sides over the area of the tie, such as temperatures at the nodes of `mesh`.
     ///
-    /// A tie without conductance makes both sides equal only as far as the faces of the dependent surface can follow. Compare the result with the range of the values: if it is not small, the elements are too large for what
-    /// happens at the tie, for example next to a source smaller than the faces.
+    /// A tie without conductance makes both sides equal only as far as the faces of the dependent surface can follow. A result above a few percent of the range of the values shows that
+    /// the elements are too large for what happens at the tie, for example next to a source smaller than the faces. A small one does not show that they are small enough.
+    /// With a conductance, it is the jump of the temperature at the joint.
     ///
     /// # Panics
     ///
     /// If there are fewer values than nodes.
-    pub fn largest_difference(&self, mesh: &Mesh, values: &[f64]) -> f64 {
+    pub fn mean_difference(&self, mesh: &Mesh, values: &[f64]) -> f64 {
         let value = |face: Face, xi: [f64; 2]| match mesh.elements {
             Elements::Tet4(_) => value_on::<Tri3, 3>(mesh, values, face, xi),
             Elements::Tet10(_) => value_on::<Tri6, 6>(mesh, values, face, xi),
         };
-        let mean = |Pair { faces, points }: &Pair| {
-            let difference = |point: &TiePoint| value(faces[0], point.xi[0]) - value(faces[1], point.xi[1]);
-            // Pieces at curved edges can count negative.
-            let size: f64 = points.iter().map(|point| point.measure.abs()).sum();
-            points.iter().map(|point| point.measure.abs() * difference(point)).sum::<f64>().abs() / size
-        };
-        self.pairs.iter().map(mean).fold(0.0, f64::max)
+        let (mut sum, mut area) = (0.0, 0.0);
+        for Pair { faces, points } in &self.pairs {
+            for point in points {
+                let difference = value(faces[0], point.xi[0]) - value(faces[1], point.xi[1]);
+                // Pieces at curved edges can count negative.
+                sum += point.measure.abs() * difference * difference;
+                area += point.measure.abs();
+            }
+        }
+        (sum / area).sqrt()
     }
 
     /// Nodes of all faces on both sides that take part.
@@ -279,8 +284,6 @@ struct TiedFace<const N: usize> {
     normal: [f64; 3],
     area: f64,
     longest_edge: f64,
-    /// Estimated distance from the curved surface that the faces approximate, at most [`MAX_GAP`] of the longest edge.
-    sagitta: f64,
     /// Number of straight pieces that stand for the edges between the corners 0-1, 1-2 and 2-0.
     pieces: [usize; 3],
     /// Smallest and largest coordinates.
@@ -321,42 +324,10 @@ fn tied_faces<const N: usize>(
             normal,
             area: length(area),
             longest_edge: lengths.into_iter().fold(0.0, f64::max),
-            sagitta: 0.0,
             bounds: [bound(f64::min), bound(f64::max)],
         }
     });
-    let mut faces: Vec<_> = faces.collect();
-    let mut at_edge: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
-    for (i, face) in faces.iter().enumerate() {
-        for [a, b] in EDGES.map(|ends| ends.map(|end| face.nodes[end])) {
-            at_edge.entry([a.min(b), a.max(b)]).or_default().push(i);
-        }
-    }
-    let turn = |faces: &[TiedFace<N>], a: usize, b: usize| {
-        2.0 * (0.5 * length(sub(faces[a].normal, faces[b].normal))).min(1.0).asin()
-    };
-    let smooth: Vec<[usize; 2]> = at_edge.into_values().filter_map(|faces| faces.try_into().ok()).collect();
-    let smooth: Vec<_> = smooth.into_iter().filter(|&[a, b]| turn(&faces, a, b) <= MAX_TURN).collect();
-    let mut turns = vec![0.0_f64; faces.len()];
-    // In the second round, faces at the end of a surface learn of the bend that only their neighbours have.
-    for _ in 0..2 {
-        let before = turns.clone();
-        for &[a, b] in &smooth {
-            let largest = turn(&faces, a, b).max(before[a]).max(before[b]);
-            turns[a] = turns[a].max(largest);
-            turns[b] = turns[b].max(largest);
-        }
-    }
-    for (face, turn) in faces.iter_mut().zip(turns) {
-        // The middle of a chord of length `l` on an arc of angle `φ` is `φ l / 8` away from it. Across both diagonals of a face, it can be twice as much.
-        face.sagitta = (0.25 * turn).min(MAX_GAP) * face.longest_edge;
-    }
-    Ok(faces)
-}
-
-/// Largest distance between two faces that are tied. Farther apart, there is a gap that their curvature does not explain.
-fn most<const N: usize>(a: &TiedFace<N>, b: &TiedFace<N>) -> f64 {
-    (MAX_GAP * a.longest_edge.min(b.longest_edge)).max(a.sagitta + b.sagitta)
+    Ok(faces.collect())
 }
 
 impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
@@ -422,11 +393,11 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
         let mut order: Vec<_> = (0..independent.len()).collect();
         order.sort_by(|&a, &b| independent[a].bounds[0][axis].total_cmp(&independent[b].bounds[0][axis]));
         let widest = independent.iter().map(|f| f.bounds[1][axis] - f.bounds[0][axis]).fold(0.0, f64::max);
-        let sagitta = independent.iter().map(|face| face.sagitta).fold(0.0, f64::max);
+        let longest = independent.iter().map(|face| face.longest_edge).fold(0.0, f64::max);
 
         let of_face = |d: usize| {
             let face = &dependent[d];
-            let reach = (MAX_GAP * face.longest_edge).max(face.sagitta + sagitta);
+            let reach = MAX_GAP * face.longest_edge.max(longest);
             let [low, high] = [face.bounds[0][axis] - reach - widest, face.bounds[1][axis] + reach];
             let first = order.partition_point(|&i| independent[i].bounds[0][axis] < low);
             let mut found = Vec::new();
@@ -448,7 +419,26 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
         let found: Vec<Result<Vec<_>, MeshError>> =
             (0..dependent.len()).into_par_iter().map(of_face).collect();
         let found = found.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(found.into_iter().flatten().collect())
+        Ok(self.without_gaps(found.into_iter().flatten().collect()))
+    }
+
+    /// Leaves out faces with a gap that the curvature of the surfaces does not explain. A surface is curved where the faces opposite a face are tilted against it.
+    fn without_gaps(&self, mut overlaps: Vec<Overlap>) -> Vec<Overlap> {
+        let mut bends = self.sides.each_ref().map(|side| vec![0.0_f64; side.len()]);
+        for Overlap { faces, .. } in &overlaps {
+            let [a, b] = [0, 1].map(|side| &self.sides[side][faces[side]]);
+            let tilt = 2.0 * (0.5 * length(add(a.normal, 1.0, b.normal))).min(1.0).asin();
+            for (side, face) in [a, b].into_iter().enumerate() {
+                let bend = &mut bends[side][faces[side]];
+                *bend = bend.max(BEND * tilt * face.longest_edge);
+            }
+        }
+        overlaps.retain(|Overlap { faces, gap, .. }| {
+            let [a, b] = [0, 1].map(|side| self.sides[side][faces[side]].longest_edge);
+            let bend = bends[0][faces[0]].max(bends[1][faces[1]]);
+            *gap <= (MAX_GAP * a.min(b) + bend).min(MAX_GAP * a.max(b))
+        });
+        overlaps
     }
 
     /// Common part of two faces, seen along the normal of the dependent one. None if there is none or they are too far apart.
@@ -463,7 +453,7 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
         let others: Vec<_> = others.collect();
         let size = |triangles: &[[[f64; 2]; 3]]| triangles.iter().map(signed_area).sum::<f64>();
         let sizes = [size(&own), size(&others)];
-        let most = most(face, other);
+        let most = MAX_GAP * face.longest_edge.max(other.longest_edge);
         let (mut points, mut largest, mut common) = (Vec::new(), 0.0_f64, 0.0);
         for (own, others) in own.iter().flat_map(|own| others.iter().map(move |others| (own, others))) {
             // A piece that lies beyond a strongly curved edge runs the other way around, and another one covers the same place once too often.

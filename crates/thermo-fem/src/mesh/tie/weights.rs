@@ -8,6 +8,8 @@ use crate::integrate::face_array;
 
 /// Share of a face below which its common part with the other side is ignored, because rounding errors in biorthogonal functions grow as it shrinks.
 const MIN_SHARE: f64 = 1e-6;
+/// Share of a face below which a contact does not count beside a larger one. Coordinates of parts side by side can overlap by rounding.
+const MIN_CONTACT: f64 = 1e-3;
 /// Smallest pivot of a multiplier relative to its value on faces that are covered entirely.
 const MIN_PIVOT: f64 = 0.3;
 /// Largest coefficient of a mid-edge function in a vertex function. It is 1/12 on flat faces that are covered entirely.
@@ -130,11 +132,18 @@ impl Weights {
                 continue;
             }
             let corners = [0, 1, 2].map(|corner| position(face.nodes[corner]));
+            let mut touched: BTreeMap<usize, f64> = BTreeMap::new();
+            for pair in pairs {
+                let patch = mesh.face_nodes(pair.faces[1]).next().and_then(|node| patches.get(&node));
+                let area: f64 = pair.points.iter().map(|point| point.measure).sum();
+                patch.into_iter().for_each(|&patch| *touched.entry(patch).or_default() += area);
+            }
+            let largest = touched.values().copied().fold(0.0, f64::max);
+            touched.retain(|_, area| *area >= largest.min(MIN_CONTACT * face.area));
+            let touched: Vec<_> = touched.into_keys().collect();
             for i in 0..3 {
                 neighbours[corners[i]].extend([corners[(i + 1) % 3], corners[(i + 2) % 3]]);
-                let touched =
-                    pairs.iter().filter_map(|pair| patches.get(&mesh.face_nodes(pair.faces[1]).next()?));
-                multipliers[corners[i]].contacts.extend(touched);
+                multipliers[corners[i]].contacts.extend(&touched);
             }
             // Linear elements have functions that are biorthogonal to the shape functions on each face. Quadratic ones
             // use continuous linear functions (book chapter "Ties").
