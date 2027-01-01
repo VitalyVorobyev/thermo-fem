@@ -13,13 +13,24 @@ mod error;
 mod split;
 mod validate;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub use error::{GroupKind, MeshError};
 
 use crate::element::{
     ReferenceElement, TET4_FACES, TET10_FACES, Tet4, Tet10, Tri3, Tri6, map_surface, map_volume, quadrature,
 };
+
+/// A name does not lead to a group of the mesh. The errors of each kind of problem contain these cases.
+#[derive(Debug)]
+pub(crate) enum LookupError {
+    Unknown {
+        kind: &'static str,
+        name: String,
+    },
+    /// It belongs to a surface and to a node set.
+    Ambiguous(String),
+}
 
 /// Node indices of all volume elements. One mesh has one element type, because a linear and a
 /// quadratic element cannot share an edge conformingly.
@@ -255,6 +266,31 @@ impl Mesh {
     /// The node set called `name`.
     pub fn node_set(&self, name: &str) -> Option<&NodeSet> {
         self.node_sets.iter().find(|s| s.name == name)
+    }
+
+    /// The region called `name`, or an error.
+    pub(crate) fn find_region(&self, name: &str) -> Result<&Region, LookupError> {
+        self.region(name).ok_or_else(|| LookupError::Unknown { kind: "region", name: name.into() })
+    }
+
+    /// The surface called `name`, or an error.
+    pub(crate) fn find_surface(&self, name: &str) -> Result<&Surface, LookupError> {
+        self.surface(name).ok_or_else(|| LookupError::Unknown { kind: "surface", name: name.into() })
+    }
+
+    /// Nodes of a surface or node set, each once.
+    pub(crate) fn named_nodes(&self, name: &str) -> Result<Vec<usize>, LookupError> {
+        match (self.surface(name), self.node_set(name)) {
+            (Some(_), Some(_)) => Err(LookupError::Ambiguous(name.into())),
+            (Some(surface), None) => {
+                // The sides of a split surface have different nodes.
+                let faces = surface.facets().iter().flat_map(|facet| [Some(facet.face), facet.opposite]);
+                let nodes: BTreeSet<_> = faces.flatten().flat_map(|face| self.face_nodes(face)).collect();
+                Ok(nodes.into_iter().collect())
+            }
+            (None, Some(set)) => Ok(set.nodes().to_vec()),
+            (None, None) => Err(LookupError::Unknown { kind: "surface or node set", name: name.into() }),
+        }
     }
 
     /// Nodes of an element face in triangle order, corners first, seen from outside the element.

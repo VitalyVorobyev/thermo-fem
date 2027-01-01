@@ -19,10 +19,11 @@ element     shape functions, quadrature, geometry mapping (Tet4, Tet10, Tri3, Tr
 mesh        nodes, elements, named regions / surfaces / node sets
 material    conductivity, elasticity and expansion tensors with orientation
 assembly    sparsity pattern, parallel assembly, block structure
-constraint  prescribed values, supports, elimination
+constraint  prescribed values, elimination
+integrate   integrals over regions and surfaces for loads (private)
 linsolve    solver trait, direct and iterative solvers, orderings
 thermal     steady, nonlinear and transient conduction (one private `System` holds matrix, loads and heat flows of all)
-elastic     thermo-elastic statics
+elastic     elastostatics; supports in any direction by unknowns along the axes of each supported node, check for free rigid motions
 recover     fluxes, strains, stresses, reactions
 ```
 

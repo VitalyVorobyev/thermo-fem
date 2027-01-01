@@ -6,7 +6,7 @@ use std::f64::consts::SQRT_2;
 use super::radiation::Equations;
 use super::{
     Case, ConductionModel, HeatBalance, Instant, System, ThermalError, ThermalLoads, Value, add_capacity,
-    find_region, integrate_surface, is_same_time, time_resolution,
+    integrate_surface, is_same_time, time_resolution,
 };
 use crate::assembly::SymmetricMatrix;
 use crate::constraint::Elimination;
@@ -176,7 +176,7 @@ impl<'a> TransientConduction<'a> {
         solver: &dyn LinearSolver,
     ) -> Result<Self, ThermalError> {
         for name in capacities.keys() {
-            find_region(mesh, name)?;
+            mesh.find_region(name)?;
         }
         let by_region = |region: &Region| match capacities.get(region.name()) {
             Some(&capacity) if capacity > 0.0 && capacity.is_finite() => Ok(capacity),

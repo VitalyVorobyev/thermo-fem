@@ -7,7 +7,7 @@ around and the reasons for choosing them; a method is available only if it appea
 |---|---|
 | Mesh input | Gmsh `.msh` 4.1, ASCII and binary, see [below](#mesh-files) |
 | Heat conduction | Linear, [steady](#steady-heat-conduction) or [transient](#transient-heat-conduction) |
-| Thermo-elasticity | None yet |
+| Elasticity | Linear, static, with [mechanical loads](#elasticity), from Rust only. No thermal expansion yet |
 | Result output | VTU files with node and element fields; nodal values as CSV; collections of output times for ParaView, see [below](#result-files) |
 
 The library is in early development and has no stable release. Its interface will change.
@@ -83,6 +83,23 @@ Loads may jump where two parts of the time axis meet; in a problem file, jumps a
 [longer steps overshoot](time-integration.md#long-steps-after-a-sudden-change) by 20 % to 30 % of the jump in unfavourable cases before the solution settles. Very short steps can cause
 [small overshoots](time-integration.md#steps-can-also-be-too-small) next to a surface whose temperature jumps.
 
+## Elasticity
+
+Used from Rust only. Problem files cannot describe elastic problems, and temperature does not deform a body yet.
+
+- Isotropic or orthotropic elasticity per region, orthotropic with any orientation of the material axes. Impossible constants are rejected.
+- [Supports](thermo-elasticity.md#supports) on surfaces and node sets in one to three directions at any angle, with zero or given displacement, which may depend on position.
+- Pressure and traction on surfaces, forces on nodes, volume forces and gravity. Values may depend on position, but not on time.
+- Any number of load cases that differ in loads and given displacements share one factorization.
+- Displacement at every node, and stress at four points in each element. Stress is not extrapolated to the nodes.
+- Every result reports the force on each support and the resultant of each load. Their sum is zero up to rounding.
+- Parts that share faces are bonded, also where a [joint](#joints) resists heat.
+- Supports that leave a part free to move are an error that [names the part and its free motions](thermo-elasticity.md#missing-supports).
+
+Displacement and strain are small.
+
+Use quadratic elements (Tet10). Linear ones are far too stiff in bending: a cantilever 20 times longer than high, with two layers of cells, deflects by less than half of the correct value.
+
 ## Result files
 
 **VTU** files hold the mesh and any number of scalar and vector fields in double precision, for ParaView and other programs based on VTK.
@@ -114,6 +131,9 @@ decreases with the second and first power of the step size. After a jump of a su
 oscillation. The [NAFEMS case T3](benchmarks.md#thermal-nafems-cases) is met within 0.5 %.
 
 With radiation, the exact cooling curve of a body in vacuum or in surroundings of another temperature is approached with the same powers of the step size, and a [module that passes from sun to shadow](benchmarks.md#module-that-passes-from-sun-to-shadow) agrees with CalculiX.
+
+Elastic problems reproduce uniform strain on distorted meshes to rounding error, also with tractions, rollers and oblique supports, and Tet10 linear strain too. Displacement converges with the second (Tet4) and third (Tet10) power of the element size, and stress with one
+power less. The deflection of a slender cantilever agrees with beam theory within 0.1 % if its end can contract sideways, and within 0.8 % if the end is clamped.
 
 VTU files are read back with [meshio](https://github.com/nschloe/meshio), which must return the same coordinates, elements and fields bit for bit.
 

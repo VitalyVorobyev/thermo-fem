@@ -54,6 +54,31 @@ impl SymmetricMatrix {
         Self { pattern: Arc::new(Pattern { row_starts, columns }), values }
     }
 
+    /// Zero matrix for `size` entities with `components` unknowns each, numbered `components * entity + component`. All unknowns of
+    /// entities that occur together in one of `groups` are connected.
+    ///
+    /// # Panics
+    /// If an index is not below `size`.
+    pub fn with_block_pattern<'a>(
+        size: usize,
+        components: usize,
+        groups: impl IntoIterator<Item = &'a [usize]>,
+    ) -> Self {
+        let entities = Self::with_pattern(size, groups);
+        let mut row_starts = vec![0];
+        let mut columns = Vec::with_capacity(entities.columns().len() * components * components);
+        for entity in 0..size {
+            for _ in 0..components {
+                for (other, _) in entities.row(entity) {
+                    columns.extend((0..components).map(|component| components * other + component));
+                }
+                row_starts.push(columns.len());
+            }
+        }
+        let values = vec![0.0; columns.len()];
+        Self { pattern: Arc::new(Pattern { row_starts, columns }), values }
+    }
+
     /// Rows and columns `kept`, which must ascend, renumbered by their positions there.
     pub(crate) fn submatrix(&self, kept: &[usize]) -> Self {
         let mut position = vec![None; self.size()];

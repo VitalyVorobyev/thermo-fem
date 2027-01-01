@@ -12,11 +12,12 @@ pub use transient::{Interval, StepStatistics, TimeMethod, TransientConduction, T
 
 use crate::assembly::SymmetricMatrix;
 use crate::constraint::Elimination;
-use crate::element::quadrature::{QuadratureRule, TET_1, TET_4, TET_14, TRI_7};
+use crate::element::quadrature::{QuadratureRule, TET_1, TET_4, TRI_7};
 use crate::element::{ReferenceElement, TET4_FACES, Tet4, Tet10, Tri3, Tri6, map_surface, map_volume};
+use crate::integrate::{self, Point, dot, face_array, length};
 use crate::linsolve::{Analysis, Factorization, LinearSolver, SolveError, Structure, Unknown};
 use crate::material::Conductivity;
-use crate::mesh::{Elements, Face, Facet, Mesh, Region, Surface};
+use crate::mesh::{Elements, Face, Facet, LookupError, Mesh, Region, Surface};
 
 /// Stefan-Boltzmann constant σ in W/(m² K⁴), exact in the SI since 2019 up to the digits given.
 pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
@@ -455,6 +456,15 @@ pub enum ThermalError {
     Solve(#[from] SolveError),
 }
 
+impl From<LookupError> for ThermalError {
+    fn from(error: LookupError) -> Self {
+        match error {
+            LookupError::Unknown { kind, name } => Self::UnknownName { kind, name },
+            LookupError::Ambiguous(name) => Self::AmbiguousName(name),
+        }
+    }
+}
+
 impl std::fmt::Debug for Value<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -602,7 +612,7 @@ impl<'a> System<'a> {
     /// Checks the model and assembles the matrix.
     fn new(mesh: &'a Mesh, model: &ConductionModel) -> Result<Self, ThermalError> {
         for name in model.conductivities.keys() {
-            find_region(mesh, name)?;
+            mesh.find_region(name)?;
         }
         let conductivity = |region: &Region| match model.conductivities.get(region.name()) {
             Some(conductivity) => Ok(conductivity.tensor()),
@@ -612,7 +622,7 @@ impl<'a> System<'a> {
 
         let mut films = BTreeMap::new();
         for (name, &value) in &model.film_coefficients {
-            let surface = find_surface(mesh, name)?;
+            let surface = mesh.find_surface(name)?;
             if !(value > 0.0 && value.is_finite()) {
                 return Err(ThermalError::FilmCoefficient { name: name.clone(), value });
             }
@@ -623,7 +633,7 @@ impl<'a> System<'a> {
         }
         let mut radiators = BTreeMap::new();
         for (name, &value) in &model.emissivities {
-            let surface = find_surface(mesh, name)?;
+            let surface = mesh.find_surface(name)?;
             if !(value > 0.0 && value <= 1.0) {
                 return Err(ThermalError::Emissivity { name: name.clone(), value });
             }
@@ -634,7 +644,7 @@ impl<'a> System<'a> {
         }
         let mut interfaces = BTreeMap::new();
         for (name, &value) in &model.conductances {
-            let surface = find_surface(mesh, name)?;
+            let surface = mesh.find_surface(name)?;
             if !mesh.is_split(surface) {
                 return Err(ThermalError::NotSplit(name.clone()));
             }
@@ -663,7 +673,7 @@ impl<'a> System<'a> {
         }
         let mut prescribed = BTreeMap::new();
         for name in &model.prescribed {
-            prescribed.insert(name.clone(), named_nodes(mesh, name)?);
+            prescribed.insert(name.clone(), mesh.named_nodes(name)?);
         }
 
         let matrix = match mesh.elements() {
@@ -784,7 +794,7 @@ impl<'a> System<'a> {
         let mut heat = self.no_heat(loads);
         let mut load = vec![0.0; self.mesh.nodes().len()];
         for (name, value) in &loads.sources {
-            let region = find_region(self.mesh, name)?;
+            let region = self.mesh.find_region(name)?;
             let mut total = 0.0;
             integrate_region(self.mesh, region, |point| {
                 let source = value.at("heat source", name, point.position, time)? * point.measure;
@@ -795,7 +805,7 @@ impl<'a> System<'a> {
             heat.sources.insert(name.clone(), total);
         }
         for (name, value) in &loads.fluxes {
-            let surface = find_surface(self.mesh, name)?;
+            let surface = self.mesh.find_surface(name)?;
             // The faces can also belong to a split surface of another name.
             if surface.facets().iter().any(|&facet| self.mesh.is_open(facet)) {
                 return Err(ThermalError::FluxAtInterface(name.clone()));
@@ -1034,29 +1044,6 @@ fn interpolate_table(pairs: &[(f64, f64)], time: Instant) -> f64 {
     }
 }
 
-fn find_region<'m>(mesh: &'m Mesh, name: &str) -> Result<&'m Region, ThermalError> {
-    mesh.region(name).ok_or_else(|| ThermalError::UnknownName { kind: "region", name: name.into() })
-}
-
-fn find_surface<'m>(mesh: &'m Mesh, name: &str) -> Result<&'m Surface, ThermalError> {
-    mesh.surface(name).ok_or_else(|| ThermalError::UnknownName { kind: "surface", name: name.into() })
-}
-
-/// Nodes of a surface or node set, each once.
-fn named_nodes(mesh: &Mesh, name: &str) -> Result<Vec<usize>, ThermalError> {
-    match (mesh.surface(name), mesh.node_set(name)) {
-        (Some(_), Some(_)) => Err(ThermalError::AmbiguousName(name.into())),
-        (Some(surface), None) => {
-            // The sides of a split surface have different nodes.
-            let faces = surface.facets().iter().flat_map(|facet| [Some(facet.face), facet.opposite]);
-            let nodes: BTreeSet<_> = faces.flatten().flat_map(|face| mesh.face_nodes(face)).collect();
-            Ok(nodes.into_iter().collect())
-        }
-        (None, Some(set)) => Ok(set.nodes().to_vec()),
-        (None, None) => Err(ThermalError::UnknownName { kind: "surface or node set", name: name.into() }),
-    }
-}
-
 /// Checks that a load case has values for exactly the names of the model.
 fn check_names<'n>(
     quantity: &'static str,
@@ -1252,53 +1239,12 @@ fn add_capacity<V: ReferenceElement<3, N>, const N: usize>(
     let Ok(()) = matrix.add(elements, capacity);
 }
 
-/// Point of a numerical integration.
-#[derive(Clone, Copy)]
-struct Point<'p> {
-    /// Nodes of the element or face, and their shape functions here.
-    nodes: &'p [usize],
-    shape: &'p [f64],
-    position: [f64; 3],
-    /// Volume in m³ or area in m² that belongs to the point.
-    measure: f64,
-}
-
-impl Point<'_> {
-    /// Distributes a heat flow over the nodes.
-    fn add_to(&self, load: &mut [f64], flow: f64) {
-        for (&node, shape) in self.nodes.iter().zip(self.shape) {
-            load[node] += shape * flow;
-        }
-    }
-
-    fn interpolate(&self, values: &[f64]) -> f64 {
-        self.nodes.iter().zip(self.shape).map(|(&node, shape)| shape * values[node]).sum()
-    }
-}
-
 fn integrate_region(
     mesh: &Mesh,
     region: &Region,
-    mut each: impl FnMut(Point<'_>) -> Result<(), ThermalError>,
+    each: impl FnMut(Point<'_>) -> Result<(), ThermalError>,
 ) -> Result<(), ThermalError> {
-    fn run<E: ReferenceElement<3, N>, const N: usize>(
-        mesh: &Mesh,
-        nodes: &[usize; N],
-        each: &mut impl FnMut(Point<'_>) -> Result<(), ThermalError>,
-    ) -> Result<(), ThermalError> {
-        let x = nodes.map(|node| mesh.nodes()[node]);
-        TET_14.points.iter().try_for_each(|point| {
-            let shape = E::values(point.xi);
-            // The mesh excludes elements without a valid mapping.
-            let determinant = map_volume::<E, N>(&x, point.xi).map_or(f64::NAN, |map| map.determinant);
-            let position = interpolate(&x, &shape);
-            each(Point { nodes, shape: &shape, position, measure: determinant * point.weight })
-        })
-    }
-    region.elements().iter().try_for_each(|&element| match mesh.elements() {
-        Elements::Tet4(all) => run::<Tet4, 4>(mesh, &all[element], &mut each),
-        Elements::Tet10(all) => run::<Tet10, 10>(mesh, &all[element], &mut each),
-    })
+    integrate::over_region(mesh, region, each)
 }
 
 fn integrate_surface(
@@ -1315,22 +1261,7 @@ fn integrate_facets(
     facets: &[Facet],
     mut each: impl FnMut(Point<'_>) -> Result<(), ThermalError>,
 ) -> Result<(), ThermalError> {
-    fn run<E: ReferenceElement<2, N>, const N: usize>(
-        mesh: &Mesh,
-        nodes: [usize; N],
-        each: &mut impl FnMut(Point<'_>) -> Result<(), ThermalError>,
-    ) -> Result<(), ThermalError> {
-        let x = nodes.map(|node| mesh.nodes()[node]);
-        TRI_7.points.iter().try_for_each(|point| {
-            let shape = E::values(point.xi);
-            let area = length(map_surface::<E, N>(&x, point.xi).area_vector) * point.weight;
-            each(Point { nodes: &nodes, shape: &shape, position: interpolate(&x, &shape), measure: area })
-        })
-    }
-    facets.iter().try_for_each(|facet| match mesh.elements() {
-        Elements::Tet4(_) => run::<Tri3, 3>(mesh, face_array(mesh, facet.face), &mut each),
-        Elements::Tet10(_) => run::<Tri6, 6>(mesh, face_array(mesh, facet.face), &mut each),
-    })
+    integrate::over_facets(mesh, facets, |point, _| each(point))
 }
 
 /// Nodes of the first side of an internal facet, then those of the other side in the same order.
@@ -1340,24 +1271,4 @@ fn both_sides<const N: usize>(mesh: &Mesh, facet: Facet) -> [usize; N] {
     let opposite = mesh.opposite_nodes(facet).unwrap_or_default();
     nodes.iter_mut().zip(first.chain(opposite)).for_each(|(slot, node)| *slot = node);
     nodes
-}
-
-fn face_array<const N: usize>(mesh: &Mesh, face: Face) -> [usize; N] {
-    let mut nodes = [0; N];
-    for (slot, node) in nodes.iter_mut().zip(mesh.face_nodes(face)) {
-        *slot = node;
-    }
-    nodes
-}
-
-fn interpolate<const N: usize>(x: &[[f64; 3]; N], shape: &[f64; N]) -> [f64; 3] {
-    std::array::from_fn(|i| x.iter().zip(shape).map(|(x, shape)| x[i] * shape).sum())
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn length(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
 }
