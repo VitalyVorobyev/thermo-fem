@@ -18,7 +18,7 @@ use thermo_fem::thermal::{
     TimeMethod, TransientConduction, Value,
 };
 use validation::exact::{orders, short};
-use validation::meshes::{Degree, add_part, distorted_grid, divide, grid};
+use validation::meshes::{Degree, add_part, distorted_grid, divide, grid, hollow_cylinder};
 use validation::quadrature::l2_error_by_region;
 use validation::ties::{
     Affine, Mounted, Vector, cross, cuboid, dot, gradient_error_by_region, integrals_by_region, join, length,
@@ -1928,4 +1928,329 @@ fn separate_parts_are_valid_and_do_not_match() {
 fn cells_to_nodes(degree: Degree, cells: [usize; 3]) -> usize {
     let order = if degree == Degree::Linear { 1 } else { 2 };
     cells.iter().map(|n| order * n + 1).product()
+}
+
+// Contacts that end inside faces, gaps and edges.
+
+/// Plate of 140 x 60 x 10 mm with a bottom at 300 K, and on it a chip of 8 x 8 mm that releases 10 W, and a wide one that releases nothing. One surface holds both contacts. Faces of 10 mm on the plate
+/// are too large for the small one, whatever the wide one allows: its flux must not follow from that of the other.
+#[test]
+fn separate_contacts_do_not_share_multipliers() {
+    for degree in DEGREES {
+        for distance in [0.0, 0.01, 0.03] {
+            let plate = cuboid(degree, "plate", [0.0, 0.0, -0.01], [0.14, 0.06, 0.0], [14, 6, 2]);
+            let low = 0.081 - distance;
+            let small = cuboid(degree, "small", [low, 0.021, 0.0], [low + 0.008, 0.029, 0.004], [4, 4, 2]);
+            let wide = cuboid(degree, "wide", [0.092, 0.004, 0.0], [0.138, 0.056, 0.004], [9, 10, 2]);
+            let mut data = join([plate, small, wide]);
+            let chips: Vec<_> = data.surfaces.iter().filter(|(name, _)| name.ends_with("_z0")).collect();
+            let chips = match (&chips[1].1, &chips[2].1) {
+                (Triangles::Tri3(a), Triangles::Tri3(b)) => Triangles::Tri3([&a[..], b].concat()),
+                (Triangles::Tri6(a), Triangles::Tri6(b)) => Triangles::Tri6([&a[..], b].concat()),
+                _ => unreachable!("one degree"),
+            };
+            data.surfaces.push(("chips".into(), chips));
+
+            let error = Mesh::with_ties(data.clone(), &[tie("glue", "plate_z1", "chips")]);
+            assert_eq!(error.expect_err("too coarse"), MeshError::TieTooCoarse("glue".into()), "{degree:?}");
+
+            let mesh = tied(data, &[tie("glue", "chips", "plate_z1")]);
+            let model = ConductionModel {
+                conductivities: named([
+                    ("plate", isotropic(20.0)),
+                    ("small", isotropic(100.0)),
+                    ("wide", isotropic(100.0)),
+                ]),
+                prescribed: ["plate_z0".to_owned()].into(),
+                ..Default::default()
+            };
+            let loads = ThermalLoads {
+                temperatures: named([("plate_z0", Value::Uniform(300.0))]),
+                sources: named([("small", Value::Uniform(10.0 / (0.008 * 0.008 * 0.004)))]),
+                ..Default::default()
+            };
+            let found = solve(&mesh, &model, &loads);
+            let coldest = found.values.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(coldest >= 300.0 - 1e-9, "{degree:?}: {coldest} K without any cooling");
+        }
+    }
+}
+
+/// A wide pad with a rib of 4 x 50 mm in one body, whose rib releases 40 W into a plate at 300 K below. Under the rib, no vertex of a plate with faces of 10 mm is covered well, and the flux there does not follow from
+/// that under the pad.
+#[test]
+fn a_rib_thinner_than_the_faces_is_not_guessed() {
+    for degree in DEGREES {
+        let inner = |low: f64, high: f64, cells: usize| -> Vec<f64> {
+            (0..=cells).map(|i| low + (high - low) * i as f64 / cells as f64).collect()
+        };
+        let x = [inner(0.015, 0.065, 15), inner(0.065, 0.105, 12)[1..].to_vec()].concat();
+        let y = [
+            inner(0.01, 0.023, 4),
+            inner(0.023, 0.027, 2)[1..].to_vec(),
+            inner(0.027, 0.05, 7)[1..].to_vec(),
+        ];
+        let mut body = grid(degree, [&x, &y.concat(), &[0.0, 0.003, 0.006]]);
+        // Elements beside the rib are left out, and with them their nodes.
+        let corners: Vec<[usize; 4]> = match &body.elements {
+            Elements::Tet4(all) => all.clone(),
+            Elements::Tet10(all) => {
+                all.iter().map(|nodes| [nodes[0], nodes[1], nodes[2], nodes[3]]).collect()
+            }
+        };
+        let centre =
+            |e: usize, d: usize| corners[e].iter().map(|&node| body.nodes[node][d]).sum::<f64>() / 4.0;
+        let is_rib = |e: usize| centre(e, 0) < 0.065;
+        let is_kept = |e: usize| !is_rib(e) || (0.023..0.027).contains(&centre(e, 1));
+        let kept: Vec<usize> = (0..corners.len()).filter(|&e| is_kept(e)).collect();
+        body.regions = vec![("body".into(), kept)];
+        let plate = cuboid(degree, "plate", [0.0, 0.0, -0.01], [0.12, 0.06, 0.0], [12, 6, 2]);
+        let data = join([plate, separate(&body)]);
+
+        let error = Mesh::with_ties(data.clone(), &[tie("glue", "plate_z1", "body_z0")]);
+        let error = error.map(|_| ()).expect_err("too coarse");
+        assert_eq!(error, MeshError::TieTooCoarse("glue".into()), "{degree:?}");
+
+        let mesh = tied(data, &[tie("glue", "body_z0", "plate_z1")]);
+        let model = ConductionModel {
+            conductivities: named([("plate", isotropic(20.0)), ("body", isotropic(100.0))]),
+            prescribed: ["plate_z0".to_owned()].into(),
+            ..Default::default()
+        };
+        let source = |x: Vector| if x[0] < 0.065 { 40.0 / (0.05 * 0.004 * 0.006) } else { 0.0 };
+        let loads = ThermalLoads {
+            temperatures: named([("plate_z0", Value::Uniform(300.0))]),
+            sources: named([("body", Value::Function(&source))]),
+            ..Default::default()
+        };
+        let found = solve(&mesh, &model, &loads);
+        let coldest = found.values.iter().copied().fold(f64::INFINITY, f64::min);
+        println!("{degree:?}, rib: {coldest} K");
+        assert!(coldest >= 290.0, "{degree:?}: {coldest} K without any cooling");
+    }
+}
+
+/// Plate of 60 x 60 x 10 mm under chips of many sizes and places, 0.2 mm above it, each with the coarser or the finer side as the dependent one. Closing a uniform gap needs no larger shift than this gap. Then the surfaces
+/// are 0.2 mm apart nowhere, and a uniform temperature and a rotation fit.
+#[test]
+fn gaps_over_part_of_a_surface_close_without_distortion() {
+    const GAP: f64 = 2e-4;
+    // Golden ratio steps fill the ranges evenly.
+    let step = |i: usize, k: usize| (i as f64 * [0.618_034, 0.754_878, 0.569_840, 0.413_612][k]).fract();
+    for degree in DEGREES {
+        let (mut refused, mut farthest) = (0, 0.0_f64);
+        for i in 1..=40 {
+            let size = [0, 1].map(|k| 0.012 + 0.028 * step(i, k));
+            let low = [0, 1].map(|k| (0.06 - size[k]) * step(i, 2 + k));
+            let plate = cuboid(degree, "plate", [0.0, 0.0, -0.01], [0.06, 0.06, 0.0], [12, 12, 2]);
+            let high = [low[0] + size[0], low[1] + size[1], 0.006];
+            let chip = cuboid(degree, "chip", [low[0], low[1], GAP], high, [4, 4, 1]);
+            let data = join([plate, chip]);
+            for ties in both_ways("plate_z1", "chip_z0") {
+                match Mesh::with_ties(data.clone(), std::slice::from_ref(&ties)) {
+                    Ok(mesh) => {
+                        for (now, before) in mesh.nodes().iter().zip(&data.nodes) {
+                            farthest = farthest.max(length(std::array::from_fn(|d| now[d] - before[d])));
+                        }
+                    }
+                    Err(MeshError::TieTooCoarse(_)) => refused += 1,
+                    Err(error) => panic!("{degree:?}, chip {i}, {} depends: {error}", ties.dependent),
+                }
+            }
+        }
+        println!("{degree:?}: {refused} of 80 refused, farthest move {:.3} gaps", farthest / GAP);
+        assert!(farthest <= 2.0 * GAP, "{degree:?}: moved by {farthest} m");
+        assert!(refused <= 8, "{degree:?}: {refused} of 80 refused");
+    }
+}
+
+/// Chords of 15° leave a gap of 0.03 of their length. The faces of the other side are up to 13 times smaller, and all of them have to take part. With a conductance, every face that is left out insulates.
+/// The heat between the cylinders of 300 and 400 K is `ΔT / Σ R` with the resistances `ln(r₂ / r₁) / (k θ h)` of each and `1 / (h_c θ r h)` of the joint.
+#[test]
+fn much_finer_faces_stay_tied_to_coarse_chords() {
+    const RADII: [f64; 3] = [0.01, 0.02, 0.03];
+    const HEIGHT: f64 = 0.02;
+    let area = FRAC_PI_2 * RADII[1] * HEIGHT;
+    let (k, conductance) = (200.0, 100.0);
+    let resistance = (RADII[2] / RADII[0]).ln() / (k * FRAC_PI_2 * HEIGHT) + 1.0 / (conductance * area);
+    for (around, along) in [(24, 16), (36, 24), (54, 36)] {
+        let data = shells(Degree::Linear, RADII, HEIGHT, [[2, around, along], [2, 6, 4]]);
+        let mesh = tied(data, &[tie("joint", "inside_outer", "outside_inner")]);
+        let covered = mesh.ties()[0].covered_area() / area;
+        let model = ConductionModel {
+            conductivities: named([("inside", isotropic(k)), ("outside", isotropic(k))]),
+            conductances: named([("joint", conductance)]),
+            prescribed: ["inside_inner".to_owned(), "outside_outer".to_owned()].into(),
+            ..Default::default()
+        };
+        let loads = ThermalLoads {
+            temperatures: named([
+                ("inside_inner", Value::Uniform(400.0)),
+                ("outside_outer", Value::Uniform(300.0)),
+            ]),
+            ..Default::default()
+        };
+        let heat = solve(&mesh, &model, &loads).heat.prescribed["inside_inner"] * resistance / 100.0;
+        println!("{around} x {along}: covered {covered:.4}, heat {heat:.4}");
+        assert!((covered - 1.0).abs() < 0.01 && (heat - 1.0).abs() < 0.01, "{around}: {covered}, {heat}");
+    }
+}
+
+/// A uniform flux along the axis through two stacked quarters of a ring. Their round edges are polygons of other chords in each part, also inside the surfaces. A point between chord and arc belongs to another face than the
+/// chords tell, or to none at the end. Chords of an arc of angle φ are `φ / 8` of their length away from it in the middle, which is a tenth for 2 elements per quarter.
+#[test]
+fn a_uniform_flux_passes_round_edges() {
+    let mut errors = Vec::new();
+    for cells in [[2, 3], [4, 6], [8, 12]] {
+        let ring = |name, around: usize, shift: f64| {
+            let data = hollow_cylinder(Degree::Quadratic, [0.005, 0.02], 0.005, [around, around, 2]);
+            moved(part(data, name), move |[x, y, z]| [x, y, z + shift])
+        };
+        let data = join([ring("lower", cells[0], 0.0), ring("upper", cells[1], 0.005)]);
+        let mesh = tied(data, &[tie("joint", "lower_top", "upper_bottom")]);
+        let covered =
+            mesh.ties()[0].covered_area() / (0.5 * FRAC_PI_2 * (0.02_f64.powi(2) - 0.005_f64.powi(2)));
+        let model = ConductionModel {
+            conductivities: named([("lower", isotropic(10.0)), ("upper", isotropic(10.0))]),
+            prescribed: ["lower_bottom".to_owned()].into(),
+            ..Default::default()
+        };
+        // The gradient is 1e4 K/m, over 10 mm.
+        let loads = ThermalLoads {
+            temperatures: named([("lower_bottom", Value::Uniform(300.0))]),
+            fluxes: named([("upper_top", Value::Uniform(1e5))]),
+            ..Default::default()
+        };
+        let found = solve(&mesh, &model, &loads);
+        let exact = mesh.nodes().iter().map(|x| 300.0 + 1e4 * x[2]);
+        let error = found.values.iter().zip(exact).map(|(t, e)| (t - e).abs()).fold(0.0, f64::max) / 100.0;
+        println!("{cells:?}: covered {covered:.6}, error {error:.2e} of the range");
+        errors.push(error);
+    }
+    assert!(errors[0] < 5e-3 && errors[1] < 5e-4 && errors[2] < 1e-4, "{errors:?}");
+}
+
+/// Jumps of a temperature that only one side prescribes, and parts that start at different temperatures. Whatever evens out at once, the heat supplied is the heat stored, and
+/// what has gone through the tie is what the dependent part has lost, apart from what it got from outside. Just after a jump, the closest field in the norm of the heat capacity can lie beyond the given temperatures, but
+/// heat conduction evens this out: after 100 s, it has come further than the 20 mm of the body.
+#[test]
+fn jumps_at_a_tie_conserve_heat() {
+    for degree in DEGREES {
+        for ties in both_ways("lower_z1", "upper_z0") {
+            for (jump, upper) in [(100.0, 300.0), (0.0, 400.0), (100.0, 400.0)] {
+                let case = format!("{degree:?}, {} depends, jump {jump}, upper {upper}", ties.dependent);
+                let data = stacked(degree, [0.02; 2], [0.01; 2], [[3, 3, 2], [4, 4, 2]], &Affine::IDENTITY);
+                let mesh = tied(data, std::slice::from_ref(&ties));
+                let model = ConductionModel {
+                    conductivities: named([("lower", isotropic(4.0)), ("upper", isotropic(30.0))]),
+                    prescribed: ["lower_x0".to_owned()].into(),
+                    ..Default::default()
+                };
+                let problem = TransientConduction::new(&mesh, &model, &capacities(), &SparseCholesky)
+                    .expect("valid model");
+                // The mean of the given temperatures of both parts, as the nodes have them.
+                let start: Vec<_> =
+                    mesh.nodes().iter().map(|x| if x[2] > 1e-6 { upper } else { 300.0 }).collect();
+                let initial = |x: Vector| if x[2] > 1e-6 { upper } else { 300.0 };
+                let loads = ThermalLoads {
+                    temperatures: named([("lower_x0", Value::Uniform(300.0 + jump))]),
+                    ..Default::default()
+                };
+                let held = |values: &[f64], part: usize| {
+                    CAPACITIES[part] * integrals_by_region(&mesh, values, |_, _| 1.0)[part]
+                };
+                let depends = part_of(&mesh, &ties.dependent);
+                let scale = held(&start, 0) + held(&start, 1);
+                let mut range = [0.0; 2];
+                let output = |state: &_| {
+                    let state: &thermo_fem::thermal::TransientTemperature = state;
+                    let supplied = state.heat.prescribed["lower_x0"];
+                    let now = held(&state.values, 0) + held(&state.values, 1);
+                    let at = state.time;
+                    assert!((state.stored - supplied).abs() <= 1e-10 * scale, "{case}, {at} s: {supplied} J");
+                    assert!((now - scale - supplied).abs() <= 1e-10 * scale, "{case}, {at} s: {now} J held");
+                    let gained = held(&state.values, depends) - held(&start, depends);
+                    let outside = if depends == 0 { supplied } else { 0.0 };
+                    let through = state.heat.interfaces["tie"];
+                    let missing = gained - outside + through;
+                    assert!(
+                        missing.abs() <= 1e-10 * scale,
+                        "{case}, {at} s: {missing} J, {through} J through"
+                    );
+                    range = [f64::INFINITY, f64::NEG_INFINITY];
+                    for &value in &state.values {
+                        range = [range[0].min(value), range[1].max(value)];
+                    }
+                    if at == 0.0 {
+                        println!("{case}: {range:.1?} K");
+                    }
+                };
+                let intervals = [Interval { end: 1.0, steps: 4 }, Interval { end: 100.0, steps: 10 }];
+                problem
+                    .solve(Value::Function(&initial), &loads, &intervals, TimeMethod::default(), output)
+                    .expect("valid loads");
+                let [low, high] = [300.0, upper.max(300.0 + jump)];
+                assert!(range[0] > low - 1.0 && range[1] < high + 1.0, "{case}: {range:?} K");
+            }
+        }
+    }
+}
+
+/// Mistakes in the choice of surfaces are named, not hidden by a message about coincident nodes, and nothing is tied twice or left open without an error.
+#[test]
+fn unsuitable_surfaces_are_refused() {
+    for degree in DEGREES {
+        let data = stacked(degree, [0.02; 2], [0.01; 2], [[2, 2, 1], [2, 2, 1]], &Affine::IDENTITY);
+        let refused = |data: &MeshData, ties: &[TiedSurfaces]| {
+            Mesh::with_ties(data.clone(), ties).expect_err("unsuitable surfaces")
+        };
+        let error = refused(&data, &[tie("t", "lower_z2", "upper_z0")]);
+        assert_eq!(error, MeshError::TieSurface { tie: "t".into(), surface: "lower_z2".into() });
+        let error = refused(&data, &[tie("t", "lower_z1", "lower_z1")]);
+        assert_eq!(error, MeshError::TiedToItself { tie: "t".into(), surface: "lower_z1".into() });
+
+        // Two foils above each other, both within a tenth of the 10 mm of a face.
+        let base = cuboid(degree, "base", [0.0, 0.0, -0.01], [0.04, 0.04, 0.0], [4, 4, 1]);
+        let foil = |name, z| cuboid(degree, name, [0.0, 0.0, z], [0.04, 0.04, z + 2e-4], [5, 5, 1]);
+        let mut data = join([base, foil("a", 0.0), foil("b", 5e-4)]);
+        let both = |data: &MeshData, names: [&str; 2]| {
+            let of = |name: &str| {
+                let (_, triangles) = data.surfaces.iter().find(|(other, _)| other == name).expect("surface");
+                triangles.clone()
+            };
+            match names.map(of) {
+                [Triangles::Tri3(a), Triangles::Tri3(b)] => Triangles::Tri3([a, b].concat()),
+                [Triangles::Tri6(a), Triangles::Tri6(b)] => Triangles::Tri6([a, b].concat()),
+                _ => unreachable!("one degree"),
+            }
+        };
+        data.surfaces.push(("foils".into(), both(&data, ["a_z0", "b_z0"])));
+        for ties in both_ways("base_z1", "foils") {
+            let error = refused(&data, &[ties]);
+            assert!(
+                matches!(error, MeshError::TiedTwice { ref surface, .. } if surface == "base_z1"),
+                "{error}"
+            );
+        }
+
+        // Two tiles between two plates, whose common face nothing connects.
+        let tile = |name, x: f64| cuboid(degree, name, [x, 0.0, 0.0], [x + 0.01, 0.01, 0.002], [1, 1, 1]);
+        let plate = |name, z: f64| cuboid(degree, name, [0.0, 0.0, z], [0.02, 0.01, z + 0.01], [3, 2, 1]);
+        let mut data = join([tile("a", 0.0), tile("b", 0.01), plate("under", -0.01), plate("over", 0.002)]);
+        data.surfaces.push(("low".into(), both(&data, ["a_z0", "b_z0"])));
+        data.surfaces.push(("high".into(), both(&data, ["a_z1", "b_z1"])));
+        let ties = [tie("low_glue", "low", "under_z1"), tie("high_glue", "high", "over_z0")];
+        if degree == Degree::Linear {
+            assert!(matches!(refused(&data, &ties), MeshError::CoincidentNodes { .. }));
+        }
+        let all = [&ties[..], &[tie("side", "a_x1", "b_x0")]].concat();
+        // The third tie accounts for the face, whatever else is wrong with parts of one element.
+        if let Err(error) = Mesh::with_ties(data, &all) {
+            assert!(!matches!(error, MeshError::CoincidentNodes { .. }), "{error}");
+        }
+    }
+    // One vertex in the middle of 72 x 72 quadratic cells.
+    let data = stacked(Degree::Quadratic, [0.02; 2], [0.01; 2], [[72, 72, 1], [2, 2, 1]], &Affine::IDENTITY);
+    let error = Mesh::with_ties(data, &[tie("t", "upper_z0", "lower_z1")]).expect_err("too uneven");
+    assert!(matches!(error, MeshError::TieTooUneven { nodes, .. } if nodes > 10_000), "{error}");
 }

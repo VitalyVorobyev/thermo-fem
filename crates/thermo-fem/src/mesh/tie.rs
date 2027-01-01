@@ -16,18 +16,30 @@ mod weights;
 use weights::close_gaps;
 pub(crate) use weights::{Edge, Multiplier, Weights};
 
-/// Largest distance between two faces that are tied, relative to the longest edge of the dependent one. A surface made of chords of 30° leaves
+/// Largest distance between two faces that are tied, relative to the longest edge of both. A surface made of chords of 30° leaves
 /// gaps of 0.07 edge lengths.
 const MAX_GAP: f64 = 0.1;
 /// Largest cosine between the outward normals of two faces that are tied, so at least 120° apart. Faces around a corner do not see each other.
 const MAX_COSINE: f64 = -0.5;
+/// Curved edges are divided until chords are closer to them than this, relative to the length of the edge. Points between an edge and its chord would belong to the wrong face, or to none at the end of the surface.
+const MAX_BEND: f64 = 1e-4;
+/// Largest number of pieces of an edge, enough for a bend of 0.1, as in an arc of 45°.
+const MAX_PIECES: f64 = 10.0;
+/// Largest share of a dependent face that may be covered. More than all of it lies opposite several layers.
+const MAX_COVER: f64 = 1.01;
+/// The same for independent faces. Seen along the normals of a curved dependent surface, its faces overlap a little.
+const MAX_USE: f64 = 1.5;
+/// Largest number of nodes that one dependent vertex may couple with each other. Their part of the matrix is dense and needs about 1 GB.
+const MAX_COUPLED: usize = 10_000;
+/// Largest distance that closing gaps may move a node, relative to the largest gap.
+const MAX_MOVE: f64 = 10.0;
 
 /// Two surfaces that [`Mesh::with_ties`] ties to each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TiedSurfaces {
     /// Name of the tie. It must differ from the names of surfaces.
     pub name: String,
-    /// Surface whose temperatures and displacements follow the other one.
+    /// Surface whose temperatures follow the other one.
     pub dependent: String,
     /// Surface of the other part.
     pub independent: String,
@@ -40,10 +52,7 @@ pub struct Tie {
     covered_area: f64,
     largest_gap: f64,
     pub(crate) pairs: Vec<Pair>,
-    /// For values of their own at every node.
     pub(crate) weights: Weights,
-    /// For displacements, which the copies of a node at a [split](Mesh::split) surface share under the number of the first one.
-    pub(crate) joined: Weights,
 }
 
 impl Tie {
@@ -112,16 +121,27 @@ pub(super) fn tie(mesh: &mut Mesh, ties: &[TiedSurfaces]) -> Result<(), MeshErro
     let original = mesh.nodes.clone();
     let mut used = BTreeSet::new();
     for surfaces in ties {
-        let tie = match mesh.elements {
+        let mut tie = match mesh.elements {
             Elements::Tet4(_) => Builder::<Tri3, 3>::new(mesh, &original, surfaces)?.build(),
             Elements::Tet10(_) => Builder::<Tri6, 6>::new(mesh, &original, surfaces)?.build(),
         }?;
         // Otherwise, ties could depend on each other in a circle.
-        let weights = tie.weights.without(&original, |node| used.contains(&node));
-        let weights = weights.ok_or_else(|| tie.too_coarse())?;
-        let tie = Tie { weights: weights.clone(), joined: weights, ..tie };
+        let is_used = |node: usize| used.contains(&node);
+        let spread =
+            tie.weights.spread(&original).and_then(|spread| spread.without(&original, is_used, |_| false));
+        let spread = spread.ok_or_else(|| tie.too_coarse())?;
         let before = mesh.nodes.clone();
-        close_gaps(&mut mesh.nodes, &tie.weights, |node| used.contains(&node));
+        close_gaps(&mut mesh.nodes, &tie.weights, &spread, is_used);
+        // Rounding of the coordinates can look like a gap.
+        let size = mesh.nodes.iter().flatten().fold(0.0, |size: f64, x| size.max(x.abs()));
+        let limit = MAX_MOVE * tie.largest_gap + 1e-9 * size;
+        for vertex in &spread.multipliers {
+            let moved = length(sub(mesh.nodes[vertex.node], before[vertex.node]));
+            if moved.is_nan() || moved > limit {
+                return Err(MeshError::TieGap { tie: tie.name().into(), node: mesh.node_tags[vertex.node] });
+            }
+        }
+        tie.weights = spread;
         straighten(mesh, &before, &tie.weights);
         used.extend(tie.nodes(mesh));
         mesh.ties.push(tie);
@@ -138,7 +158,9 @@ pub(super) fn update(mesh: &mut Mesh) -> Result<(), MeshError> {
             Elements::Tet4(_) => weights_of::<Tri3, 3>(mesh, tie)?,
             Elements::Tet10(_) => weights_of::<Tri6, 6>(mesh, tie)?,
         };
-        let weights = weights.and_then(|weights| weights.without(&mesh.nodes, |node| used.contains(&node)));
+        let weights = weights
+            .spread(&mesh.nodes)
+            .and_then(|weights| weights.without(&mesh.nodes, |node| used.contains(&node), |_| false));
         tie.weights = weights.ok_or_else(|| tie.too_coarse())?;
         used.extend(tie.nodes(mesh));
     }
@@ -149,7 +171,7 @@ pub(super) fn update(mesh: &mut Mesh) -> Result<(), MeshError> {
 fn weights_of<S: ReferenceElement<2, N>, const N: usize>(
     mesh: &Mesh,
     tie: &Tie,
-) -> Result<Option<Weights>, MeshError> {
+) -> Result<Weights, MeshError> {
     Ok(Weights::new::<S, N>(mesh, &tied_faces(mesh, &mesh.nodes, tie.dependent())?, &tie.pairs))
 }
 
@@ -209,6 +231,8 @@ struct Builder<'m, S, const N: usize> {
 
 /// Common part of two faces, given by their positions in both sides.
 struct Overlap {
+    /// Its share of the area of each face.
+    shares: [f64; 2],
     faces: [usize; 2],
     points: Vec<TiePoint>,
     /// Largest distance between the faces.
@@ -223,9 +247,14 @@ struct TiedFace<const N: usize> {
     normal: [f64; 3],
     area: f64,
     longest_edge: f64,
+    /// Number of straight pieces that stand for the edges between the corners 0-1, 1-2 and 2-0.
+    pieces: [usize; 3],
     /// Smallest and largest coordinates.
     bounds: [[f64; 3]; 2],
 }
+
+/// Corners at the ends of the edges of a face.
+const EDGES: [[usize; 2]; 3] = [[0, 1], [1, 2], [2, 0]];
 
 /// Faces of the surface `name` with the given coordinates of all nodes.
 fn tied_faces<const N: usize>(
@@ -241,14 +270,24 @@ fn tied_faces<const N: usize>(
         let bound = |better: fn(f64, f64) -> f64| {
             x.iter().skip(1).fold(x[0], |b, x| std::array::from_fn(|i| better(b[i], x[i])))
         };
-        let edges = [[0, 1], [1, 2], [2, 0]].map(|[a, b]| length(sub(x[a], x[b])));
+        let lengths = EDGES.map(|[a, b]| length(sub(x[a], x[b])));
+        let normal = scaled(1.0 / length(area), area);
+        let pieces = std::array::from_fn(|i| {
+            let [a, b] = EDGES[i];
+            // The mid-edge nodes are in the same order as the edges. Only the bend in the plane of the face matters.
+            let Some(&mid) = x.get(3 + i) else { return 1 };
+            let across = scaled(1.0 / lengths[i], cross(normal, sub(x[b], x[a])));
+            let bend = dot(sub(mid, x[a]), across).abs() / lengths[i];
+            (bend / MAX_BEND).sqrt().ceil().clamp(1.0, MAX_PIECES) as usize
+        });
         TiedFace {
+            pieces,
             face: facet.face,
             nodes: ids,
             x,
-            normal: scaled(1.0 / length(area), area),
+            normal,
             area: length(area),
-            longest_edge: edges.into_iter().fold(0.0, f64::max),
+            longest_edge: lengths.into_iter().fold(0.0, f64::max),
             bounds: [bound(f64::min), bound(f64::max)],
         }
     });
@@ -271,6 +310,7 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
                 surfaces: [surfaces.dependent.clone(), surfaces.independent.clone()],
             });
         }
+        self.check_layers(&overlaps)?;
         let points = overlaps.iter().flat_map(|overlap| &overlap.points);
         let covered_area = points.map(|point| point.measure).sum();
         let largest_gap = overlaps.iter().map(|overlap| overlap.gap).fold(0.0, f64::max);
@@ -280,10 +320,29 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
                 Pair { faces, points }
             });
         let pairs: Vec<_> = pairs.collect();
-        let weights = Weights::new::<S, N>(self.mesh, &self.sides[0], &pairs)
-            .ok_or_else(|| MeshError::TieTooCoarse(self.surfaces.name.clone()))?;
-        let joined = weights.clone();
-        Ok(Tie { surfaces: self.surfaces.clone(), covered_area, largest_gap, pairs, weights, joined })
+        let weights = Weights::new::<S, N>(self.mesh, &self.sides[0], &pairs);
+        let coupled = weights.multipliers.iter().map(|multiplier| multiplier.weights.len()).max();
+        if let Some(nodes) = coupled.filter(|&nodes| nodes > MAX_COUPLED) {
+            return Err(MeshError::TieTooUneven { tie: self.surfaces.name.clone(), nodes });
+        }
+        Ok(Tie { surfaces: self.surfaces.clone(), covered_area, largest_gap, pairs, weights })
+    }
+
+    /// Checks that no face lies opposite several layers of the other surface, which would all be tied to it.
+    fn check_layers(&self, overlaps: &[Overlap]) -> Result<(), MeshError> {
+        let names = [&self.surfaces.dependent, &self.surfaces.independent];
+        for (side, limit) in [MAX_COVER, MAX_USE].into_iter().enumerate() {
+            let mut covered = vec![0.0; self.sides[side].len()];
+            for overlap in overlaps {
+                covered[overlap.faces[side]] += overlap.shares[side];
+            }
+            if let Some(face) = covered.iter().position(|&share| share > limit) {
+                let element = self.mesh.element_tags[self.sides[side][face].face.element];
+                let (tie, surface) = (self.surfaces.name.clone(), names[side].clone());
+                return Err(MeshError::TiedTwice { tie, surface, element });
+            }
+        }
+        Ok(())
     }
 
     /// Common parts of all faces, by dependent face.
@@ -298,10 +357,11 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
         let mut order: Vec<_> = (0..independent.len()).collect();
         order.sort_by(|&a, &b| independent[a].bounds[0][axis].total_cmp(&independent[b].bounds[0][axis]));
         let widest = independent.iter().map(|f| f.bounds[1][axis] - f.bounds[0][axis]).fold(0.0, f64::max);
+        let longest = independent.iter().map(|face| face.longest_edge).fold(0.0, f64::max);
 
         let of_face = |d: usize| {
             let face = &dependent[d];
-            let reach = MAX_GAP * face.longest_edge;
+            let reach = MAX_GAP * face.longest_edge.max(longest);
             let [low, high] = [face.bounds[0][axis] - reach - widest, face.bounds[1][axis] + reach];
             let first = order.partition_point(|&i| independent[i].bounds[0][axis] < low);
             let mut found = Vec::new();
@@ -312,66 +372,96 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
                         && other.bounds[0][k] <= face.bounds[1][k] + reach
                 });
                 if is_near && dot(face.normal, other.normal) < MAX_COSINE {
-                    let (points, gap) = self.common_part(face, other)?;
-                    if !points.is_empty() {
-                        found.push(Overlap { faces: [d, i], points, gap });
-                    }
+                    found.extend(self.common_part([d, i])?);
                 }
             }
             // The order along the axis is arbitrary for equal coordinates.
             found.sort_by_key(|overlap| overlap.faces[1]);
             Ok(found)
         };
-        let found: Vec<Vec<_>> =
-            (0..dependent.len()).into_par_iter().map(of_face).collect::<Result<_, MeshError>>()?;
+        // Of several errors, always the same one.
+        let found: Vec<Result<Vec<_>, MeshError>> =
+            (0..dependent.len()).into_par_iter().map(of_face).collect();
+        let found = found.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(found.into_iter().flatten().collect())
     }
 
-    /// Integration points on the common part of two faces, seen along the normal of the dependent one, and the largest distance there.
-    fn common_part(
-        &self,
-        face: &TiedFace<N>,
-        other: &TiedFace<N>,
-    ) -> Result<(Vec<TiePoint>, f64), MeshError> {
+    /// Common part of two faces, seen along the normal of the dependent one. None if there is none or they are too far apart.
+    fn common_part(&self, faces: [usize; 2]) -> Result<Option<Overlap>, MeshError> {
+        let [face, other] = [0, 1].map(|side| &self.sides[side][faces[side]]);
         let origin = face.x[0];
         let axes = tangents(face.normal);
         let flat = |x: [f64; 3]| axes.map(|axis| dot(sub(x, origin), axis));
-        let corners = |face: &TiedFace<N>| [0, 1, 2].map(|corner| flat(face.x[corner]));
-        // Seen from the dependent side, the other triangle runs clockwise.
-        let (own, [a, b, c]) = (corners(face), corners(other));
-        let polygon = clip(&own, &[a, c, b]);
-        let mut points = Vec::new();
-        let mut largest: f64 = 0.0;
-        for i in 1..polygon.len().saturating_sub(1) {
-            let triangle = [polygon[0], polygon[i], polygon[i + 1]];
-            let area = signed_area(&triangle);
-            if area <= 1e-14 * face.area {
-                continue;
-            }
-            for rule in TRI_7.points {
-                let [s, t] = rule.xi;
-                let at: [f64; 2] = std::array::from_fn(|k| {
-                    (1.0 - s - t) * triangle[0][k] + s * triangle[1][k] + t * triangle[2][k]
-                });
-                let located = [face, other].map(|face| locate::<S, N>(&face.x, &flat, at));
-                let [Some(own), Some(others)] = located else {
-                    let element = self.mesh.element_tags[face.face.element];
-                    return Err(MeshError::TieTooCurved { tie: self.surfaces.name.clone(), element });
-                };
-                let position = |face: &TiedFace<N>, xi| interpolate(&face.x, &S::values(xi));
-                let gap = dot(sub(position(other, others), position(face, own)), face.normal).abs();
-                if gap > MAX_GAP * face.longest_edge {
-                    return Ok((Vec::new(), 0.0));
+        let own = triangles::<S, N>(face, &flat);
+        // Seen from the dependent side, the other triangles run clockwise.
+        let others = triangles::<S, N>(other, &flat).into_iter().map(|[a, b, c]| [a, c, b]);
+        let others: Vec<_> = others.collect();
+        let size = |triangles: &[[[f64; 2]; 3]]| triangles.iter().map(signed_area).sum::<f64>();
+        let sizes = [size(&own), size(&others)];
+        let most = MAX_GAP * face.longest_edge.max(other.longest_edge);
+        let (mut points, mut largest, mut common) = (Vec::new(), 0.0_f64, 0.0);
+        for (own, others) in own.iter().flat_map(|own| others.iter().map(move |others| (own, others))) {
+            // A piece that lies beyond a strongly curved edge runs the other way around, and another one covers the same place once too often.
+            let sign = signed_area(own).signum() * signed_area(others).signum();
+            let polygon = clip(&counterclockwise(own), &counterclockwise(others));
+            for i in 1..polygon.len().saturating_sub(1) {
+                let triangle = [polygon[0], polygon[i], polygon[i + 1]];
+                let area = signed_area(&triangle);
+                if area <= 1e-14 * face.area {
+                    continue;
                 }
-                largest = largest.max(gap);
-                let normal = map_surface::<S, N>(&face.x, own).area_vector;
-                // Area on the curved face for an area in the plane.
-                let slope = length(normal) / dot(normal, face.normal).abs();
-                points.push(TiePoint { xi: [own, others], measure: 2.0 * area * rule.weight * slope });
+                common += sign * area;
+                for rule in TRI_7.points {
+                    let [s, t] = rule.xi;
+                    let at: [f64; 2] = std::array::from_fn(|k| {
+                        (1.0 - s - t) * triangle[0][k] + s * triangle[1][k] + t * triangle[2][k]
+                    });
+                    let found = |face: &TiedFace<N>| {
+                        locate::<S, N>(&face.x, &flat, at).ok_or_else(|| MeshError::TieTooCurved {
+                            tie: self.surfaces.name.clone(),
+                            element: self.mesh.element_tags[face.face.element],
+                        })
+                    };
+                    let xi = [found(face)?, found(other)?];
+                    let position = |face: &TiedFace<N>, xi| interpolate(&face.x, &S::values(xi));
+                    let gap = dot(sub(position(other, xi[1]), position(face, xi[0])), face.normal).abs();
+                    if gap > most {
+                        return Ok(None);
+                    }
+                    largest = largest.max(gap);
+                    let normal = map_surface::<S, N>(&face.x, xi[0]).area_vector;
+                    // Area on the curved face for an area in the plane.
+                    let slope = length(normal) / dot(normal, face.normal).abs();
+                    points.push(TiePoint { xi, measure: sign * 2.0 * area * rule.weight * slope });
+                }
             }
         }
-        Ok((points, largest))
+        let shares = sizes.map(|size| common / size);
+        Ok((!points.is_empty()).then_some(Overlap { shares, faces, points, gap: largest }))
     }
+}
+
+/// Triangles in the plane of `flat` that make up a face: that of its corners, or around its centre if edges are curved. The area of some can be negative.
+fn triangles<S: ReferenceElement<2, N>, const N: usize>(
+    face: &TiedFace<N>,
+    flat: &impl Fn([f64; 3]) -> [f64; 2],
+) -> Vec<[[f64; 2]; 3]> {
+    const CORNERS: [[f64; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    let corners = [0, 1, 2].map(|corner| flat(face.x[corner]));
+    if face.pieces == [1; 3] {
+        return vec![corners];
+    }
+    let centre = std::array::from_fn(|k| corners.iter().map(|x| x[k]).sum::<f64>() / 3.0);
+    let mut outline = Vec::new();
+    for ([a, b], pieces) in EDGES.into_iter().zip(face.pieces) {
+        outline.extend((0..pieces).map(|piece| {
+            let share = piece as f64 / pieces as f64;
+            let xi = std::array::from_fn(|k| CORNERS[a][k] + share * (CORNERS[b][k] - CORNERS[a][k]));
+            flat(interpolate(&face.x, &S::values(xi)))
+        }));
+    }
+    let next = outline.iter().cycle().skip(1);
+    outline.iter().zip(next).map(|(&a, &b)| [centre, a, b]).collect()
 }
 
 /// Reference coordinates of the point of a face that `flat` maps to `target`, by Newton's method. The mapping of a flat face with
@@ -433,6 +523,10 @@ fn clip(triangle: &[[f64; 2]; 3], other: &[[f64; 2]; 3]) -> Vec<[f64; 2]> {
         polygon = next;
     }
     polygon
+}
+
+fn counterclockwise(&[a, b, c]: &[[f64; 2]; 3]) -> [[f64; 2]; 3] {
+    if signed_area(&[a, b, c]) < 0.0 { [a, c, b] } else { [a, b, c] }
 }
 
 fn signed_area([a, b, c]: &[[f64; 2]; 3]) -> f64 {

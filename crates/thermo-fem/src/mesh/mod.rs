@@ -204,12 +204,14 @@ impl Mesh {
     }
 
     /// Like [`new`](Self::new), and ties pairs of surfaces whose triangles do not match, for parts that were meshed one by one. Each part of the dependent surface follows the face of the other
-    /// one that lies opposite, so a surface can be larger than the other. Faces belong to the tie if they are closer than a tenth of the longest edge and their normals point at each other.
+    /// one that lies opposite, so a surface can be larger than the other. Faces belong to the tie if they are closer than a tenth of the longest edge of both and their normals point at each other. Others are left out without an error, so check [`Tie::covered_area`].
     ///
     /// Nodes of both surfaces may coincide, but must not be shared. If the surfaces do not fit exactly, as with curved ones, the nodes of the dependent
-    /// surface move so that gaps and overlaps vanish on average. Then rigid motions of the whole body cause no stress.
+    /// surface move so that gaps and overlaps vanish on average, as they have to for a rotation of the whole body to fit.
     ///
-    /// Choose the surface that lies entirely on the other one as the dependent one, and then the one with the smaller elements.
+    /// Ties are for heat conduction. [`ElasticError::Tied`](crate::elastic::ElasticError::Tied) refuses them.
+    ///
+    /// Choose the surface that lies entirely on the other one as the dependent one, and then the one with the smaller elements. A dependent surface with much larger elements makes the equations dense, which takes a lot of memory.
     ///
     /// # Errors
     /// The first check that fails. A surface of a tie must lie on the boundary and may belong to one tie only.
@@ -254,7 +256,7 @@ impl Mesh {
     /// open without its neighbour is refused.
     ///
     /// # Errors
-    /// If a surface is unknown or not inside the body, or its sides stay connected everywhere.
+    /// If a surface is unknown or not inside the body, or its sides stay connected everywhere. Also if it cuts a tied surface so that a part of it is too small for the tie.
     pub fn split(&self, surfaces: &[&str]) -> Result<Self, MeshError> {
         let mut mesh = split::split(self, surfaces)?;
         tie::update(&mut mesh)?;

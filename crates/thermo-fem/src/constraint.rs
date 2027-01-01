@@ -181,12 +181,15 @@ impl Elimination {
             }
         }
         // Entries on and above the diagonal. Both triangles must be exactly equal, and sums in another order would not be.
-        let upper = |new: usize| {
-            let mut entries = Vec::new();
+        // Contributions are added up at once: where a coarse surface depends on a fine one, entries have many.
+        let upper = |(sums, columns): &mut (Vec<Option<f64>>, Vec<usize>), new: usize| {
             let mut include = |column: usize, value: f64| {
                 let column = position[column];
                 if column != usize::MAX && column >= new {
-                    entries.push((column, value));
+                    if sums[column].is_none() {
+                        columns.push(column);
+                    }
+                    *sums[column].get_or_insert(0.0) += value;
                 }
             };
             for &(index, factor) in &users[new] {
@@ -197,9 +200,12 @@ impl Elimination {
                     }
                 }
             }
-            merged(entries)
+            columns.sort_unstable();
+            columns.drain(..).map(|column| (column, sums[column].take().unwrap_or(0.0))).collect()
         };
-        let rows: Vec<_> = (0..self.free.len()).into_par_iter().map(upper).collect();
+        let size = self.free.len();
+        let workspace = || (vec![None; size], Vec::new());
+        let rows: Vec<_> = (0..size).into_par_iter().with_min_len(1000).map_init(workspace, upper).collect();
         SymmetricMatrix::from_upper_rows(&rows)
     }
 
@@ -290,24 +296,6 @@ impl Elimination {
         let mut ties: Vec<_> = self.ties.iter().rev().map(|tie| take_forces(tie, &mut residual)).collect();
         ties.reverse();
         Reactions { prescribed, ties }
-    }
-
-    /// Divides quantities at the nodes among the unknowns that caused them by their changes `change`, in proportion to their shares in the
-    /// change of the node. The sum stays the same.
-    pub(crate) fn by_cause(&self, quantities: &[f64], change: &[f64]) -> Vec<f64> {
-        let mut sum = vec![0.0; self.size()];
-        for (index, &quantity) in quantities.iter().enumerate() {
-            match self.row(index) {
-                None => sum[index] += quantity,
-                Some(row) => {
-                    let total: f64 = row.iter().map(|&(other, weight)| weight * change[other]).sum();
-                    if total != 0.0 {
-                        row.iter().for_each(|&(o, weight)| sum[o] += quantity * weight * change[o] / total);
-                    }
-                }
-            }
-        }
-        sum
     }
 }
 

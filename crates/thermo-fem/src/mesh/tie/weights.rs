@@ -6,12 +6,14 @@ use super::{Mesh, Pair, TiedFace, add, cross, dot, length, scaled, sub, tangents
 use crate::element::{ReferenceElement, Tri3};
 use crate::integrate::face_array;
 
-/// Share of a linear face below which its common part with the other side is ignored, because rounding errors in the biorthogonal functions grow as it shrinks.
+/// Share of a face below which its common part with the other side is ignored, because rounding errors in biorthogonal functions grow as it shrinks.
 const MIN_SHARE: f64 = 1e-6;
 /// Smallest pivot of a multiplier relative to its value on faces that are covered entirely.
 const MIN_PIVOT: f64 = 0.3;
 /// Largest coefficient of a mid-edge function in a vertex function. It is 1/12 on flat faces that are covered entirely.
 const MAX_COEFFICIENT: f64 = 0.35;
+/// Largest number of rings of neighbours around a vertex that take over its multiplier.
+const MAX_RINGS: usize = 6;
 /// Vertices that move less than this, relative to the longest edge there, stay where they are.
 const ROUNDING: f64 = 1e-12;
 
@@ -26,6 +28,8 @@ pub(crate) struct Multiplier {
     pub area: f64,
     /// `∫ μ φ dA` with the function `φ` of this vertex after the change of unknowns at mid-edge nodes. None if the vertex has no multiplier.
     pub pivot: Option<f64>,
+    /// Separate patches of the other surface that the faces around the vertex touch.
+    contacts: BTreeSet<usize>,
     /// Mean normal of the surface at the vertex.
     normal: [f64; 3],
 }
@@ -54,18 +58,18 @@ pub(crate) struct Weights {
     pub multipliers: Vec<Multiplier>,
     /// By ascending node. Empty for linear elements.
     pub edges: Vec<Edge>,
-    /// Vertices of the dependent surface that share a face, for each of `multipliers` and by their positions there.
+    /// Vertices of the dependent surface that share a face with a common part, for each of `multipliers` and by their positions there.
     neighbours: Vec<Vec<usize>>,
 }
 
 impl Weights {
-    /// Conditions for the common parts `pairs` of the faces `dependent` with others. Multipliers of vertices whose surroundings are not covered well enough are
-    /// spread over their neighbours. None if there are no others.
+    /// Conditions for the common parts `pairs` of the faces `dependent` with others. Vertices whose surroundings are not covered well enough have no pivot,
+    /// and [`spread`](Self::spread) gives their multipliers to others.
     pub(super) fn new<S: ReferenceElement<2, N>, const N: usize>(
         mesh: &Mesh,
         dependent: &[TiedFace<N>],
         pairs: &[Pair],
-    ) -> Option<Self> {
+    ) -> Self {
         let vertices: BTreeSet<usize> = dependent.iter().flat_map(|face| &face.nodes[..3]).copied().collect();
         let vertices: Vec<_> = vertices.into_iter().collect();
         let position = |node: usize| vertices.partition_point(|&vertex| vertex < node);
@@ -76,6 +80,7 @@ impl Weights {
                 weights: BTreeMap::new(),
                 area: 0.0,
                 pivot: None,
+                contacts: BTreeSet::new(),
                 normal: [0.0; 3],
             })
             .collect();
@@ -84,10 +89,9 @@ impl Weights {
         let mut areas = vec![0.0; vertices.len()];
         for face in dependent {
             let corners = [0, 1, 2].map(|corner| position(face.nodes[corner]));
-            for (i, &corner) in corners.iter().enumerate() {
+            for corner in corners {
                 multipliers[corner].normal = add(multipliers[corner].normal, face.area, face.normal);
                 areas[corner] += face.area;
-                neighbours[corner].extend([corners[(i + 1) % 3], corners[(i + 2) % 3]]);
             }
         }
         for multiplier in &mut multipliers {
@@ -99,6 +103,7 @@ impl Weights {
         for pair in pairs {
             pairs_of.entry((pair.faces[0].element, pair.faces[0].local)).or_default().push(pair);
         }
+        let patches = patches(mesh, pairs);
         let mut pivots = vec![0.0; vertices.len()];
         for face in dependent {
             let Some(pairs) = pairs_of.get(&(face.face.element, face.face.local)) else { continue };
@@ -121,12 +126,19 @@ impl Weights {
                 others.push((face_array::<N>(mesh, *other), sums));
             }
             let areas: [f64; 3] = mass.map(|row| row.iter().sum());
+            if areas.iter().sum::<f64>() < MIN_SHARE * face.area {
+                continue;
+            }
+            let corners = [0, 1, 2].map(|corner| position(face.nodes[corner]));
+            for i in 0..3 {
+                neighbours[corners[i]].extend([corners[(i + 1) % 3], corners[(i + 2) % 3]]);
+                let touched =
+                    pairs.iter().filter_map(|pair| patches.get(&mesh.face_nodes(pair.faces[1]).next()?));
+                multipliers[corners[i]].contacts.extend(touched);
+            }
             // Linear elements have functions that are biorthogonal to the shape functions on each face. Quadratic ones
             // use continuous linear functions (book chapter "Ties").
             let combination = if N == 3 {
-                if areas.iter().sum::<f64>() < MIN_SHARE * face.area {
-                    continue;
-                }
                 let Some(inverse) = inverse(mass) else { continue };
                 std::array::from_fn(|i| inverse[i].map(|entry| areas[i] * entry))
             } else {
@@ -186,24 +198,64 @@ impl Weights {
             }
         }
         let neighbours = neighbours.into_iter().map(|near| near.into_iter().collect()).collect();
-        Self { multipliers, edges: edges.into_values().collect(), neighbours }.spread_uncovered(&mesh.nodes)
+        Self { multipliers, edges: edges.into_values().collect(), neighbours }
     }
 
-    fn spread_uncovered(self, nodes: &[[f64; 3]]) -> Option<Self> {
+    /// The same conditions with the multipliers of vertices without a pivot spread over their neighbours. None if there are no others near, such as where
+    /// a separate common part is smaller than the faces.
+    pub(super) fn spread(&self, nodes: &[[f64; 3]]) -> Option<Self> {
         let kept: Vec<_> = self.multipliers.iter().map(|multiplier| multiplier.pivot.is_some()).collect();
+        let lost = |i: usize| !kept[i] && !self.multipliers[i].weights.is_empty();
+        self.given_to_others(lost, nodes, &kept, |_| false)
+    }
+
+    /// Adds the multipliers of the vertices that are `lost` to those that are `kept`.
+    fn given_to_others(
+        &self,
+        lost: impl Fn(usize) -> bool,
+        nodes: &[[f64; 3]],
+        kept: &[bool],
+        is_known: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
+        // Farther from the next one, an extrapolation would be a guess.
+        const FIRST_RING: usize = 3;
         let mut result = self.clone();
+        // Contacts that a vertex can lose need one that belongs to them alone.
+        let (mut needed, mut held) = (BTreeSet::<usize>::new(), BTreeSet::<usize>::new());
         for (i, multiplier) in self.multipliers.iter().enumerate() {
-            if !kept[i] && !multiplier.weights.is_empty() {
-                for (other, factor) in self.extrapolation(i, nodes, &kept)? {
-                    result.multipliers[other].add(factor, multiplier);
+            if kept[i] && multiplier.contacts.len() == 1 {
+                held.extend(&multiplier.contacts);
+            }
+            if !lost(i) {
+                continue;
+            }
+            // Then the other values do not depend on it, only how the heat is counted.
+            let is_known = multiplier.weights.keys().all(|&node| is_known(node));
+            let distance = if is_known { MAX_RINGS } else { FIRST_RING };
+            match self.extrapolation(i, nodes, kept, distance) {
+                Some(others) => {
+                    for (other, factor) in others {
+                        result.multipliers[other].add(factor, multiplier);
+                    }
                 }
+                None if is_known => {}
+                None => return None,
+            }
+            if !is_known {
+                needed.extend(&multiplier.contacts);
             }
         }
-        kept.contains(&true).then_some(result)
+        needed.is_subset(&held).then_some(result)
     }
 
-    /// Multipliers that are left if those of the vertices that `is_fixed` accepts are spread over their neighbours. None if there are no others near.
-    pub(crate) fn without(&self, nodes: &[[f64; 3]], is_fixed: impl Fn(usize) -> bool) -> Option<Self> {
+    /// Multipliers that are left if those of the vertices that `is_fixed` accepts are spread over their neighbours. Without others near, a condition
+    /// is left out if `is_known` accepts all its nodes, because nothing is left to determine there. None if it does not.
+    pub(crate) fn without(
+        &self,
+        nodes: &[[f64; 3]],
+        is_fixed: impl Fn(usize) -> bool,
+        is_known: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
         let mut kept: Vec<_> = self.multipliers.iter().map(|m| m.pivot.is_some()).collect();
         let position: HashMap<_, _> = self.multipliers.iter().enumerate().map(|(i, m)| (m.node, i)).collect();
         for (kept, multiplier) in kept.iter_mut().zip(&self.multipliers) {
@@ -213,16 +265,11 @@ impl Weights {
         for edge in self.edges.iter().filter(|edge| is_fixed(edge.node)) {
             edge.ends.iter().filter_map(|(end, _)| position.get(end)).for_each(|&end| kept[end] = false);
         }
-        let mut result = self.clone();
-        for (i, multiplier) in self.multipliers.iter().enumerate().filter(|(i, _)| !kept[*i]) {
-            // A vertex that has lost its multiplier before has been spread already.
-            if multiplier.pivot.is_none() {
-                continue;
-            }
-            result.multipliers[i].pivot = None;
-            for (other, factor) in self.extrapolation(i, nodes, &kept)? {
-                result.multipliers[other].add(factor, multiplier);
-            }
+        // A vertex that has lost its multiplier before has been spread already.
+        let lost = |i: usize| !kept[i] && self.multipliers[i].pivot.is_some();
+        let mut result = self.given_to_others(lost, nodes, &kept, is_known)?;
+        for (multiplier, kept) in result.multipliers.iter_mut().zip(&kept) {
+            multiplier.pivot = multiplier.pivot.filter(|_| *kept);
         }
         for (end, coefficient) in result.edges.iter_mut().flat_map(|edge| &mut edge.ends) {
             if !position.get(end).is_some_and(|&end| kept[end]) {
@@ -233,15 +280,16 @@ impl Weights {
     }
 
     /// Weights of vertices near vertex `i` that give the value of every linear function at `i`. In a single row of vertices, they give it
-    /// for constants and along the row. None if none of the vertices that are `kept` is near.
+    /// for constants and along the row. None if none of the vertices that are `kept` is within `first` rings. Only common parts of the surfaces connect vertices, because the flux
+    /// through one contact says nothing about another.
     pub(crate) fn extrapolation(
         &self,
         i: usize,
         nodes: &[[f64; 3]],
         kept: &[bool],
+        first: usize,
     ) -> Option<Vec<(usize, f64)>> {
         // Rings of neighbours until they determine a linear function well. The last ones have to do even if they amplify errors.
-        const MAX_RINGS: usize = 6;
         const WELL_SPREAD: f64 = 0.05;
         const SPREAD: f64 = 1e-3;
         let origin = nodes[self.multipliers[i].node];
@@ -249,10 +297,14 @@ impl Weights {
         let (mut reached, mut ring) = (BTreeSet::from([i]), vec![i]);
         let mut near = Vec::new();
         let mut at = Vec::new();
-        for _ in 0..MAX_RINGS {
+        for distance in 1..=MAX_RINGS {
             let next: BTreeSet<_> = ring.iter().flat_map(|&v| &self.neighbours[v]).copied().collect();
             ring = next.into_iter().filter(|&v| reached.insert(v)).collect();
-            near.extend(ring.iter().copied().filter(|&v| kept[v]));
+            let is_same = |v: usize| !self.multipliers[v].contacts.is_disjoint(&self.multipliers[i].contacts);
+            near.extend(ring.iter().copied().filter(|&v| kept[v] && is_same(v)));
+            if near.is_empty() && distance >= first {
+                return None;
+            }
             let place = |&v: &usize| sub(nodes[self.multipliers[v].node], origin);
             at = near.iter().map(place).map(|x| axes.map(|axis| dot(x, axis))).collect();
             if let (weights, true) = linear_weights(&at, WELL_SPREAD) {
@@ -264,9 +316,38 @@ impl Weights {
     }
 }
 
+/// Number of the connected patch of the independent surface for each node of its faces that take part.
+fn patches(mesh: &Mesh, pairs: &[Pair]) -> HashMap<usize, usize> {
+    fn first(of: &mut HashMap<usize, usize>, node: usize) -> usize {
+        let mut at = node;
+        while let Some(&next) = of.get(&at).filter(|&&next| next != at) {
+            at = next;
+        }
+        // Short ways for the next search.
+        of.insert(node, at);
+        at
+    }
+    let mut of = HashMap::new();
+    for pair in pairs {
+        let mut nodes = mesh.face_nodes(pair.faces[1]);
+        let Some(one) = nodes.next() else { continue };
+        for other in nodes {
+            let [a, b] = [one, other].map(|node| first(&mut of, node));
+            of.insert(a.max(b), a.min(b));
+        }
+    }
+    let nodes: Vec<_> = of.keys().copied().collect();
+    nodes.into_iter().map(|node| (node, first(&mut of, node))).collect()
+}
+
 /// Moves the dependent surface so that the coordinates satisfy the conditions of the tie. Then a rotation satisfies them too. Nodes that `is_fixed` accepts
-/// stay where they are, and so do all if the surfaces fit within rounding.
-pub(super) fn close_gaps(nodes: &mut [[f64; 3]], tie: &Weights, is_fixed: impl Fn(usize) -> bool) {
+/// stay where they are, and so do all if the surfaces fit within rounding. `before` has the conditions before any were spread.
+pub(super) fn close_gaps(
+    nodes: &mut [[f64; 3]],
+    before: &Weights,
+    tie: &Weights,
+    is_fixed: impl Fn(usize) -> bool,
+) {
     const ITERATIONS: usize = 50;
     let vertices = &tie.multipliers;
     let position = |node: usize| vertices.binary_search_by_key(&node, |multiplier| multiplier.node).ok();
@@ -283,7 +364,7 @@ pub(super) fn close_gaps(nodes: &mut [[f64; 3]], tie: &Weights, is_fixed: impl F
         for (vertex, &shift) in vertices.iter().zip(shifts) {
             nodes[vertex.node] = add(nodes[vertex.node], 1.0, shift);
         }
-        for edge in &tie.edges {
+        for edge in tie.edges.iter().filter(|edge| !is_fixed(edge.node)) {
             for (end, coefficient) in edge.ends {
                 let shift = position(end).map_or([0.0; 3], |i| shifts[i]);
                 nodes[edge.node] = add(nodes[edge.node], along_edge(coefficient), shift);
@@ -291,25 +372,15 @@ pub(super) fn close_gaps(nodes: &mut [[f64; 3]], tie: &Weights, is_fixed: impl F
         }
     };
 
-    // First the surface moves by a field that is linear on each face, so that it stays smooth: in each step by the mean distance around a vertex. This converges, because the sum of
-    // `∫ λ_i λ_j dA` over `j` is `∫ λ_i dA`.
+    // First the surface moves by a field that is linear on each face, so that it stays smooth: in each step by the mean distance around a vertex. With
+    // the functions `λ` that are not spread, this always converges: the matrix `∫ λ_i λ_j dA` is positive definite, and its rows divided by their sums `∫ λ_i dA` have
+    // no eigenvalue above one.
     for _ in 0..ITERATIONS {
-        let mut shifts: Vec<_> = vertices
-            .iter()
-            .map(|vertex| match vertex.pivot {
-                Some(_) => scaled(-1.0 / vertex.area, gap(nodes, vertex)),
-                None => [0.0; 3],
-            })
-            .collect();
-        // Uncovered vertices go with their neighbours.
-        for (i, vertex) in vertices.iter().enumerate() {
-            let near = tie.neighbours[i].iter().filter(|&&j| vertices[j].pivot.is_some());
-            let count = near.clone().count();
-            if vertex.pivot.is_none() && !is_fixed(vertex.node) && count > 0 {
-                let sum = near.fold([0.0; 3], |sum, &j| add(sum, 1.0, shifts[j]));
-                shifts[i] = scaled(1.0 / count as f64, sum);
-            }
-        }
+        let shift = |vertex: &Multiplier| match vertex.area > 0.0 && !is_fixed(vertex.node) {
+            true => scaled(-1.0 / vertex.area, gap(nodes, vertex)),
+            false => [0.0; 3],
+        };
+        let shifts: Vec<_> = before.multipliers.iter().map(shift).collect();
         if shifts.iter().enumerate().all(is_rounding) {
             break;
         }

@@ -58,7 +58,7 @@ pub(super) struct Variable {
     /// The same without [peaks](Table::without_peaks).
     without_peaks: Vec<Table<1, 1>>,
     /// Elements whose heat capacity depends on the temperature, ascending.
-    storing: Vec<usize>,
+    pub(super) storing: Vec<usize>,
     /// Sums of the traces of the conductivities that meet at a node, for every combination that occurs and depends on the temperature.
     at_nodes: Vec<Table<1, 1>>,
     /// Entry of `at_nodes` for every node.

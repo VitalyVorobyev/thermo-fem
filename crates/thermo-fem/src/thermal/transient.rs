@@ -224,7 +224,7 @@ impl<'a> TransientConduction<'a> {
     ///
     /// Loads may jump only at the ends of intervals. There, a step uses the values that its own interval gives.
     /// Prescribed temperatures take effect at once, also at time 0, where they replace
-    /// `initial`. So does a [tie](crate::mesh::Tie) without conductance: its dependent side starts from the temperature of the other one. Other nodes do not jump. The output at the end of an interval shows the state before a jump there.
+    /// `initial`. Other nodes do not jump, except near a [tie](crate::mesh::Tie) without conductance: where temperatures differ across it, they even out at once without a loss of heat. The output at the end of an interval shows the state before a jump there.
     ///
     /// Each call factorizes once for each step size; sizes that differ only by rounding count as the same. With radiation, a factorization is also
     /// replaced when the temperature has changed too much for it. The same holds for conductivities and heat capacities that depend on the temperature.
@@ -543,7 +543,6 @@ impl<'a> TransientConduction<'a> {
         // If no heat capacity is constant, the reference moves with the solution anyway.
         let capacity: f64 = self.nodal_capacity.iter().sum();
         let weighted: f64 = initial.iter().zip(&self.nodal_capacity).map(|(value, c)| value * c).sum();
-        let initial = self.system.elimination.tied(initial);
         let reference = if capacity > 0.0 { weighted / capacity } else { initial[0] };
         let values: Vec<f64> = initial.iter().map(|value| value - reference).collect();
         // The heat of a jump at time 0 starts from these, also where temperatures are prescribed.
@@ -600,22 +599,73 @@ impl<'a> TransientConduction<'a> {
     ) -> Result<Flows, ThermalError> {
         let time = Instant::After { time: state.time, distance };
         let (values, owners) = self.system.prescribed_values(case, time)?;
-        let elimination = &self.system.elimination;
+        let mut heat = vec![0.0; values.len()];
         let before = state.values.clone();
-        // Dependent nodes of ties follow.
-        state.values = elimination.expand(&elimination.restrict(&before), &values);
-        let change: Vec<_> = state.values.iter().zip(&before).map(|(now, before)| now - before).collect();
-        let mut heat: Vec<_> =
-            self.nodal_capacity.iter().zip(&change).map(|(c, change)| c * change).collect();
+        for node in (0..values.len()).filter(|&node| owners[node].is_some()) {
+            heat[node] = self.nodal_capacity[node] * (values[node] - before[node]);
+            state.values[node] = values[node];
+        }
         if state.values != before {
             let before = Before { temperature: &before, reference: case.reference };
             let stored = self.system.variable_stored_by_cause(&state.values, case.reference, before);
             heat.iter_mut().zip(stored).for_each(|(heat, stored)| *heat += stored);
         }
+        state.heat.add_prescribed(&owners, &heat);
+        self.even_out(state, case, time, (&values, &owners))?;
         self.system.check_tables(&state.values, case.reference)?;
-        state.heat.add_prescribed(&owners, &elimination.by_cause(&heat, &change));
         let (load, heat) = self.system.load(case, time)?;
         self.flows(case, time, &state.values, &load, heat)
+    }
+
+    /// Lets the temperatures satisfy the ties after a jump. They become the closest ones in the norm of the heat capacity, like in a step without duration:
+    /// heat only moves between nodes near the tie (book chapter "Ties").
+    fn even_out(
+        &self,
+        state: &mut TransientTemperature,
+        case: Case<'_>,
+        time: Instant,
+        (values, owners): (&[f64], &[Option<&str>]),
+    ) -> Result<(), ThermalError> {
+        const ROUNDING: f64 = 1e-12;
+        let system = &self.system;
+        let largest = |values: &mut dyn Iterator<Item = f64>| values.fold(0.0, |a: f64, b| a.max(b.abs()));
+        let tied = system.elimination.tied(state.values.clone());
+        let difference = largest(&mut tied.iter().zip(&state.values).map(|(a, b)| a - b));
+        if difference <= ROUNDING * (case.reference.abs() + largest(&mut state.values.iter().copied())) {
+            return Ok(());
+        }
+
+        // With the structure of the matrices of all steps.
+        let matrix = self.capacity.plus_scaled(0.0, &system.matrix);
+        let load = matrix.multiply(&state.values);
+        let after = if system.variable.storing.is_empty() {
+            let reduced = system.elimination.reduce_load(&matrix, &load, values);
+            let factorization = self.analysis.factorize(system.elimination.reduce_matrix(&matrix))?;
+            system.elimination.expand(&factorization.solve(&reduced)?.values, values)
+        } else {
+            let before = Before { temperature: &state.values, reference: case.reference };
+            let mut stage = Equations {
+                case,
+                time,
+                matrix: &matrix,
+                load: load.into(),
+                weight: 0.0,
+                before: Some(before),
+            };
+            let mut after = tied;
+            let analysis = self.analysis.as_ref();
+            system.solve_variable_stage(&mut stage, &self.nodal_capacity, &mut after, &mut None, analysis)?;
+            let shift = stage.case.reference - case.reference;
+            after.iter().map(|value| value + shift).collect()
+        };
+        let change: Vec<_> = after.iter().zip(&state.values).map(|(after, before)| after - before).collect();
+        let mut warmed = self.capacity.multiply(&change);
+        let before = Before { temperature: &state.values, reference: case.reference };
+        let stored = system.variable_stored(&after, case.reference, before);
+        warmed.iter_mut().zip(stored).for_each(|(warmed, stored)| *warmed += stored);
+        state.heat.add_reactions(owners, system, &warmed);
+        state.values = after;
+        Ok(())
     }
 
     fn flows(

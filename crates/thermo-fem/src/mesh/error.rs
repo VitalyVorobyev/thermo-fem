@@ -177,6 +177,47 @@ pub enum MeshError {
         /// Name of the surface.
         surface: String,
     },
+    /// Both surfaces of a tie are the same.
+    #[error("tie `{tie}`: surface `{surface}` cannot be tied to itself")]
+    TiedToItself {
+        /// Name of the tie.
+        tie: String,
+        /// Name of the surface.
+        surface: String,
+    },
+    /// A face lies opposite several layers of the other surface, which would all be tied to it.
+    #[error(
+        "tie `{tie}`: a face of element {element} on surface `{surface}` lies opposite several faces that cover each other; \
+         only the surface that touches it may belong to the tie"
+    )]
+    TiedTwice {
+        /// Name of the tie.
+        tie: String,
+        /// Name of the surface.
+        surface: String,
+        /// Element tag.
+        element: u64,
+    },
+    /// The dependent surface has so much larger elements that the equations would need too much memory.
+    #[error(
+        "tie `{tie}`: a single vertex of the dependent surface would connect {nodes} nodes with each other; exchange the surfaces"
+    )]
+    TieTooUneven {
+        /// Name of the tie.
+        tie: String,
+        /// Number of nodes.
+        nodes: usize,
+    },
+    /// The gap between tied surfaces cannot be closed without moving a node much farther than the gap is wide.
+    #[error(
+        "tie `{tie}`: closing the gap would move node {node} by far more than its width; use smaller elements there or exchange the surfaces"
+    )]
+    TieGap {
+        /// Name of the tie.
+        tie: String,
+        /// Node tag.
+        node: u64,
+    },
     /// Two surfaces that are tied share a node, so they are already connected there.
     #[error("tie `{tie}`: both surfaces contain node {node}; only parts with nodes of their own can be tied")]
     TieSharesNodes {
@@ -187,7 +228,7 @@ pub enum MeshError {
     },
     /// No faces of the two surfaces lie opposite each other.
     #[error(
-        "tie `{tie}`: no part of surface `{}` lies opposite surface `{}` within a tenth of the element size",
+        "tie `{tie}`: no part of surface `{}` lies opposite surface `{}` within a tenth of the size of the larger elements",
         .surfaces[0], .surfaces[1]
     )]
     TieDoesNotTouch {
@@ -196,10 +237,10 @@ pub enum MeshError {
         /// Names of the dependent and the independent surface.
         surfaces: [String; 2],
     },
-    /// The dependent surface has too few vertices away from prescribed values, other ties and its uncovered parts.
+    /// Some common part of the surfaces has too few vertices of the dependent one that are away from prescribed values, other ties and the edge of the part.
     #[error(
-        "tie `{0}`: every vertex near some part of the dependent surface has a prescribed value, belongs to another tie, or is not \
-         covered by the other surface; use smaller elements there or exchange the surfaces"
+        "tie `{0}`: where the surfaces touch, every vertex near some part of the dependent one has a prescribed value, belongs to another tie, or is \
+         not covered by the other surface; exchange the surfaces, or use smaller elements if only the covered area is too small"
     )]
     TieTooCoarse(String),
     /// A curved face cannot be projected onto its plane.

@@ -70,9 +70,9 @@ have two values at each of its nodes. Several joints can meet or cross, but not 
 
 From Rust, [two surfaces whose triangles do not match](ties.md) can be tied for heat conduction, steady or transient, perfectly or with a conductance. So parts can be meshed one by one. The heat through each tie is reported.
 
-- Across a flat interface, a uniform flux passes exactly, also if the sizes of the elements differ. The error has the same order as on a matching mesh.
+- Across a flat interface with straight edges, a uniform flux passes exactly, also if the sizes of the elements differ. Round edges cause a small error that vanishes with refinement. The error has the same order as on a matching mesh.
 - Ties are always declared. Parts that touch without a tie are an error if nodes coincide, and stay separate otherwise.
-- Surfaces may be of different size and up to a tenth of the element size apart. Several ties can meet at an edge.
+- Surfaces may be of different size and up to a tenth of the element size apart. A dependent surface whose faces are larger than a separate contact is refused; exchange the surfaces then. Several ties can meet at an edge.
 - A tied surface cannot have a heat flux, convection or radiation, not even on its uncovered part. Divide the surface in the mesh instead.
 - Deformation cannot be calculated on a mesh with ties.
 

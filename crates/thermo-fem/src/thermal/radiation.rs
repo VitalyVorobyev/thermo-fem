@@ -334,7 +334,7 @@ impl System<'_> {
         // The last step was relative to the iterate before it. If this was far away, rounding errors remain that one more correction
         // removes. The last tangent is accurate enough for it. If it cannot be calculated or is not small, it consists of rounding errors itself. The result is checked either way.
         let Iterate { case, load, mut temperature, net } = iterate;
-        let rest: Vec<_> = free.iter().map(|&i| net[i]).collect();
+        let rest = self.elimination.reduce(&net);
         // Only a complete solution checks whether rounding could change it. With radiation, the residual decides.
         if self.radiators.is_empty() {
             // Relative to the given temperatures. From the middle of the solution, a weakly held uniform change would be invisible.

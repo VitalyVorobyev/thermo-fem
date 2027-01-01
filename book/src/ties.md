@@ -12,7 +12,7 @@ $$
 $$
 
 Testing the equations of both parts with functions that satisfy this condition gives one problem for the whole body. The heat that leaves one side enters the other exactly, whatever the meshes. The error has the optimal order if
-the multipliers contain all polynomials of one degree less than the elements, and if there are not too many of them {{#cite lamichhane2006higher}}. If they contain the constants, a uniform flux passes a flat interface exactly.
+the multipliers contain all polynomials of one degree less than the elements, and if there are not too many of them {{#cite lamichhane2006higher}}. If they contain the constants, a uniform flux passes a flat interface with straight edges exactly.
 
 ## Choice of multipliers
 
@@ -37,15 +37,19 @@ With the matrix $T$ that gives all nodal values $u = T x$ from the remaining unk
 ## Integration
 
 The integrands have kinks along the edges of both meshes. Ignoring this fails for partly covered faces, however many points the rule has {{#cite farah2015segment}}. So each pair of faces is projected along the normal of the dependent face, the
-common part of both triangles is divided into triangles, and a rule of degree 5 is used on each. Both sides use the same points. On curved faces, the points are found on the real faces, but the common part is bounded by straight lines between the corners.
+common part of both triangles is divided into triangles, and a rule of degree 5 is used on each. Both sides use the same points. On curved faces, the points are found on the real faces. Edges that are curved within
+the surface, as at the rim of a disc, are replaced by up to ten chords each. For a uniform flux between two rings with four and six elements per quarter, single chords would cause an error of 1.4 % of the temperature range. With up to ten it is 0.03 % and falls with the third power of the element size.
 
-Two faces belong together if they are closer than a tenth of the longest edge of the dependent face and the angle between their normals is above 120°.
+Two faces belong together if they are closer than a tenth of the longest edge of both and the angle between their normals is above 120°. Farther faces are left out without an error, because a surface may leave the other one. So compare the covered area that the library reports with the expected one. A face that lies opposite several layers is an error.
 
 ## Edges of the tie
 
 Some vertices of the dependent surface cannot have a multiplier: those with a prescribed value, those that an earlier tie uses, and those whose surroundings the other side hardly covers. Dropping the multiplier alone would lose constants and linear functions near the edge. Instead, it is added to those of
 neighbours with the weights that extrapolate linear functions to the vertex {{#cite lamichhane2006higher}}. So several ties can meet at an edge, and a tie can end at a surface with a prescribed temperature. A flux that varies linearly passes exactly if two rows of
-vertices without such a restriction are left, and a uniform one if there is one vertex. Without any near, the mesh is refused.
+vertices without such a restriction are left, and a uniform one if there is one vertex.
+
+A multiplier is only given to vertices of the same contact, at most three faces away: the flux through one contact says nothing about another. If there is none, such as under a chip or a rib smaller than the faces of the dependent surface, the mesh is refused.
+Then exchange the surfaces.
 
 ## Curved surfaces and gaps
 
@@ -55,10 +59,17 @@ $$
 \int_\Gamma \mu \, (x_d - x_i) \, dA = 0
 $$
 
-holds for all multipliers. Moving nodes for this purpose goes back to {{#cite puso2004mortar}}. The library first moves the surface by a field that is linear on each face, and then the vertices by the small rest. Mid-edge nodes of the adjacent edges go along, so that straight edges stay straight.
+holds for all multipliers. Moving nodes for this purpose goes back to {{#cite puso2004mortar}}. The library first moves the surface by a field that is linear on each face, which keeps it smooth, and then the vertices by the small rest. If a node would have to move much farther than the gap is wide, the mesh is refused. Mid-edge nodes of the adjacent edges go along, so that straight edges stay straight.
 This also closes a uniform gap, for example where the thickness of an adhesive was left out.
 
 A uniform flux does not pass a curved interface exactly, because the integrals on both sides differ slightly. This error vanishes with refinement.
+
+## Jumps in time
+
+A prescribed temperature can jump, and parts can start with different temperatures. Just after that, the nodal values $u^*$ contradict the tie. The solution starts from the values $u = T x$ closest to them in the norm of the heat capacity $C$, which satisfy $T^T C \, (u - u^*) = 0$
+at all unknowns that are not prescribed. This is a time step without duration, so no heat is lost: what the nodes of one side release passes through the tie or comes from the prescribed temperature.
+
+If only one side of the tie has the prescribed temperature, values near its edge can lie beyond the given ones at first, in tests by 20 % to 80 % of the jump. The values even out during the first steps. Prescribe the temperature on both sides, or let it rise within a short time, if these first moments matter.
 
 ## Ties with a conductance
 
@@ -75,4 +86,5 @@ For values of $h$ much larger than $k$ divided by the element size, this term fo
 
 - The surface that lies entirely on the other one should be the dependent one, for example that of a chip on a board.
 - Otherwise choose the finer one. Both choices have the same order, but a coarse dependent surface follows less detail.
-- A surface with prescribed values at all its vertices cannot depend on another one.
+- Each vertex of the dependent surface connects all opposite nodes near it with each other. If its faces are much larger, the matrix becomes dense there, and the calculation needs far more time and memory. A vertex that would connect more than 10 000 nodes is an error.
+- A surface with prescribed values at all its vertices, or in a region more than three faces wide, cannot depend on a surface without them.

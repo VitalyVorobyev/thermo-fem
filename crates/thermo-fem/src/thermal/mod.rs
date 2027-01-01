@@ -818,7 +818,8 @@ impl<'a> System<'a> {
         let all: BTreeSet<_> = prescribed.values().flatten().copied().collect();
         let (mut bonded, mut conditions) = (Vec::new(), Vec::new());
         for tie in mesh.ties().iter().filter(|tie| !joints.contains_key(tie.name())) {
-            let weights = tie.weights.without(mesh.nodes(), |node| all.contains(&node));
+            let is_prescribed = |node: usize| all.contains(&node);
+            let weights = tie.weights.without(mesh.nodes(), is_prescribed, is_prescribed);
             let weights = weights.ok_or_else(|| ThermalError::Tie(tie.too_coarse()))?;
             bonded.push(tie.name().to_owned());
             conditions.push(Conditions::of_values(&weights));
