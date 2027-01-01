@@ -31,7 +31,7 @@ tests `#[ignore = "slow: ..."]` so `just test-full` still runs them.
 - **No planning references in shipped material.** Code, comments, CLI output, README and book describe behaviour,
   never milestones or backlog items (`just wording`).
 - **The book states only what works.** A new capability updates `book/src/capabilities.md` in the same PR.
-- **Dev docs describe the present.** Edit in place; no changelogs or superseded decisions. Keep a rejected option
+- **Dev docs describe the present.** Edit in place; no history or superseded decisions; history belongs in `CHANGELOG.md`. Keep a rejected option
   only when knowing why prevents repeating the mistake.
 - No `unsafe`, no `unwrap` in library code, no panics on user input: return typed errors.
 - Comments explain reasons, units and equations (cite the book chapter), not what the code does.
@@ -39,4 +39,5 @@ tests `#[ignore = "slow: ..."]` so `just test-full` still runs them.
 ## Git
 
 Work on a branch, open a PR, and squash-merge it yourself once CI is green and review findings are resolved.
-Never push to `main` directly, force-push shared branches, or publish to crates.io.
+Never push to `main` directly or force-push shared branches. A change that users notice adds to "Unreleased" in `CHANGELOG.md`.
+Release only significant batches, by tag (`docs/ARCHITECTURE.md`, "Releases"); never run `cargo publish`.
