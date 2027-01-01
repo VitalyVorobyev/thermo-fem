@@ -76,6 +76,22 @@ program that cuts shadows out of polygons, confirmed by ray casting.
 
 The discs with a smaller one between them and the rings differ mostly by their shape: the disc is 0.01 thick, and circles are polygons. In closed rooms, the factors of every single face and its covered share add up to 1 within 6.4e-4. This includes 10 000 faces, a chip of 0.01 on a floor of one cell, and eight thin fins between such walls.
 
+### Exchange between surfaces
+
+[Radiation between surfaces](surface-radiation.md) with conduction in the parts, for emissivities from 0.02 to 1 and temperatures from 4 K to 1500 K. The expected values follow from Hottel's network of resistances or, with openings and more than two surfaces, from separate programs.
+
+| Case | Largest error |
+|---|---|
+| Heat between plates at a small distance, with their conduction | 5e-5 |
+| Heat between concentric spheres, whose facets are scaled to the area of the sphere | 4.5e-4 |
+| The same with the facets inside the sphere, 128 curved triangles each, and conduction in both shells | 3.6e-3 |
+| Heat through one and two radiation shields between concentric spheres | 1e-4 |
+| Heat from a cubic cavity with black or grey walls to the surroundings, 8 x 8 cells per side | 7e-4 |
+| All seven heat flows in a grey room with a box that casts shadows | 2e-5 of the largest |
+| Order of convergence of the temperature, both element types, against a manufactured solution | 2.0 to 2.3 |
+
+If all surfaces have the same temperature, they exchange nothing, within rounding. The linear response agrees with differences of two solutions.
+
 ## Thermal NAFEMS cases
 
 For these three cases we also give the exact value, which allows a stricter test than the rounded target.

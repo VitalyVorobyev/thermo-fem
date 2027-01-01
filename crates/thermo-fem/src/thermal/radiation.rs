@@ -167,7 +167,7 @@ impl System<'_> {
     ///
     /// At the first one, all radiating surfaces together emit the heat supplied. It is usually close to the solution. But a small part
     /// that receives the heat beside a large cold one is much hotter. At the second one, the surface that emits least would emit
-    /// all heat alone, so no part needs to be hotter to get rid of its heat. From there the iteration takes more steps.
+    /// all heat alone, so no part needs to be hotter to get rid of its heat, unless it lies behind others that radiate to it. From there the iteration takes more steps.
     fn starts(&self, case: Case<'_>, highest: f64, heat: &HeatBalance) -> [f64; 2] {
         if !self.radiates() {
             return [0.0; 2];

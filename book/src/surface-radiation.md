@@ -66,7 +66,7 @@ $$
 J_i = \varepsilon_i E_i + (1 - \varepsilon_i)\, G_i , \qquad A_i G_i = \sum_j S_{ij} J_j + S_{i\infty} E_\infty .
 $$
 
-In an *open* enclosure, $S_{i\infty} = A_i - \sum_j S_{ij}$ is the view of the surroundings with $E_\infty = \sigma T_\infty^4$, and at least zero. In a *closed* one, it must be zero, and what is missing in the calculated sum counts as radiation that returns to the face itself. So does the covered area. The net heat that leaves the face is
+In an *open* enclosure, $S_{i\infty} = A_i - \sum_j S_{ij}$ is the view of the surroundings with $E_\infty = \sigma T_\infty^4$, and at least zero. In a *closed* one, it must be zero, and what is missing in the calculated sum counts as radiation that returns to the face itself. The covered area does not take part: in these equations, $A_i$ is only the rest of the face, which emits like the mean of the whole face. The net heat that leaves the face is
 
 $$
 Q_i = \sum_j S_{ij}\, (J_i - J_j) + S_{i\infty}\, (J_i - E_\infty) .

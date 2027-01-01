@@ -1502,6 +1502,34 @@ fn covered_area_does_not_radiate() {
     }
 }
 
+/// The same for a grey plate under a black box as cold as the surroundings. The plate sees only black surfaces of one temperature, so nothing comes back to it, and it loses `(1 - c) ε σ (T⁴ - T∞⁴)` with the covered share `c`, whatever the size of the elements.
+#[test]
+fn covered_area_of_a_grey_face_does_not_emit() {
+    for (width, cells) in [(0.9, 1), (0.9, 4), (0.5, 1), (0.5, 4)] {
+        let (low, high) = (0.5 - 0.5 * width, 0.5 + 0.5 * width);
+        let plate = cuboid(Degree::Linear, "plate", [0.0, 0.0, -0.1], [1.0, 1.0, 0.0], [cells, cells, 1]);
+        let standing = cuboid(Degree::Linear, "box", [low, low, 0.0], [high, high, 0.5], [2; 3]);
+        let mesh = mesh(join([plate, standing]));
+        let around = ["box_x0", "box_x1", "box_y0", "box_y1", "box_z0", "box_z1"];
+        for emissivity in [0.02, 0.5] {
+            let surfaces = around.map(|face| (face, 1.0)).into_iter().chain([("plate_z1", emissivity)]);
+            let prescribed = around.into_iter().chain(["plate_z1"]);
+            let model = model(&mesh, 1.0, prescribed, [("yard", Enclosure::open(surfaces))]);
+            let loads = ThermalLoads {
+                temperatures: uniform(
+                    around.map(|face| (face, 300.0)).into_iter().chain([("plate_z1", 600.0)]),
+                ),
+                surroundings: uniform([("yard", 300.0)]),
+                ..Default::default()
+            };
+            let case = format!("box of {width} on {cells} cells, ε = {emissivity}");
+            let found = solve(&mesh, &model, &loads, &case);
+            let expected = (1.0 - width * width) * emissivity * (emission(600.0) - emission(300.0));
+            check(&case, -found.heat.radiation["plate_z1"], expected, FACTORS);
+        }
+    }
+}
+
 /// Two heated plates of 1 m x 1 m face each other at a distance of 5 mm. Every large face sees only 1 % of the surroundings or less, yet this view alone fixes the temperature. All surfaces that face each other are black and isothermal, so the heat `P` of both leaves through the
 /// gap: `P = 2 A (1 - F) σ (T⁴ - T∞⁴)`, with the factor `F` of parallel squares from `view_factors.rs`, here as `ViewFactors` gives it, because the coarse division must not decide whether the problem is accepted.
 #[test]

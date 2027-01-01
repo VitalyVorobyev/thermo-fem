@@ -8,20 +8,25 @@ use rayon::prelude::*;
 use super::ViewFactors;
 use crate::linsolve::SolveError;
 
+/// Share of a face that is not covered by other parts, below which it is taken as rounding.
+const SMALLEST_UNCOVERED: f64 = 1e-9;
+
 /// Balance of the radiation that leaves and reaches every face of an enclosure, ready for any temperatures.
 ///
-/// A face emits `ε E` and reflects the part `1 - ε` of the irradiation `G`, so `J = ε E + (1 - ε) G` leaves it. With `S_ij = A_i F_ij`, it receives `A_i G_i = Σ S_ij J_j + e_i E_s`.
+/// A face emits `ε E` and reflects the part `1 - ε` of the irradiation `G`, so `J = ε E + (1 - ε) G` leaves it. With `S_ij = A_i F_ij`, it receives `A_i G_i = Σ S_ij J_j + e_i E_s`. Here `A_i` is only the area that is not covered by other parts, because the rest neither emits nor receives.
 /// What the view factors `S_ij` lack, `A_i - Σ S_ij`, comes from the surroundings with `E_s` in an open enclosure. In a closed one, it is the error of the view factors and counts as radiation from the
-/// face itself, as the area that other parts cover always does, and in both kinds an excess of the factors. So the matrix stays positive definite, and equal temperatures exchange no heat, and the net flows add up to zero whatever this error is.
+/// face itself, and in both kinds an excess of the factors does. So the matrix stays positive definite, equal temperatures exchange no heat, and the net flows add up to zero whatever this error is.
 #[derive(Debug)]
 pub(crate) struct Exchange {
     factors: ViewFactors,
     emissivities: Vec<f64>,
+    /// `A_i` in m².
+    uncovered: Vec<f64>,
     /// `Σ_j S_ij` in m².
     seen: Vec<f64>,
     /// `e_i` in m², zero in a closed enclosure.
     openings: Vec<f64>,
-    /// Faces that reflect.
+    /// Faces that reflect. Those without uncovered area have no equation.
     reflecting: Vec<usize>,
     /// Cholesky factor of `A - √ρ S √ρ` for these, where `ρ = 1 - ε` and `S` includes the error of a closed enclosure. The unknowns are `√ρ G`.
     factor: Mat<f64>,
@@ -35,11 +40,17 @@ impl Exchange {
         is_open: bool,
     ) -> Result<Self, SolveError> {
         let seen = factors.multiply(&vec![1.0; factors.face_count()]);
-        let missing = |face: usize| factors.areas[face] - factors.covered[face] - seen[face];
+        let uncovered: Vec<_> =
+            factors.areas.iter().zip(&factors.covered).map(|(area, covered)| area - covered).collect();
+        let missing = |face: usize| uncovered[face] - seen[face];
         let openings =
             (0..seen.len()).map(|face| if is_open { missing(face).max(0.0) } else { 0.0 }).collect();
-        let reflecting: Vec<_> = (0..emissivities.len()).filter(|&face| emissivities[face] < 1.0).collect();
-        let mut exchange = Self { factors, emissivities, seen, openings, reflecting, factor: Mat::new() };
+        let reflects = |&face: &usize| {
+            emissivities[face] < 1.0 && uncovered[face] > SMALLEST_UNCOVERED * factors.areas[face]
+        };
+        let reflecting = (0..emissivities.len()).filter(reflects).collect();
+        let factor = Mat::new();
+        let mut exchange = Self { factors, emissivities, uncovered, seen, openings, reflecting, factor };
         exchange.factorize()?;
         Ok(exchange)
     }
@@ -54,7 +65,7 @@ impl Exchange {
             let [i, j] = [row, column].map(|index| self.reflecting[index]);
             let reflected = self.reflected(i) * self.reflected(j) * self.factors.exchange_area(i, j);
             if i == j {
-                self.factors.areas[i] - reflected - (1.0 - self.emissivities[i]) * self.returned(i)
+                self.uncovered[i] - reflected - (1.0 - self.emissivities[i]) * self.returned(i)
             } else {
                 -reflected
             }
@@ -118,15 +129,14 @@ impl Exchange {
         &self.factors
     }
 
-    /// Part of `A_i` in m² whose radiation counts as returning to the face itself.
+    /// Part of the uncovered area in m² whose radiation counts as returning to the face itself.
     fn returned(&self, face: usize) -> f64 {
-        self.factors.areas[face] - self.seen[face] - self.openings[face]
+        self.uncovered[face] - self.seen[face] - self.openings[face]
     }
 
-    /// Share of the radiation of a face that arrives at no other one, without the covered area.
+    /// Uncovered part of a face that sees no other one, as share of its whole area, because the error of the covered area follows that.
     pub(crate) fn missing(&self, face: usize) -> f64 {
-        let area = self.factors.areas[face];
-        (area - self.factors.covered[face] - self.seen[face]) / area
+        (self.uncovered[face] - self.seen[face]) / self.factors.areas[face]
     }
 }
 
