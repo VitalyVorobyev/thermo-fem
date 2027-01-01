@@ -153,7 +153,7 @@ matrices stay symmetric positive definite. Ties are declared, never guessed.
 - [x] The six rigid motions give no force, also across curved faces. *Stress at most 2e-12 E ω; with nearly incompressible elements within 1e-12 K/G.*
 - [x] Lens bonded into a cell by a thin, nearly incompressible layer: within 1 % of the matching mesh. *Met if the finer surfaces depend, as the book recommends: 0.85 % and 0.20 % under 10 g, at most 0.06 % when cold. Not met the other way around: 1.2 % and 2.6 % under 10 g.*
 - [x] Conductance across a joint that does not match: temperature jump within 1e-10 in one dimension (4e-14 of the range).
-- [x] Multigrid needs at most 1.5 times the iterations of the matching mesh. *18 to 21 for u, 19 in one piece.*
+- [x] Multigrid needs at most 1.5 times the iterations of the matching mesh. *18 to 21 for u, 19 in one piece. With parts 10⁴ times as stiff as each other and the stiffer side dependent, 11 to 23 for T and u, where 4 of 36 meshes exceed 1.5 times, by up to 1.75.*
 
 ## 11. Radiation between surfaces
 

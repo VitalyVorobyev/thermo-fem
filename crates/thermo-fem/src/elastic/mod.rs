@@ -452,7 +452,7 @@ impl<'a> Elastostatics<'a> {
         let hold = |(node, supports)| Ok((node, HeldNode::new(supports, mesh.nodes()[node])?));
         let mut held = supports_of.into_iter().map(hold).collect::<Result<BTreeMap<_, _>, ElasticError>>()?;
         let ties = ElasticTies::new(mesh, &owners, &mut held)?;
-        motion::check_supports(mesh, &owners, &held, &ties.of_rigid_parts(&held))?;
+        ties.check_supports(&held)?;
         // Faces do not matter for rigid motions, in which their bubbles are zero.
         let mut supports_of: BTreeMap<usize, BTreeMap<&String, &Support>> = BTreeMap::new();
         for (name, support) in &model.supports {

@@ -9,7 +9,7 @@ use std::f64::consts::PI;
 use thermo_fem::element::{ReferenceElement, TET4_FACES, Tet4, Tet10, map_volume};
 use thermo_fem::mesh::{Elements, Mesh, MeshData, TiedSurfaces, Triangles};
 
-use crate::meshes::{Degree, distorted_grid, grid, hollow_cylinder};
+use crate::meshes::{Degree, add_faces, distorted_grid, divide, grid, hollow_cylinder};
 use crate::quadrature::tetrahedron;
 
 /// Position or direction.
@@ -140,6 +140,54 @@ pub fn join(parts: impl IntoIterator<Item = MeshData>) -> MeshData {
     all.node_tags = (1..=all.nodes.len() as u64).collect();
     all.element_tags = (1..=all.elements.len() as u64).collect();
     all
+}
+
+/// The mesh without the elements whose centroid (of the corners) `is_removed` accepts, without surfaces and with one region `body`.
+pub fn without(data: &MeshData, is_removed: impl Fn(Vector) -> bool) -> MeshData {
+    let centre = |e: usize| -> Vector {
+        std::array::from_fn(|d| {
+            data.elements.nodes(e)[..4].iter().map(|&n| data.nodes[n][d]).sum::<f64>() / 4.0
+        })
+    };
+    let kept: Vec<_> = (0..data.elements.len()).filter(|&e| !is_removed(centre(e))).collect();
+    let mut nodes = Vec::new();
+    let mut index = HashMap::new();
+    let mut own = |n: usize| {
+        *index.entry(n).or_insert_with(|| {
+            nodes.push(data.nodes[n]);
+            nodes.len() - 1
+        })
+    };
+    let elements = match &data.elements {
+        Elements::Tet4(all) => Elements::Tet4(kept.iter().map(|&e| all[e].map(&mut own)).collect()),
+        Elements::Tet10(all) => Elements::Tet10(kept.iter().map(|&e| all[e].map(&mut own)).collect()),
+    };
+    MeshData {
+        node_tags: (1..=nodes.len() as u64).collect(),
+        nodes,
+        elements,
+        element_tags: (1..=kept.len() as u64).collect(),
+        regions: vec![("body".into(), (0..kept.len()).collect())],
+        surfaces: Vec::new(),
+        node_sets: Vec::new(),
+    }
+}
+
+/// A chip of 4 x 3 cells on a plate of 7 x 6 cells of 2 mm in one piece, with distorted elements. The plane x = 4 mm between the regions `plate` and `chip` is the surface `top`, also beside the chip. The faces `base` of the plate and `end` of the chip are opposite it.
+pub fn chip_in_one_piece(degree: Degree) -> MeshData {
+    const CELL: f64 = 0.002;
+    let planes = |n: usize| (0..=n).map(|i| CELL * i as f64).collect::<Vec<_>>();
+    let top = 2.0 * CELL;
+    let data = distorted_grid(degree, [&planes(4), &planes(7), &planes(6)], DISTORTION, &[top]);
+    let is_beside = |[x, y, z]: Vector| {
+        let is_inside = |v: f64, low: f64, high: f64| v > low * CELL && v < high * CELL;
+        x > top && !(is_inside(y, 2.0, 6.0) && is_inside(z, 1.0, 4.0))
+    };
+    let mut data = divide(without(&data, is_beside), ["plate", "chip"], "contact", |x| x[0] > top);
+    add_faces(&mut data, "top", |x| x[0] == top);
+    add_faces(&mut data, "base", |x| x[0] == 0.0);
+    add_faces(&mut data, "end", |x| x[0] == 2.0 * top);
+    data
 }
 
 /// Gives every region of a mesh its own nodes, so that the regions are separate parts, as [`part`] makes them, whose meshes match. Each part gets the triangles that

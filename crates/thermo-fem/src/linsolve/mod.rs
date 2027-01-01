@@ -46,7 +46,7 @@ pub struct Structure<'a> {
     /// Entities of the kind [`Middle`](Entity::Middle) that do not move by the mean of their two ends, but by these multiples of the motions of nodes. This is so next to a [tie](crate::mesh::Tie),
     /// which eliminates unknowns of the ends.
     pub means: BTreeMap<usize, Vec<(usize, f64)>>,
-    /// Entities that depend on each other so strongly that [`Multigrid`] has to solve for them together: middles of edges on the dependent side of ties and the nodes opposite. They should lie on surfaces, so that this takes little time and memory.
+    /// Entities that depend on each other so strongly that [`Multigrid`] has to solve for them together, such as the nodes opposite the dependent side of a tie, which this side connects. They should lie on surfaces, so that this takes little time and memory.
     pub coupled: BTreeSet<usize>,
     /// Axes of the entities whose components are not those along the global axes, as perpendicular unit vectors: component `i` is the one along `axes[i]`.
     pub axes: BTreeMap<usize, [[f64; 3]; 3]>,

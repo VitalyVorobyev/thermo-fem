@@ -63,10 +63,8 @@ impl SlowChanges {
             };
             changes.means.insert(middle, ends.into_iter().flat_map(of_end).collect());
         }
-        // The dependent vertices connect the middles of edges around them with the nodes opposite.
-        if !changes.coupled.is_empty() {
-            changes.coupled.extend(opposite);
-        }
+        // All nodes opposite a dependent face depend on each other through it, strongly if its side is much stiffer. The dependent vertices connect them with the middles of edges that keep an unknown.
+        changes.coupled.extend(opposite);
         changes
     }
 }

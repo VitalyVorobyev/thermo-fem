@@ -823,7 +823,8 @@ impl<'a> System<'a> {
         for tie in mesh.ties().iter().filter(|tie| !joints.contains_key(tie.name())) {
             let is_prescribed = |node: usize| all.contains(&node);
             let weights = tie.weights.without(mesh.nodes(), is_prescribed, is_prescribed);
-            let weights = weights.ok_or_else(|| ThermalError::Tie(tie.too_coarse()))?;
+            let mut weights = weights.ok_or_else(|| ThermalError::Tie(tie.too_coarse()))?;
+            weights.release_edges(is_prescribed);
             bonded.push(tie.name().to_owned());
             conditions.push(Conditions::of_values(&weights));
             bonds.push((tie, weights));
@@ -865,7 +866,7 @@ impl<'a> System<'a> {
         let unknowns: Vec<_> = free.iter().map(|&entity| Unknown { entity, component: 0 }).collect();
         let mut structure = Structure::new(&unknowns, self.mesh.nodes());
         let mut entities = Vec::new();
-        if !self.slow_changes.means.is_empty() {
+        if self.slow_changes != SlowChanges::default() {
             let owners: Vec<_> = (0..self.mesh.nodes().len()).collect();
             entities = corners_and_middles(self.mesh, &owners);
             (structure.means, structure.coupled) =

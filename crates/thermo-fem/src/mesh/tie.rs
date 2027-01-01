@@ -165,6 +165,7 @@ pub(super) fn tie(mesh: &mut Mesh, ties: &[TiedSurfaces]) -> Result<(), MeshErro
     }
     let original = mesh.nodes.clone();
     let mut used = BTreeSet::new();
+    let mut widest = 0.0_f64;
     for surfaces in ties {
         let mut tie = match mesh.elements {
             Elements::Tet4(_) => Builder::<Tri3, 3>::new(mesh, &original, surfaces)?.build(),
@@ -179,7 +180,9 @@ pub(super) fn tie(mesh: &mut Mesh, ties: &[TiedSurfaces]) -> Result<(), MeshErro
         close_gaps(&mut mesh.nodes, &tie.weights, &spread, is_used);
         // Rounding of the coordinates can look like a gap.
         let size = mesh.nodes.iter().flatten().fold(0.0, |size: f64, x| size.max(x.abs()));
-        let limit = MAX_MOVE * tie.largest_gap + 1e-9 * size;
+        // Ties before this one have moved nodes that both share by up to the width of their own gaps.
+        widest = widest.max(tie.largest_gap);
+        let limit = MAX_MOVE * widest + 1e-9 * size;
         let vertices = spread.multipliers.iter().map(|vertex| vertex.node);
         for node in vertices.chain(spread.edges.iter().map(|edge| edge.node)) {
             let moved = length(sub(mesh.nodes[node], before[node]));

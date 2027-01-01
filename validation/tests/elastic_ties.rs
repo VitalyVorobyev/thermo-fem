@@ -28,8 +28,8 @@ use validation::elasticity::{
 use validation::exact::{Condition, Ring, orders, short, under_pressure};
 use validation::meshes::{Degree, add_part, distorted_grid, divide, grid, hollow_cylinder, mapped};
 use validation::ties::{
-    Affine, Frame, HEIGHTS, Mounted, SECTION, alone, both_ways, cuboid, for_all_directions, join, moved,
-    part, ratio, separate, shells, stacked, stacked_smoothly, tie, tilted,
+    Affine, Frame, HEIGHTS, Mounted, SECTION, alone, both_ways, chip_in_one_piece, cuboid,
+    for_all_directions, join, moved, part, ratio, separate, shells, stacked, stacked_smoothly, tie, tilted,
 };
 
 use Condition::{Along, Fixed, Pressure, Traction};
@@ -555,6 +555,10 @@ fn a_coarse_tie_is_refused_or_holds() {
                     assert_eq!(regions, ["chip"], "{case}");
                     continue;
                 }
+                Err(ElasticError::Tie(MeshError::TieTooCoarse(_))) => {
+                    println!("{case}: held by edges alone");
+                    continue;
+                }
                 Err(error) => panic!("{case}: {error}"),
             };
             for motion in motions() {
@@ -575,6 +579,59 @@ fn a_coarse_tie_is_refused_or_holds() {
         }
     }
 }
+
+/// Shear on a chip of 1.2 to 2.4 mm on a plate with faces of 1 mm. If the plate depends, few of its vertices have a condition. Those of edges would hold the chip too, but not stiffly: displacements came out up to twice as large as they should. So the mesh is refused, or its result has to agree with the one for the
+/// chip as the dependent side, which has many faces in the contact. Meshes as coarse as this differ by up to 10 % in any case.
+#[test]
+fn a_contact_is_not_held_by_edges_alone() {
+    let mut accepted = 0;
+    for (width, offset) in [
+        (0.0012, 0.0004),
+        (0.0018, 0.0004),
+        (0.0018, 0.0008),
+        (0.0015, 0.0),
+        (0.0024, 0.0008),
+        (0.003, 0.0004),
+    ] {
+        let low = 0.002 + offset;
+        let plate =
+            part(grid(Degree::Quadratic, [&MILLIMETRES, &MILLIMETRES, &[-0.002, -0.001, 0.0]]), "plate");
+        let even = |n: usize| (0..=n).map(|i| low + width * i as f64 / n as f64).collect::<Vec<_>>();
+        let chip = part(grid(Degree::Quadratic, [&even(3), &even(3), &[0.0, 0.0005, 0.001]]), "chip");
+        let data = join([plate, chip]);
+        let shear = |ties: &TiedSurfaces| {
+            let mesh =
+                Mesh::with_ties(data.clone(), std::slice::from_ref(ties)).map_err(ElasticError::Tie)?;
+            let model = ElasticModel {
+                elasticities: named(["plate", "chip"].map(|name| (name, metal().elasticity()))),
+                supports: named([("plate_z0", Support::fixed())]),
+                ..Default::default()
+            };
+            let problem = Elastostatics::new(&mesh, &model, &SparseCholesky)?;
+            let tractions = named([("chip_z1", VectorValue::Uniform([1e6, 0.0, 0.0]))]);
+            let found = problem.solve(&ElasticLoads { tractions, ..Default::default() })?;
+            let top = mesh.nodes().iter().zip(&found.values).filter(|(x, _)| x[2] > 0.00099);
+            let moved: Vec<_> = top.map(|(_, u)| u[0]).collect();
+            Ok::<_, ElasticError>(moved.iter().sum::<f64>() / moved.len() as f64)
+        };
+        let [of_plate, of_chip] = both_ways("plate_z1", "chip_z0").map(|ties| shear(&ties));
+        let expected = of_chip.expect("many dependent faces");
+        match of_plate {
+            Ok(found) => {
+                accepted += 1;
+                println!("width {width}, offset {offset}: {:.3}", found / expected);
+                assert!((found / expected - 1.0).abs() <= 0.1, "{width}, {offset}: {found} m, {expected} m");
+            }
+            Err(error) => {
+                println!("width {width}, offset {offset}: refused");
+                assert_eq!(error, ElasticError::Tie(MeshError::TieTooCoarse("tie".into())));
+            }
+        }
+    }
+    assert!(accepted > 0, "the largest contact has enough vertices");
+}
+
+const MILLIMETRES: [f64; 8] = [0.0, 0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007];
 
 /// See [`check_motions`]. The held sides take multipliers from the edge of the interface.
 #[test]
@@ -1084,6 +1141,39 @@ fn matching_meshes_are_joined_exactly() {
             let case = format!("{degree:?}, {} depends", ties.dependent);
             println!("{case}: displacement {error:.1e}, stress {stress:.1e}");
             assert!(error.max(stress) <= SOLVER_PRECISION, "{case}: {error:e}, {stress:e}");
+        }
+    }
+}
+
+/// The same for a chip that covers only a part of the plate, whose whole upper face is tied. The edges beside the chip have no condition and must not disturb those at its rim.
+#[test]
+fn a_chip_on_matching_faces_is_joined_exactly() {
+    for degree in DEGREES {
+        let data = chip_in_one_piece(degree);
+        let displacements = |mesh: &Mesh, base: &'static str, end: &'static str| {
+            let model = ElasticModel {
+                elasticities: named([
+                    ("plate", metal().elasticity()),
+                    ("chip", Material::isotropic(10e9, 0.2).elasticity()),
+                ]),
+                supports: named([(base, Support::fixed())]),
+                ..Default::default()
+            };
+            let tractions = named([(end, VectorValue::Uniform([1e6, 2e6, -1e6]))]);
+            let problem = Elastostatics::new(mesh, &model, &SparseCholesky).expect("valid model");
+            let found =
+                problem.solve(&ElasticLoads { tractions, ..Default::default() }).expect("valid loads").values;
+            let elements = mesh.regions().iter().flat_map(|region| region.elements());
+            elements.flat_map(|&e| mesh.elements().nodes(e)).map(|&n| found[n]).collect::<Vec<_>>()
+        };
+        let expected = displacements(&Mesh::new(data.clone()).expect("valid mesh"), "base", "end");
+        let size = expected.iter().copied().map(length).fold(0.0, f64::max);
+        for ties in both_ways("plate_top", "chip_top") {
+            let mesh = tied(separate(&data), std::slice::from_ref(&ties));
+            let found = displacements(&mesh, "plate_base", "chip_end");
+            let errors = found.iter().zip(&expected).map(|(&a, &b)| length(difference(a, b)));
+            let error = errors.fold(0.0, f64::max) / size;
+            assert!(error <= SOLVER_PRECISION, "{degree:?}, {} depends: {error:e}", ties.dependent);
         }
     }
 }

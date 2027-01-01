@@ -12,6 +12,10 @@ const MIN_SHARE: f64 = 1e-6;
 const MIN_CONTACT: f64 = 1e-3;
 /// Smallest pivot of a multiplier relative to its value on faces that are covered entirely.
 const MIN_PIVOT: f64 = 0.3;
+/// Weight of a node relative to the area of the faces at a vertex that can only be rounding. A larger limit would ignore weights that matter.
+const UNUSED: f64 = 1e-9;
+/// Share of a face from which it counts as covered entirely. On curved faces, both areas differ a little.
+const WHOLE: f64 = 0.99;
 /// Largest coefficient of a mid-edge function in a vertex function. It is 1/12 on flat faces that are covered entirely.
 const MAX_COEFFICIENT: f64 = 0.35;
 /// Smallest share of a face that has to be covered for conditions at its edges, because the functions `ψ` grow as the common part shrinks.
@@ -58,7 +62,7 @@ pub(crate) struct Edge {
     pub node: usize,
     /// Ends and their coefficients `c`, which are zero for vertices without a multiplier.
     pub ends: [(usize, f64); 2],
-    /// Gives `x` from the other side. None if no face at the edge is covered entirely, or the value is known. Then `x` stays an unknown.
+    /// Gives `x` from the other side. None if no face at the edge is covered by at least [`MIN_EDGE_SHARE`], or the value is known. Then `x` stays an unknown.
     pub condition: Option<EdgeCondition>,
 }
 
@@ -84,6 +88,8 @@ pub(crate) struct Weights {
     pub edges: Vec<Edge>,
     /// Vertices of the dependent surface that share a face with a common part, for each of `multipliers` and by their positions there.
     neighbours: Vec<Vec<usize>>,
+    /// Area in m² of the faces at each of these vertices that the other side touches.
+    touched: Vec<f64>,
 }
 
 impl Weights {
@@ -110,8 +116,10 @@ impl Weights {
             })
             .collect();
         let mut neighbours = vec![BTreeSet::new(); vertices.len()];
-        // Area of all faces at a vertex, also where they are not covered.
+        // Areas at a vertex: of all faces, of those that the other side touches, and of the parts that it covers.
         let mut areas = vec![0.0; vertices.len()];
+        let mut touched_areas = vec![0.0; vertices.len()];
+        let mut covered_areas = vec![0.0; vertices.len()];
         for face in dependent {
             let corners = [0, 1, 2].map(|corner| position(face.nodes[corner]));
             for corner in corners {
@@ -163,8 +171,9 @@ impl Weights {
             if N > 3 {
                 quadratic.push((face, shapes, opposite));
             }
-            let areas: [f64; 3] = mass.map(|row| row.iter().sum());
-            if areas.iter().sum::<f64>() < MIN_SHARE * face.area {
+            let shares: [f64; 3] = mass.map(|row| row.iter().sum());
+            let covered: f64 = shares.iter().sum();
+            if covered < MIN_SHARE * face.area {
                 continue;
             }
             let corners = [0, 1, 2].map(|corner| position(face.nodes[corner]));
@@ -186,6 +195,8 @@ impl Weights {
             touched.retain(|_, [common, whole]| *common >= largest.min(MIN_CONTACT * whole.min(face.area)));
             let touched: Vec<_> = touched.into_keys().collect();
             for i in 0..3 {
+                touched_areas[corners[i]] += face.area;
+                covered_areas[corners[i]] += covered;
                 neighbours[corners[i]].extend([corners[(i + 1) % 3], corners[(i + 2) % 3]]);
                 multipliers[corners[i]].contacts.extend(&touched);
             }
@@ -193,7 +204,7 @@ impl Weights {
             // use continuous linear functions (book chapter "Ties").
             let combination = if N == 3 {
                 let Some(inverse) = inverse(mass) else { continue };
-                std::array::from_fn(|i| inverse[i].map(|entry| areas[i] * entry))
+                std::array::from_fn(|i| inverse[i].map(|entry| shares[i] * entry))
             } else {
                 [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
             };
@@ -208,8 +219,8 @@ impl Weights {
                 };
                 include(&face.nodes, &own, 1.0);
                 others.iter().for_each(|(nodes, sums)| include(nodes, sums, -1.0));
-                multiplier.area += (0..3).map(|j| factors[j] * areas[j]).sum::<f64>();
-                pivots[vertex] += areas[i];
+                multiplier.area += (0..3).map(|j| factors[j] * shares[j]).sum::<f64>();
+                pivots[vertex] += shares[i];
             }
         }
 
@@ -230,17 +241,24 @@ impl Weights {
             edges_at[b].push((edge.node, a));
         }
         for i in 0..vertices.len() {
-            // Exact values for flat faces that are covered entirely.
-            let entire = areas[i] / if N == 3 { 3.0 } else { 18.0 };
+            // Exact pivots for flat faces that are covered entirely. If the contact ends at edges of faces, as between meshes that match, those beside it do not matter.
+            let is_whole = covered_areas[i] >= WHOLE * touched_areas[i];
+            let entire = if is_whole { touched_areas[i] } else { areas[i] } / if N == 3 { 3.0 } else { 18.0 };
             let (pivot, coefficients) = if N == 3 {
                 (pivots[i], Vec::new())
             } else {
+                // Edges that lead out of the contact have no weights except for rounding, and would make the system singular.
+                let is_used = |&(node, _): &(usize, usize)| {
+                    let weight = multipliers[i].weights.get(&node).copied().unwrap_or(0.0);
+                    weight.abs() > UNUSED * touched_areas[i]
+                };
+                edges_at[i].retain(is_used);
                 match vertex_function(i, &multipliers, &edges_at[i]) {
                     Some(found) => found,
                     None => continue,
                 }
             };
-            if pivot < MIN_PIVOT * entire
+            if pivot <= MIN_PIVOT * entire
                 || coefficients.iter().any(|c| c.is_nan() || c.abs() > MAX_COEFFICIENT)
             {
                 continue;
@@ -253,7 +271,7 @@ impl Weights {
         }
         add_edge_conditions(&mut edges, &quadratic);
         let neighbours = neighbours.into_iter().map(|near| near.into_iter().collect()).collect();
-        Self { multipliers, edges: edges.into_values().collect(), neighbours }
+        Self { multipliers, edges: edges.into_values().collect(), neighbours, touched: touched_areas }
     }
 
     /// The same conditions with the multipliers of vertices without a pivot spread over their neighbours. None if there are no others near, such as where
@@ -365,6 +383,22 @@ impl Weights {
         }
         result.edges.iter_mut().filter(|edge| is_fixed(edge.node)).for_each(|edge| edge.condition = None);
         Some(result)
+    }
+
+    /// Takes the conditions from edges at vertices that `is_prescribed` accepts, if it accepts no node opposite. Their own unknown then absorbs the step between both sides. With the conditions, a jump of a prescribed temperature
+    /// made the next nodes overshoot by up to twice the jump.
+    pub(crate) fn release_edges(&mut self, is_prescribed: impl Fn(usize) -> bool) {
+        let own: HashSet<_> =
+            self.multipliers.iter().map(|m| m.node).chain(self.edges.iter().map(|e| e.node)).collect();
+        let is_step = |vertex: &&Multiplier| {
+            let mut opposite = vertex.weights.keys().filter(|node| !own.contains(node));
+            is_prescribed(vertex.node) && !opposite.any(|&node| is_prescribed(node))
+        };
+        let steps: HashSet<_> = self.multipliers.iter().filter(is_step).map(|vertex| vertex.node).collect();
+        for edge in self.edges.iter_mut().filter(|edge| edge.ends.iter().any(|(end, _)| steps.contains(end)))
+        {
+            edge.condition = None;
+        }
     }
 
     /// Weights of vertices near vertex `i` that give the value of every linear function at `i`. In a single row of vertices, they give it
@@ -487,6 +521,8 @@ pub(super) fn close_gaps(
 ) {
     const ITERATIONS: usize = 100;
     const ACCURACY: f64 = 1e-14;
+    /// Weight of the differences along edges.
+    const SMOOTHING: f64 = 0.01;
     let vertices = &tie.multipliers;
     let position = |node: usize| vertices.binary_search_by_key(&node, |multiplier| multiplier.node).ok();
     let given: Vec<_> = vertices.iter().map(|vertex| nodes[vertex.node]).collect();
@@ -517,12 +553,23 @@ pub(super) fn close_gaps(
         }
     };
 
-    // First the surface moves by a field `s` that is linear on each face, so that it stays smooth: `∫ λ_i s dA` has to cancel the gap. With the functions `λ` that
-    // are not spread, this matrix is symmetric and positive definite. Divided by `∫ λ_i dA`, it has a small condition number, so conjugate gradients take few steps.
+    // First the surface moves by a field `s` that is linear on each face, so that it stays smooth: `∫ λ_i s dA` should cancel the gap. Where the other side hardly covers the faces at a vertex, the gap says
+    // little about its `s`, which could become very large. So a small share of the squares of the differences along edges is added to the integral of the squared gap, and such a vertex follows its neighbours. A uniform gap has no such differences and closes
+    // exactly. With the functions `λ` that are not spread, this matrix is symmetric and positive definite. Divided by its row sums without signs, it has a small condition number, so conjugate gradients take few steps.
     let free: Vec<_> = before.multipliers.iter().map(|v| v.area > 0.0 && !is_fixed(v.node)).collect();
+    let links: Vec<Vec<_>> = (0..vertices.len())
+        .map(|i| {
+            let near = before.neighbours[i].iter().filter(|&&j| free[i] && free[j]);
+            let link = |&j: &usize| (j, SMOOTHING * before.touched[i].max(before.touched[j]));
+            near.map(link).collect()
+        })
+        .collect();
+    let sizes = before.multipliers.iter().zip(&links);
+    let sizes: Vec<_> =
+        sizes.map(|(v, links)| v.area + links.iter().map(|(_, w)| 2.0 * w).sum::<f64>()).collect();
     let mean = |values: &[[f64; 3]]| -> Vec<[f64; 3]> {
-        let pairs = before.multipliers.iter().zip(values).zip(&free);
-        pairs.map(|((v, x), free)| if *free { scaled(1.0 / v.area, *x) } else { [0.0; 3] }).collect()
+        let all = sizes.iter().zip(values).zip(&free);
+        all.map(|((size, x), free)| if *free { scaled(1.0 / size, *x) } else { [0.0; 3] }).collect()
     };
     let product = |a: &[[f64; 3]], b: &[[f64; 3]]| {
         a.iter().zip(b).zip(&free).filter(|(_, free)| **free).map(|((a, b), _)| dot(*a, *b)).sum::<f64>()
@@ -531,7 +578,12 @@ pub(super) fn close_gaps(
     let gaps = before.multipliers.iter().map(|vertex| scaled(-1.0, gap(nodes, vertex)));
     let mut residual: Vec<_> = gaps.collect();
     let mut direction = mean(&residual);
-    if direction.iter().enumerate().all(is_rounding)
+    let gaps = before
+        .multipliers
+        .iter()
+        .map(|v| if v.area > 0.0 { scaled(1.0 / v.area, gap(nodes, v)) } else { [0.0; 3] });
+    let gaps: Vec<_> = gaps.zip(&free).map(|(gap, free)| if *free { gap } else { [0.0; 3] }).collect();
+    if gaps.iter().enumerate().all(is_rounding)
         && tie.multipliers.iter().enumerate().all(|(i, v)| is_rounding((i, &rest(nodes, v))))
         // Edges can bow in turn to both sides, which no function of a vertex notices.
         && tie.edges.iter().all(|edge| {
@@ -550,7 +602,11 @@ pub(super) fn close_gaps(
         }
         let mut moves = none.clone();
         shift_all(&mut moves, &direction, &|_| 0.5);
-        let images: Vec<_> = before.multipliers.iter().map(|vertex| gap(&moves, vertex)).collect();
+        let images = before.multipliers.iter().zip(&links).enumerate().map(|(i, (vertex, links))| {
+            let differences = links.iter().map(|&(j, weight)| (weight, sub(direction[i], direction[j])));
+            differences.fold(gap(&moves, vertex), |sum, (weight, d)| add(sum, weight, d))
+        });
+        let images: Vec<_> = images.collect();
         let step = size / product(&direction, &images);
         for i in 0..vertices.len() {
             shifts[i] = add(shifts[i], step, direction[i]);

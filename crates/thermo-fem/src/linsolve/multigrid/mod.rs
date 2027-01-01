@@ -121,7 +121,7 @@ impl MultigridAnalysis {
         let pattern = Arc::clone(matrix.pattern());
         let coupled: Vec<_> =
             (0..unknowns.len()).filter(|&i| structure.coupled.contains(&unknowns[i].entity)).collect();
-        let coupled = if coupled.is_empty() || corners.is_none() {
+        let coupled = if coupled.is_empty() {
             None
         } else {
             let unknowns: Vec<_> = coupled.iter().map(|&i| unknowns[i]).collect();
@@ -256,19 +256,21 @@ impl MultigridAnalysis {
         let mut matrix = matrix;
         let (mut nodes, mut coordinates, mut motions) =
             (self.nodes.clone(), self.coordinates.clone(), self.motions.clone());
-        if let Some(corners) = self.corners.as_ref().filter(|_| matrix.size() > DIRECT) {
-            let coupled = self.coupled.as_ref().map(|(unknowns, analysis)| {
-                let factors = analysis.factors(matrix.submatrix(unknowns));
-                let factors = factors.map_err(|error| match error {
-                    SolveError::NotPositiveDefinite { unknown } => {
-                        SolveError::NotPositiveDefinite { unknown: unknowns[unknown] }
-                    }
-                    other => other,
-                });
-                Ok((unknowns.clone(), factors?))
+        // For the finest level, whatever its elements are.
+        let coupled = self.coupled.as_ref().filter(|_| matrix.size() > DIRECT).map(|(unknowns, analysis)| {
+            let factors = analysis.factors(matrix.submatrix(unknowns));
+            let factors = factors.map_err(|error| match error {
+                SolveError::NotPositiveDefinite { unknown } => {
+                    SolveError::NotPositiveDefinite { unknown: unknowns[unknown] }
+                }
+                other => other,
             });
-            let smoother = Smoother::new(&matrix, &nodes, coupled.transpose()?)
-                .map_err(|error| in_matrix(&levels, error))?;
+            Ok((unknowns.clone(), factors?))
+        });
+        let mut coupled = coupled.transpose()?;
+        if let Some(corners) = self.corners.as_ref().filter(|_| matrix.size() > DIRECT) {
+            let smoother =
+                Smoother::new(&matrix, &nodes, coupled.take()).map_err(|error| in_matrix(&levels, error))?;
             let coarse = Level::push(matrix, smoother, corners.prolongation.clone(), &mut levels);
             matrix = coarse;
             (nodes, coordinates, motions) =
@@ -289,6 +291,12 @@ impl MultigridAnalysis {
             // The factor that reduces the largest eigenvalues most. See the book chapter "Linear solvers".
             let factor = 4.0 / 3.0 / smoother.largest;
             let prolongation = smoothed(&matrix, &smoother.blocks, factor, &coarse.prolongation);
+            // Small blocks are enough to smooth the steps between aggregates, but not the error.
+            let smoother = match coupled.take() {
+                Some(coupled) => Smoother::new(&matrix, &nodes, Some(coupled))
+                    .map_err(|error| in_matrix(&levels, error))?,
+                None => smoother,
+            };
             matrix = Level::push(matrix, smoother, prolongation, &mut levels);
             coordinates = centres(&coordinates, &aggregates, count);
             (nodes, motions) = (coarse.nodes, coarse.motions);

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::ElasticError;
 use super::bubble::{self, BubbleMap};
+use super::motion;
 use super::support::{HeldNode, PARALLEL, perpendicular};
 use crate::constraint::{Change, Condition, Conditions};
 use crate::element::{ReferenceElement, Tri3, Tri6};
@@ -102,9 +103,32 @@ impl<'a> ElasticTies<'a> {
         Ok(Self { mesh, owners, ties })
     }
 
-    /// Conditions between the nodes of parts that move as a whole, each as displacements in m along vectors. Bubbles are zero then.
-    pub fn of_rigid_parts(&self, held: &BTreeMap<usize, HeldNode>) -> Vec<Vec<(usize, [f64; 3])>> {
-        let all = self.ties.iter().flat_map(|tied| self.conditions(tied, held, None));
+    /// Checks that no part can move without deforming, see [`motion::check_supports`].
+    ///
+    /// Conditions of edges prevent motions too, but not stiffly: under shear, a chip on a single vertex moved twice as far as it should. So the vertices alone have to hold all parts.
+    pub fn check_supports(&self, held: &BTreeMap<usize, HeldNode>) -> Result<(), ElasticError> {
+        let check = |is_reduced: &dyn Fn(usize) -> bool| {
+            motion::check_supports(self.mesh, self.owners, held, &self.of_rigid_parts(held, is_reduced))
+        };
+        check(&|_| false)?;
+        let has_edges =
+            |tied: &TiedDirections<'_>| tied.tie.joined.edges.iter().any(|edge| edge.condition.is_some());
+        if !self.ties.iter().any(has_edges) || check(&|_| true).is_ok() {
+            return Ok(());
+        }
+        let is_cause = |&i: &usize| check(&|tie| tie == i).is_err();
+        let cause = (0..self.ties.len()).find(is_cause).unwrap_or(0);
+        Err(ElasticError::Tie(self.ties[cause].tie.too_coarse()))
+    }
+
+    /// Conditions between the nodes of parts that move as a whole, each as displacements in m along vectors. Bubbles are zero then. Without those of edges for the ties that `is_reduced` accepts.
+    fn of_rigid_parts(
+        &self,
+        held: &BTreeMap<usize, HeldNode>,
+        is_reduced: &dyn Fn(usize) -> bool,
+    ) -> Vec<Vec<(usize, [f64; 3])>> {
+        let all = self.ties.iter().enumerate();
+        let all = all.flat_map(|(i, tied)| self.conditions(tied, held, None, !is_reduced(i)));
         let scaled = |VectorCondition { pivot, weights, .. }: VectorCondition| {
             weights.into_iter().map(|(node, w)| (node, w.map(|w| w / pivot))).collect()
         };
@@ -132,7 +156,7 @@ impl<'a> ElasticTies<'a> {
                     total: condition.total,
                 }
             };
-            let conditions = self.conditions(tied, held, Some(bubbles));
+            let conditions = self.conditions(tied, held, Some(bubbles), true);
             let Weights { multipliers, edges, .. } = &tied.tie.joined;
             let mut changes = Vec::new();
             for edge in edges {
@@ -163,12 +187,13 @@ impl<'a> ElasticTies<'a> {
         SlowChanges::new(self.mesh, self.owners, entities, ties)
     }
 
-    /// Conditions of one tie, by ascending node and axis.
+    /// Conditions of one tie, by ascending node and axis. Without `with_edges`, those of vertices only.
     fn conditions(
         &self,
         tied: &TiedDirections<'_>,
         held: &BTreeMap<usize, HeldNode>,
         bubbles: Option<&BubbleMap>,
+        with_edges: bool,
     ) -> Vec<VectorCondition> {
         let Weights { multipliers, edges, .. } = &tied.tie.joined;
         let on_bubbles = match bubbles {
@@ -180,7 +205,7 @@ impl<'a> ElasticTies<'a> {
             Some(bubbles) => self.bubble_weights_of_edges(tied.tie, bubbles),
             None => vec![BTreeMap::new(); edges.len()],
         };
-        for (edge, on_bubbles) in edges.iter().zip(&on_edge_bubbles) {
+        for (edge, on_bubbles) in edges.iter().zip(&on_edge_bubbles).filter(|_| with_edges) {
             let Some(condition) = &edge.condition else { continue };
             let (axes, count) =
                 held.get(&edge.node).map_or((HeldNode::fixed_axes(), 0), |held| (held.axes, held.count()));
