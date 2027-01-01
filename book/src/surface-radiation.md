@@ -36,7 +36,7 @@ Far apart, at more than twice the sum of their radii, the integral over the area
 
 All outer faces of the mesh can block the view, whether they exchange radiation or not. A tree of boxes finds those that reach into the space between two triangles. If there are none, nothing is hidden.
 
-Area that is covered by another part sees nothing. It is cut out first: where other faces lie in the plane of a triangle, and along the lines where they pass through it, the triangle is divided, so that every piece is covered completely or not at all.
+Area that is covered by another part sees nothing. It is cut out first: where other faces lie in the plane of a triangle, and along the lines where they pass through it, the triangle is divided, so that every piece is covered completely or not at all. A triangle with more than 32 uncovered pieces keeps the points of the whole triangle, and those on covered area count as seeing nothing. Where faces of two parts lie in the same plane and look the same way, as those of an insert that is flush with a plate, the common area counts for only one of them.
 
 If something is between two triangles, the library determines how much of one triangle can be seen from some points of the other one. From a point, a blocking triangle hides what is behind it, within the three planes through the point and its edges. It does so from both sides. These shadows are cut out of the triangle one after the other, which leaves
 convex polygons. The share of the radiation that arrives at such a polygon from a small area with the normal $\mathbf{n}$ has a closed form, with the angle $\beta_k$ at which edge $k$ is seen and the normal $\mathbf{e}_k$ of the plane through the edge and the point:
@@ -57,7 +57,7 @@ If all 7 points see everything or nothing, six more next to the corners and edge
 
 Dividing stops at 400 parts. Thin fins between large faces can need more. What then remains uncertain is added up for every face and available as `largest_uncertainty`.
 
-If many faces are between two small triangles, whose factor is below 1 % without them, three points on each are checked first. If these see nothing of the other triangle, the pair counts as hidden. This can miss a narrow gap. Gaps and shadows of less than about 1 % of the size of a face can also be missed at its edges, for example between two walls that meet at a corner, past a body that almost fills it. Nothing reports this in an enclosure with an opening. Smaller faces help there.
+If many faces are between two small triangles, whose factor is below 1 % without them, three points on each are checked first. If these see nothing of the other triangle, the pair counts as hidden. This can miss a narrow gap. Gaps and shadows of less than about 1 % of the size of a face can also be missed at its edges, for example between two walls that meet at a corner, past a body that almost fills it. In an enclosure with an opening, this is only reported if the factors of a face add up to more than 1.02. Smaller faces help there.
 
 ## Exchange
 
@@ -113,7 +113,7 @@ loads.surroundings.insert("fins".into(), Value::Uniform(293.15));
 
 All surfaces that see each other belong to the same enclosure. A surface can belong to one enclosure only, and then not also radiate to surroundings. It can have convection too. The heat flow of every surface is in `heat.radiation`.
 
-If radiation escapes from an enclosure that is declared as closed, this is an error. An opening to which every face sends less than 2 % of what its whole area would radiate is not noticed. Its radiation then returns to the faces, as if the opening were a perfect mirror.
+If radiation escapes from an enclosure that is declared as closed, this is an error. An opening to which every face sends less than 2 % of what its whole area would radiate is not noticed. Its radiation then returns to the faces, as if the opening were a perfect mirror. In every enclosure, factors of a face that add up to more than 1.02 are an error, because the calculation failed there. Smaller faces help.
 
 The view factors alone are available as well:
 
@@ -136,7 +136,7 @@ Emissivities below 1 add another dense matrix, twice as large as the factors.
 - Curved faces exchange radiation as flat triangles between their nodes, with their smaller area. For spheres of 128, 512 and 2048 such triangles, the heat flow was 4.9 %, 1.3 % and 0.3 % too small.
 - The surfaces must be at the outside of the parts. Faces between two parts, for example at a joint, have no empty space in front of them.
 - The covered area is exact for the flat triangles, also where parts cut into each other, as those of a shaft in a bore do.
-- Parts only cover each other if they touch. If a gap remains, even one of a nanometre, the faces on both sides must belong to the surfaces. Otherwise, the radiation into the gap counts as leaving the enclosure.
+- Parts only cover each other if they touch. Gaps of less than about $10^{-10}$ of the size of the enclosure count as contact, because they can come from rounding. If a wider gap remains, the faces on both sides must belong to the surfaces. Otherwise, the radiation into the gap counts as leaving the enclosure.
 - Radiation that arrives at a face outside of the given surfaces counts as leaving the enclosure, just like radiation through an opening.
 
 The [benchmarks](benchmarks.md#view-factors) compare the factors and the exchange with exact values.

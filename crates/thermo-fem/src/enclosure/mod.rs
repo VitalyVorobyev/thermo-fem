@@ -156,9 +156,11 @@ impl ViewFactors {
             first.push(triangles.len());
         }
         let outer = shape.outer(&faces, &first);
-        let all: Vec<Triangle> = outer.iter().map(|blocker| blocker.triangle).collect();
-        let covered =
-            triangles.par_iter().map(|triangle| covered(triangle, &all, tolerance)).collect::<Vec<_>>();
+        let covered = triangles
+            .par_iter()
+            .enumerate()
+            .map(|(i, triangle)| covered(i, triangle, &outer, tolerance))
+            .collect::<Vec<_>>();
         let blockers = Blockers::new(shape.blockers(outer, &triangles));
 
         let mut exchange = vec![0.0; faces.len() * (faces.len() + 1) / 2];

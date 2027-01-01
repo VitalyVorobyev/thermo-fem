@@ -135,6 +135,9 @@ const ENOUGH_PARTS: usize = 10;
 const MANY: usize = 12;
 const SMALL: f64 = 1e-2;
 
+/// Largest number of uncovered pieces of a triangle that are integrated one by one. Otherwise, the points of the whole triangle are distributed over them.
+const MAX_PIECES: usize = 32;
+
 /// Buffers that are used again for every pair.
 #[derive(Default)]
 pub(super) struct Work<'b> {
@@ -227,6 +230,8 @@ fn add(sum: [f64; 2], part: [f64; 2]) -> [f64; 2] {
 /// Two triangles with the faces that can be between them.
 struct View<'w, 't, 'b> {
     sides: [Side<'t>; 2],
+    /// What is not covered of the part of each side.
+    uncovered: [&'w [Polygon]; 2],
     candidates: &'w [&'b Blocker],
     visible: &'w mut Vec<Polygon>,
     next: &'w mut Vec<Polygon>,
@@ -241,12 +246,12 @@ impl View<'_, '_, '_> {
             return None;
         }
         let all = to.part.seen_from(x, from.triangle.normal);
-        // The part around the point can end in the plane of the other triangle. Then none of its faces is between them.
+        // The part around the point can end in the plane of the other triangle. Then none of its faces is between them. In the same way, nothing is in front of area of the other triangle that is flush with another face.
         if from.covered.hides(x) {
             return Some([0.0, all]);
         }
         self.visible.clear();
-        self.visible.push(*to.part);
+        self.visible.extend(self.uncovered[1 - side]);
         for face in self.candidates {
             subtract_shadow(&face.triangle, x, self.tolerance, self.visible, self.next);
             if self.visible.is_empty() {
@@ -305,17 +310,24 @@ pub(super) fn visible_part<'b>(
         return [value, 0.0];
     }
 
-    let mut view = View { sides, candidates, visible, next, tolerance };
-    // Pieces of each side, and the unobstructed `A F` from there, which is exact. Covered area has no points, if its edges are known.
+    let uncovered = [0, 1].map(|side| {
+        let front = sides[1 - side].triangle.front();
+        let pieces = sides[side].covered.free.as_ref()?;
+        Some(pieces.iter().filter_map(|piece| piece.cut(&front, tolerance)[0]).collect::<Vec<_>>())
+    });
+    // Pieces of each side, and the unobstructed `A F` from there, which is exact. Covered area has no points, if there are only a few pieces.
     let [(first, from_first), (second, from_second)] = [0, 1].map(|side| {
         let (own, other) = (sides[side], sides[1 - side]);
-        let Some(free) = &own.covered.free else { return (own.part.triangles(), value) };
-        let front = other.triangle.front();
-        let free: Vec<_> = free.iter().filter_map(|piece| piece.cut(&front, tolerance)[0]).collect();
+        let Some(free) = uncovered[side].as_ref().filter(|free| free.len() <= MAX_PIECES) else {
+            return (own.part.triangles(), value);
+        };
         let values =
             free.iter().map(|piece| exchange_area([own.triangle, other.triangle], [piece, other.part], true));
         (free.iter().flat_map(Polygon::triangles).collect(), values.sum())
     });
+    let uncovered =
+        [0, 1].map(|side| uncovered[side].as_deref().unwrap_or(std::slice::from_ref(sides[side].part)));
+    let mut view = View { sides, uncovered, candidates, visible, next, tolerance };
     let (whole, values) = ([first, second], [from_first, from_second]);
     if values.contains(&0.0) {
         return [0.0; 2];

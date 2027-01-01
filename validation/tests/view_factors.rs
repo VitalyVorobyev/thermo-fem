@@ -595,6 +595,53 @@ fn sides(name: &str) -> impl Iterator<Item = String> {
     ["x0", "x1", "y0", "y1", "z0", "z1"].into_iter().map(move |side| format!("{name}_{side}"))
 }
 
+/// View factors of all sides of a unit room and of the cuboids `boxes` in it, given by two corners. What the room should lose is lost nowhere: every face sends everything to the enclosure.
+fn furnished(boxes: &[[Vector; 2]], cells: usize, case: &str) -> ViewFactors {
+    let names: Vec<String> = (0..boxes.len()).map(|i| format!("box{i}")).collect();
+    let parts = names
+        .iter()
+        .zip(boxes)
+        .map(|(name, [low, high])| cuboid(Degree::Linear, name, *low, *high, [2, 2, 2]));
+    let mesh = mesh(join(parts.chain([room(1.0, cells)])));
+    let all: Vec<String> = names.iter().map(String::as_str).chain(["room"]).flat_map(sides).collect();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let factors = view_factors(&mesh, &all, case);
+    check_closed(&factors, case);
+    factors
+}
+
+/// A box above the floor with a gap from far below to far above the rounding of coordinates. Through a gap that counts as open, the floor sees the box where it would else be covered.
+#[test]
+fn smallest_gaps() {
+    for cells in [1, 3] {
+        for gap in [0.0, 1e-12, 5e-12, 9e-12, 1.1e-11, 2e-11, 9e-11, 1.1e-10, 2e-10, 1e-9, 1e-6] {
+            let case = format!("gap of {gap:e}, {cells} cells");
+            let lying = [[0.3, 0.3, gap], [0.6, 0.7, 0.3]];
+            let factors = furnished(&[lying], cells, &case);
+            let below = covered(&factors, "room_z0") + between(&factors, "room_z0", "box0_z0");
+            check(&case, below, 0.12, 1e-6);
+            // Another one through floor and ceiling cuts into a box that ends at a gap below the ceiling.
+            let through = [[0.1, 0.1, -0.05], [0.5, 0.9, 1.05]];
+            furnished(&[through, [[0.47, 0.2, -0.05], [0.8, 0.8, 1.0 - gap]]], cells, &case);
+        }
+    }
+}
+
+/// Parts that are sunk into others until their faces are flush. The common area radiates once.
+#[test]
+fn flush_faces() {
+    for cells in [1, 3] {
+        let case = format!("flush, {cells} cells");
+        let factors = furnished(&[[[0.3, 0.3, -0.1], [0.6, 0.7, 0.0]]], cells, &case);
+        let common = covered(&factors, "room_z0") + 0.12 * covered(&factors, "box0_z1");
+        check(&case, common, 0.12, 1e-9);
+        let overlapping = [[[0.2, 0.2, 0.0], [0.6, 0.6, 0.3]], [[0.5, 0.3, 0.1], [0.8, 0.5, 0.3]]];
+        let factors = furnished(&overlapping, cells, &case);
+        let common = 0.16 * covered(&factors, "box0_z1") + 0.06 * covered(&factors, "box1_z1");
+        check(&case, common, 0.02, 1e-9);
+    }
+}
+
 /// A chip of 0.01 x 0.01 x 0.003 and another part beside it on the floor of a unit room, which is a single cell wide. From the whole floor, hardly any point sees where the exchange takes place. The expected values come
 /// from separate ray casting with 8e7 rays and have a standard error of 4e-5 and 6e-5.
 #[test]

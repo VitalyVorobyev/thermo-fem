@@ -1,18 +1,17 @@
 //! Parts of faces that other parts cover.
 
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use super::geometry::{Plane, Polygon, Triangle, cross, minus};
+use super::shadow::Blocker;
 use crate::integrate::{dot, length};
-
-/// Largest number of uncovered pieces of a triangle that are integrated one by one. Otherwise, the points of the whole triangle are distributed over them, which is less accurate.
-const MAX_PIECES: usize = 32;
 
 /// Part of a flat triangle that lies on or inside other parts, so that nothing can be seen from there.
 pub(super) struct Covered {
     /// In m².
     pub area: f64,
-    /// The rest of the triangle in convex pieces, if something is covered and these are only a few.
+    /// The rest of the triangle in convex pieces, if something is covered.
     pub free: Option<Vec<Polygon>>,
     /// Covered triangles, by the planes around them.
     areas: Vec<[Plane; 3]>,
@@ -25,7 +24,7 @@ impl Covered {
 
     /// Whether the point `x` of the triangle is covered.
     pub fn hides(&self, x: [f64; 3]) -> bool {
-        self.areas.iter().any(|planes| planes.iter().all(|plane| plane.height(x) >= 0.0))
+        self.areas.iter().any(|sides| is_inside(sides, x))
     }
 }
 
@@ -42,37 +41,52 @@ fn sides(triangle: &Triangle) -> [Plane; 3] {
     [[a, b], [b, c], [c, a]].map(|edge| left_of(edge, triangle.normal))
 }
 
-/// Finds the part of a face of an enclosure that lies on or inside another part. `outer` are all outer faces of the mesh.
+/// Faces this close to each other, in tolerances, are in contact. The points that show what is covered are only one tolerance in front of a face, so that they cannot be beyond a gap that counts as open.
+const CONTACT: f64 = 10.0;
+
+/// Finds the part of triangle `index` of an enclosure that lies on or inside another part. `outer` are all outer faces of the mesh.
 ///
-/// Other faces in the same plane are taken away. Along the lines where others pass through the plane or end in it, the rest is divided, so that every piece is covered completely or not at all. A point shows which.
-pub(super) fn covered(triangle: &Triangle, outer: &[Triangle], tolerance: f64) -> Covered {
+/// Where faces of two parts lie in the same plane and have the same side in front, only the first one counts, so that the area does not radiate twice.
+///
+/// The triangle is divided along the outlines of others in its plane, and along the lines where others pass through it or end in it. So every piece is covered completely or not at all, and one point shows which.
+pub(super) fn covered(index: usize, triangle: &Triangle, outer: &[Blocker], tolerance: f64) -> Covered {
     let front = triangle.front();
-    let mut free = vec![Polygon::new(&triangle.corners)];
-    let (mut areas, mut lines) = (Vec::new(), Vec::new());
-    for other in outer {
-        if front.height(other.centre).abs() > other.radius + tolerance
+    let contact = CONTACT * tolerance;
+    let (mut facing, mut flush, mut lines) = (Vec::new(), Vec::new(), Vec::new());
+    for Blocker { triangle: other, index: of_other } in outer {
+        if front.height(other.centre).abs() > other.radius + contact
             || length(minus(other.centre, triangle.centre)) > other.radius + triangle.radius
         {
             continue;
         }
         let heights = other.corners.map(|x| front.height(x));
-        if heights.iter().all(|height| height.abs() <= tolerance) {
+        if heights.iter().all(|height| height.abs() <= contact) {
             if dot(other.normal, triangle.normal) < 0.0 {
-                free = free.iter().flat_map(|part| outside(part, other, tolerance)).collect();
-                areas.push(sides(other));
+                facing.push(other);
+            } else if of_other.is_some_and(|other| other < index) {
+                flush.push(other);
             }
-        } else if let Some(line) = line_in_plane(other, heights, tolerance) {
+        } else if let Some(line) = line_in_plane(other, heights, contact) {
             lines.push(line);
         }
     }
-    for line in &lines {
-        free = free.iter().flat_map(|piece| divided(*piece, line, triangle.normal, tolerance)).collect();
+    for others in [&facing, &flush] {
+        lines.extend(outline(others));
     }
-    // Just in front of the face, so that the part it belongs to is not around the point.
+    let mut free = vec![Polygon::new(&triangle.corners)];
+    for line in joined(lines, contact) {
+        free = free.iter().flat_map(|piece| divided(*piece, &line, triangle.normal, tolerance)).collect();
+    }
+    let in_plane: Vec<_> = facing.iter().chain(&flush).map(|other| sides(other)).collect();
     let is_covered = |x: [f64; 3]| {
-        let x = std::array::from_fn(|i| x[i] + 10.0 * tolerance * triangle.normal[i]);
-        outer.iter().map(|face| solid_angle(face, x)).sum::<f64>() > 2.0 * PI
+        if in_plane.iter().any(|sides| is_inside(sides, x)) {
+            return true;
+        }
+        // Just in front of the face, so that the part it belongs to is not around the point.
+        let x = std::array::from_fn(|i| x[i] + tolerance * triangle.normal[i]);
+        outer.iter().map(|face| solid_angle(&face.triangle, x)).sum::<f64>() > 2.0 * PI
     };
+    let mut areas = Vec::new();
     free.retain(|piece| {
         let parts = piece.triangles();
         let largest = parts.iter().max_by(|a, b| a.area.total_cmp(&b.area));
@@ -86,8 +100,58 @@ pub(super) fn covered(triangle: &Triangle, outer: &[Triangle], tolerance: f64) -
         return Covered { area: 0.0, free: None, areas };
     }
     let rest: f64 = free.iter().flat_map(Polygon::triangles).map(|part| part.area).sum();
-    let free = (free.len() <= MAX_PIECES).then_some(free);
-    Covered { area: (triangle.area - rest).clamp(0.0, triangle.area), free, areas }
+    Covered { area: (triangle.area - rest).clamp(0.0, triangle.area), free: Some(free), areas }
+}
+
+fn is_inside(sides: &[Plane; 3], x: [f64; 3]) -> bool {
+    sides.iter().all(|plane| plane.height(x) >= 0.0)
+}
+
+/// Edges that only one of the triangles has. Those of a part have the same nodes on both sides of an edge, so the coordinates are equal.
+fn outline(triangles: &[&Triangle]) -> Vec<[[f64; 3]; 2]> {
+    let mut edges = BTreeMap::new();
+    for triangle in triangles {
+        let [a, b, c] = triangle.corners;
+        for edge in [[a, b], [b, c], [c, a]] {
+            let mut key = edge.map(|x| x.map(f64::to_bits));
+            key.sort_unstable();
+            edges.entry(key).and_modify(|edge| *edge = None).or_insert(Some(edge));
+        }
+    }
+    edges.into_values().flatten().collect()
+}
+
+/// Joins lines that continue or repeat each other, so that the mesh of a part does not matter for the number of pieces.
+fn joined(mut lines: Vec<[[f64; 3]; 2]>, tolerance: f64) -> Vec<[[f64; 3]; 2]> {
+    let size = |[a, b]: &[[f64; 3]; 2]| length(minus(*b, *a));
+    // The longest one gives the direction most accurately.
+    lines.sort_by(|a, b| size(b).total_cmp(&size(a)));
+    let mut all = Vec::new();
+    while let Some(&[start, end]) = lines.first() {
+        let along = minus(end, start).map(|v| v / size(&[start, end]));
+        let is_near = |x: &[f64; 3]| length(cross(minus(*x, start), along)) <= tolerance;
+        let (same, others): (Vec<_>, Vec<_>) = lines.iter().partition(|line| line.iter().all(is_near));
+        lines = others;
+        let place = |line: [[f64; 3]; 2]| {
+            let [a, b] = line.map(|x| (dot(minus(x, start), along), x));
+            if a.0 <= b.0 { [a, b] } else { [b, a] }
+        };
+        let mut same: Vec<_> = same.into_iter().map(place).collect();
+        same.sort_by(|a, b| a[0].0.total_cmp(&b[0].0));
+        let mut joined: Vec<[(f64, [f64; 3]); 2]> = Vec::new();
+        for line in same {
+            match joined.last_mut() {
+                Some(last) if line[0].0 <= last[1].0 + tolerance => {
+                    if line[1].0 > last[1].0 {
+                        last[1] = line[1];
+                    }
+                }
+                _ => joined.push(line),
+            }
+        }
+        all.extend(joined.into_iter().map(|line| line.map(|(_, x)| x)));
+    }
+    all
 }
 
 /// Where a triangle that does not lie in a plane meets it, if this is more than a point. `heights` are those of its corners.
@@ -137,34 +201,38 @@ fn passes_through(planes: &[Plane], [a, b]: &[[f64; 3]; 2], tolerance: f64) -> b
     first < last
 }
 
-/// Convex parts of `part` beside `other` in the same plane.
-fn outside(part: &Polygon, other: &Triangle, tolerance: f64) -> Vec<Polygon> {
-    let [a, b, c] = other.corners;
-    let mut kept = Vec::new();
-    let mut inside = *part;
-    for [from, to] in [[a, b], [b, c], [c, a]] {
-        if inside.is_full() {
-            return inside
-                .halves()
-                .iter()
-                .flat_map(|half| outside(half, other, tolerance))
-                .chain(kept)
-                .collect();
-        }
-        let normal = cross(other.normal, minus(to, from));
-        let size = length(normal);
-        let [covered, free] = inside.cut(&Plane::through(from, normal.map(|value| value / size)), tolerance);
-        kept.extend(free);
-        let Some(covered) = covered else { return kept };
-        inside = covered;
-    }
-    kept
-}
-
 /// Angle from 0 to 4π at which a triangle is seen from `x`, positive from behind. All faces around a body add up to 4π inside and to 0 outside.
 fn solid_angle(triangle: &Triangle, x: [f64; 3]) -> f64 {
     let [a, b, c] = triangle.corners.map(|corner| minus(corner, x));
     let [p, q, r] = [a, b, c].map(length);
     let volume = dot(a, cross(b, c));
     2.0 * volume.atan2(p * q * r + dot(a, b) * r + dot(b, c) * p + dot(c, a) * q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The number of pieces must follow the shape of a part that stands on a face, not its mesh.
+    #[test]
+    fn pieces_below_a_fine_part() {
+        let floor = Triangle::new([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let (sin, cos) = 0.45_f64.sin_cos();
+        for cells in [1, 3, 20] {
+            let at = |i: usize, j: usize| {
+                let [x, y] = [i, j].map(|i| 0.2 * i as f64 / cells as f64);
+                [0.3 + cos * x - sin * y, 0.2 + sin * x + cos * y, 0.0]
+            };
+            let mut outer = vec![Blocker { triangle: floor, index: Some(0) }];
+            for (i, j) in (0..cells).flat_map(|i| (0..cells).map(move |j| (i, j))) {
+                let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+                let below = [[a, c, b], [a, d, c]].map(Triangle::new);
+                outer.extend(below.map(|triangle| Blocker { triangle, index: None }));
+            }
+            let covered = covered(0, &floor, &outer, 1e-11);
+            assert!((covered.area - 0.04).abs() < 1e-12, "{}", covered.area);
+            let pieces = covered.free.map_or(0, |free| free.len());
+            assert!((1..=8).contains(&pieces), "{pieces} pieces with {cells} cells");
+        }
+    }
 }
