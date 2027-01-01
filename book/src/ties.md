@@ -69,7 +69,7 @@ such as one of many small tiles on a coarse plate: otherwise only the mean tempe
 
 **Check the result.** No rule for meshes can tell where heat will enter. Next to a contact edge, in an area not larger than the faces of the dependent surface, the two sides can differ by much more than the mesh suggests.
 
-- `Tie::mean_difference` gives the root mean square of the difference between both sides. For a rib of 4 × 20 mm on dependent faces of 10 mm, with its heat at the far end, it is 8 % of the whole temperature range, and 0.02 % if the rib depends on the plate.
+- `tie_difference` in the report, or `Tie::mean_difference`, gives the root mean square of the difference between both sides. For a rib of 4 × 20 mm on dependent faces of 10 mm, with its heat at the far end, it is 8 % of the whole temperature range, and 0.02 % if the rib depends on the plate.
   Above a few percent, use smaller elements at the contact. A small value alone does not show that the mesh is fine enough, and a small contact beside a large one hardly changes it. With a conductance, the value is the temperature jump at the joint.
 - Temperatures below all prescribed ones, without any cooling, show the same problem.
 - A second calculation with the surfaces exchanged shows how much the result depends on the mesh.

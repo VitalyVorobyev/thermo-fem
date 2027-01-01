@@ -9,7 +9,7 @@ use std::error::Error;
 use thermo_fem::elastic::{ElasticError, Elastostatics};
 use thermo_fem::linsolve::{Automatic, SparseCholesky};
 use thermo_fem::thermal::{SteadyConduction, TransientConduction, Value};
-use thermo_fem_io::{LoadCase, read_msh, read_problem};
+use thermo_fem_io::{LoadCase, read_problem};
 
 const PROBLEM: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../validation/cases/pressed_module/problem.toml");
@@ -31,8 +31,8 @@ fn run(path: &str) -> Result<Vec<Highest>, Box<dyn Error>> {
 
     // ANCHOR: solve
     let problem = read_problem(path)?;
-    // Checks all names, and separates the parts at joints.
-    let mesh = problem.prepare_mesh(read_msh(&problem.mesh)?)?;
+    // Checks all names, ties parts, and separates them at joints.
+    let mesh = problem.read_mesh()?;
 
     let elastic = problem.elastic.as_ref();
     let elastic = elastic.map(|model| Elastostatics::new(&mesh, model, &SparseCholesky)).transpose()?;

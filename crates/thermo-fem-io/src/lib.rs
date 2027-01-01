@@ -1,7 +1,7 @@
 //! File formats for [`thermo_fem`]: meshes, problem definitions and results.
 //!
 //! - [`read_msh`] reads meshes of Gmsh.
-//! - [`read_problem`] reads a problem file, whose format is described there. [`Problem::prepare_mesh`] makes the mesh ready for it.
+//! - [`read_problem`] reads a problem file, whose format is described there. [`Problem::read_mesh`] reads the mesh that belongs to it.
 //! - [`write_vtu`] and [`write_collection`] write results for ParaView, [`NodalWriter`] and [`read_nodal`] handle [nodal results as CSV](NodalRecord), and [`Report`] is the summary that the
 //!   command-line program writes.
 //!
@@ -16,7 +16,7 @@ mod report;
 mod vtu;
 
 pub use mechanical::MechanicalLoads;
-pub use msh::{Location, MshError, parse_msh, read_msh};
+pub use msh::{Location, MshError, parse_msh, parse_msh_data, read_msh, read_msh_data};
 pub use nodal::{NodalError, NodalRecord, NodalWriter, format_nodal, nodal_rows, parse_nodal, read_nodal};
 pub use problem::{Course, LoadCase, Problem, ProblemError, Transient, parse_problem, read_problem};
 pub use report::{Deformation, OutputReport, Report};

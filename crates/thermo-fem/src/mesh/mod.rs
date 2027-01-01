@@ -101,6 +101,57 @@ pub struct MeshData {
     pub node_sets: Vec<(String, Vec<usize>)>,
 }
 
+impl MeshData {
+    /// Puts parts that were meshed one by one into one mesh, which [ties](Mesh::with_ties) can connect.
+    ///
+    /// Nodes, elements and groups follow each other in the order of the parts. The tags of every further part continue after the largest one so far, because meshers number each file anew.
+    ///
+    /// # Errors
+    /// If linear and quadratic elements occur together, or a tag or an index of a part is not valid there. [`Mesh::new`] and [`Mesh::with_ties`] report names that occur in several parts.
+    pub fn join(parts: impl IntoIterator<Item = Self>) -> Result<Self, MeshError> {
+        let mut parts = parts.into_iter();
+        let Some(mut all) = parts.next() else { return Err(MeshError::NoElements) };
+        validate::check_part(&all)?;
+        for part in parts {
+            validate::check_part(&part)?;
+            let (nodes, elements) = (all.nodes.len(), all.element_tags.len());
+            append_tags(&mut all.node_tags, part.node_tags);
+            append_tags(&mut all.element_tags, part.element_tags);
+            all.nodes.extend(part.nodes);
+            match (&mut all.elements, part.elements) {
+                (Elements::Tet4(all), Elements::Tet4(part)) => all.extend(shifted(part, nodes)),
+                (Elements::Tet10(all), Elements::Tet10(part)) => all.extend(shifted(part, nodes)),
+                _ => return Err(MeshError::MixedParts),
+            }
+            let members = |group: Vec<usize>, by| group.into_iter().map(|i| i + by).collect();
+            all.regions
+                .extend(part.regions.into_iter().map(|(name, group)| (name, members(group, elements))));
+            all.node_sets
+                .extend(part.node_sets.into_iter().map(|(name, group)| (name, members(group, nodes))));
+            all.surfaces.extend(part.surfaces.into_iter().map(|(name, triangles)| {
+                let triangles = match triangles {
+                    Triangles::Tri3(all) => Triangles::Tri3(shifted(all, nodes).collect()),
+                    Triangles::Tri6(all) => Triangles::Tri6(shifted(all, nodes).collect()),
+                };
+                (name, triangles)
+            }));
+        }
+        Ok(all)
+    }
+}
+
+/// Tags that do not fit stay at the largest number, where [`Mesh::new`] finds them as duplicates.
+fn append_tags(all: &mut Vec<u64>, part: Vec<u64>) {
+    let last = all.iter().copied().max().unwrap_or(0);
+    // Tags may start at zero.
+    let shift = last.saturating_add(u64::from(part.contains(&0)));
+    all.extend(part.into_iter().map(|tag| tag.saturating_add(shift)));
+}
+
+fn shifted<const N: usize>(all: Vec<[usize; N]>, by: usize) -> impl Iterator<Item = [usize; N]> {
+    all.into_iter().map(move |nodes| nodes.map(|node| node + by))
+}
+
 /// Elements sharing a material.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Region {

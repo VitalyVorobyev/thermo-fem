@@ -5,19 +5,21 @@ use std::path::Path;
 
 use serde::Serialize;
 use thermo_fem::elastic::{Displacement, ForceBalance};
-use thermo_fem::mesh::{Elements, Mesh};
+use thermo_fem::mesh::{Elements, Mesh, Tie};
 use thermo_fem::recover::{RegionStress, principal_stresses, von_mises};
 use thermo_fem::thermal::{HeatBalance, SteadyTemperature, StepStatistics, TransientTemperature};
 
 /// Summary of all load cases, for `report.json`: size of the mesh, name of the linear solver and, for each case, the range of
 /// temperatures in K, the heat into the body by surface and region under the keys of the problem file, the largest displacement in m
-/// with the forces in N in the same way, the extreme stresses in Pa by region, and the accuracy of the solution. Heat is in W for a steady state, and in J since time 0 for each output time of a transient problem.
+/// with the forces in N in the same way, the extreme stresses in Pa by region, and the accuracy of the solution. For each tie, the tied area in m², the largest gap in m, the heat and force it transmits and how far its two sides differ. Heat is in W for a steady state, and in J since time 0 for each output time of a transient problem.
 #[derive(Debug, Serialize)]
 pub struct Report {
     /// Version of this file format.
     format: u32,
     program: Program,
     mesh: MeshSize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    ties: BTreeMap<String, TieReport>,
     solver: String,
     cases: BTreeMap<String, CaseReport>,
 }
@@ -34,6 +36,20 @@ struct MeshSize {
     elements: usize,
     element_type: &'static str,
 }
+
+/// How two surfaces fit, which does not depend on the load case.
+#[derive(Debug, Serialize)]
+struct TieReport {
+    dependent: String,
+    independent: String,
+    /// In m².
+    covered_area: f64,
+    /// In m, before the gap was closed.
+    largest_gap: f64,
+}
+
+/// Root mean square of the difference between both sides of every tie, in K or m.
+type Differences = BTreeMap<String, f64>;
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -61,6 +77,8 @@ struct SteadyReport {
     temperature: Range,
     /// Net heat into the body in W.
     heat: HeatReport,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    tie_difference: Differences,
     backward_error: f64,
     /// Largest change of a temperature in K in each step of Newton's method. Only with radiation.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -72,6 +90,8 @@ struct DeformationReport {
     /// Largest length of a displacement in m.
     maximum: f64,
     force: ForceReport,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    tie_difference: Differences,
     /// By region. Empty if the stress is not known.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     stress: BTreeMap<String, StressReport>,
@@ -97,7 +117,10 @@ struct ForceReport {
     force: BTreeMap<String, [f64; 3]>,
     body_force: BTreeMap<String, [f64; 3]>,
     gravity: BTreeMap<String, [f64; 3]>,
-    /// Sum of all.
+    /// On the part with the dependent surface. The opposite force acts on the other one.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    ties: BTreeMap<String, [f64; 3]>,
+    /// Sum of all others.
     imbalance: [f64; 3],
 }
 
@@ -117,6 +140,8 @@ pub struct OutputReport {
     temperature: Range,
     /// Heat into the body since time 0 in J.
     heat: HeatReport,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    tie_difference: Differences,
     /// Increase of the heat in the body since time 0 in J, from the temperatures.
     stored: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,19 +163,38 @@ struct HeatReport {
     source: BTreeMap<String, f64>,
     /// Through joints, out of the side of the region that comes first in the mesh. It stays in the body.
     conductance: BTreeMap<String, f64>,
+    /// Out of the dependent side of ties. It stays in the body.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    ties: BTreeMap<String, f64>,
     /// Heat that entered but is not stored.
     imbalance: f64,
 }
 
+fn of_temperature(mesh: &Mesh, values: &[f64]) -> Differences {
+    mesh.ties().iter().map(|tie| (tie.name().to_owned(), tie.mean_difference(mesh, values))).collect()
+}
+
+fn of_displacement(mesh: &Mesh, values: &[[f64; 3]]) -> Differences {
+    if mesh.ties().is_empty() {
+        return Differences::new();
+    }
+    let along = [0, 1, 2].map(|i| values.iter().map(|u| u[i]).collect::<Vec<_>>());
+    let length = |tie: &Tie| along.iter().map(|u| tie.mean_difference(mesh, u).powi(2)).sum::<f64>().sqrt();
+    mesh.ties().iter().map(|tie| (tie.name().to_owned(), length(tie))).collect()
+}
+
 impl HeatReport {
-    fn new(heat: &HeatBalance, stored: f64) -> Self {
+    fn new(mesh: &Mesh, heat: &HeatBalance, stored: f64) -> Self {
+        let (ties, conductance) =
+            heat.interfaces.clone().into_iter().partition(|(name, _)| mesh.tie(name).is_some());
         Self {
             temperature: heat.prescribed.clone(),
             convection: heat.convection.clone(),
             radiation: heat.radiation.clone(),
             flux: heat.fluxes.clone(),
             source: heat.sources.clone(),
-            conductance: heat.interfaces.clone(),
+            conductance,
+            ties,
             imbalance: heat.net_flow() - stored,
         }
     }
@@ -182,6 +226,7 @@ impl DeformationReport {
         Self {
             maximum: lengths.fold(0.0, f64::max),
             force: ForceReport::new(&result.forces),
+            tie_difference: of_displacement(mesh, &result.values),
             stress: regions.zip(stress.iter().map(StressReport::new)).collect(),
             backward_error: result.backward_error,
         }
@@ -197,7 +242,19 @@ impl ForceReport {
             force: forces.forces.clone(),
             body_force: forces.body_forces.clone(),
             gravity: forces.gravity.clone(),
+            ties: forces.ties.clone(),
             imbalance: forces.imbalance(),
+        }
+    }
+}
+
+impl TieReport {
+    fn new(tie: &Tie) -> Self {
+        Self {
+            dependent: tie.dependent().into(),
+            independent: tie.independent().into(),
+            covered_area: tie.covered_area(),
+            largest_gap: tie.largest_gap(),
         }
     }
 }
@@ -218,7 +275,8 @@ impl OutputReport {
         Self {
             time: state.time,
             temperature: Range::new(&state.values),
-            heat: HeatReport::new(&state.heat, state.stored),
+            heat: HeatReport::new(mesh, &state.heat, state.stored),
+            tie_difference: of_temperature(mesh, &state.values),
             stored: state.stored,
             deformation: deformation.map(|deformation| DeformationReport::new(mesh, deformation)),
         }
@@ -239,6 +297,7 @@ impl Report {
                     Elements::Tet10(_) => "Tet10",
                 },
             },
+            ties: mesh.ties().iter().map(|tie| (tie.name().to_owned(), TieReport::new(tie))).collect(),
             solver: solver.into(),
             cases: BTreeMap::new(),
         }
@@ -256,7 +315,8 @@ impl Report {
         let temperature = temperature.map(|result| {
             Box::new(SteadyReport {
                 temperature: Range::new(&result.values),
-                heat: HeatReport::new(&result.heat, 0.0),
+                heat: HeatReport::new(mesh, &result.heat, 0.0),
+                tie_difference: of_temperature(mesh, &result.values),
                 backward_error: result.backward_error,
                 corrections: result.corrections.clone(),
             })

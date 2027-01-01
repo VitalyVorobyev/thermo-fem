@@ -1,25 +1,29 @@
 //! Problem files, see [`read_problem`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use thermo_fem::elastic::ElasticModel;
 use thermo_fem::material::{Conductivity, HeatCapacity, Orientation};
-use thermo_fem::mesh::{Facet, Mesh, MeshError};
+use thermo_fem::mesh::{Facet, Mesh, MeshData, MeshError, TiedSurfaces};
 use thermo_fem::thermal::{ConductionModel, ThermalLoads, Value};
 
 use crate::mechanical::{
     MechanicalLoads, Pairs, PoissonRatios, SupportEntry, elastic_model, mechanical_loads,
 };
+use crate::msh::{MshError, read_msh_data};
 use crate::property::{ExpansionEntry, Property};
 
 /// Content of a problem file.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Problem {
-    /// Mesh file. [`read_problem`] resolves it relative to the problem file.
-    pub mesh: PathBuf,
+    /// Mesh files of the parts, at least one. [`read_problem`] resolves them relative to the problem file.
+    pub meshes: Vec<PathBuf>,
+    /// Surfaces to tie whose triangles do not match.
+    pub ties: Vec<TiedSurfaces>,
     /// Names in the mesh that are deliberately not used.
     pub unused: Vec<String>,
     /// Conductivities, film coefficients, emissivities, conductances and prescribed names. Empty if the problem is purely
@@ -111,6 +115,17 @@ pub enum ProblemError {
     /// contains the line.
     #[error("{0}")]
     Syntax(String),
+    /// A mesh file cannot be used.
+    #[error("{}", in_file(.path, .source))]
+    MeshFile {
+        /// File.
+        path: PathBuf,
+        /// Cause.
+        source: MshError,
+    },
+    /// The parts of the mesh cannot be joined or tied. Their nodes and elements are [numbered](MeshData::join) one after another.
+    #[error("the mesh of all parts: {0}")]
+    Mesh(MeshError),
     /// The mesh cannot be split at the joints.
     #[error("conductance: {0}")]
     Split(MeshError),
@@ -153,6 +168,14 @@ pub enum ProblemError {
     },
 }
 
+fn in_file(path: &Path, error: &MshError) -> String {
+    match error {
+        // This one names the file itself.
+        MshError::Io { .. } => error.to_string(),
+        _ => format!("{}: {error}", path.display()),
+    }
+}
+
 /// Kelvin at 0 °C.
 const ZERO_CELSIUS: f64 = 273.15;
 
@@ -167,9 +190,11 @@ struct Version {
 pub(crate) struct File {
     #[serde(rename = "format")]
     _format: i64,
-    mesh: PathBuf,
+    mesh: MeshFiles,
     #[serde(default)]
     unused: Vec<String>,
+    #[serde(default)]
+    ties: BTreeMap<String, TieEntry>,
     pub stress_free: Option<Temperature>,
     pub materials: BTreeMap<String, Material>,
     pub regions: BTreeMap<String, RegionEntry>,
@@ -182,6 +207,21 @@ pub(crate) struct File {
     conductance: BTreeMap<String, f64>,
     transient: Option<TransientEntry>,
     cases: BTreeMap<String, Case>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "expected the path of a mesh file or a list of paths")]
+enum MeshFiles {
+    One(PathBuf),
+    Parts(Vec<PathBuf>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TieEntry {
+    dependent: String,
+    independent: String,
+    max_gap: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -275,7 +315,7 @@ enum NumberCourse {
     Table(Vec<Vec<f64>>),
 }
 
-/// Reads a problem file: which mesh, materials, boundary conditions and load cases to solve. Continue with [`Problem::prepare_mesh`].
+/// Reads a problem file: which mesh, materials, boundary conditions and load cases to solve. Continue with [`Problem::read_mesh`].
 ///
 /// # Format
 /// The file is written in [TOML](https://toml.io):
@@ -311,6 +351,19 @@ enum NumberCourse {
 /// temperature = { base = 293.15 }
 /// flux = { cover = 100.0 }        # W/m² into the body
 /// source = { board = 6e5 }        # W/m³
+/// ```
+///
+/// Parts can come from a mesh file each. Nodes at the same place are then not shared. [Ties](Mesh::with_ties) connect surfaces whose triangles do not match, perfectly or, with an entry in `conductance`, with a finite conductance for heat:
+///
+/// ```toml
+/// mesh = ["board.msh", "chip.msh"]
+///
+/// [ties]
+/// glue = { dependent = "chip_bottom", independent = "board_top" }
+/// seat = { dependent = "ring_inside", independent = "shaft", max_gap = 2e-4 } # m, see `TiedSurfaces`
+///
+/// [conductance]
+/// glue = 5000.0                   # W/(m² K)
 /// ```
 ///
 /// A transient problem has a section for the time axis and heat capacities, and its loads may be lists of pairs of time
@@ -402,12 +455,12 @@ pub fn read_problem(path: impl AsRef<Path>) -> Result<Problem, ProblemError> {
         std::fs::read_to_string(path).map_err(|source| ProblemError::Io { path: path.into(), source })?;
     let mut problem = parse_problem(&text)?;
     if let Some(directory) = path.parent() {
-        problem.mesh = directory.join(problem.mesh);
+        problem.meshes.iter_mut().for_each(|mesh| *mesh = directory.join(&*mesh));
     }
     Ok(problem)
 }
 
-/// Parses the text of a problem file as [`read_problem`] does. The path of the mesh is returned as written.
+/// Parses the text of a problem file as [`read_problem`] does. The paths of the meshes are returned as written.
 ///
 /// # Errors
 /// If the text is not valid. The message names the entry.
@@ -532,7 +585,19 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
     }
     let transient = file.transient.as_ref().map(|entry| transient(entry, &file)).transpose()?;
 
-    let problem = Problem { mesh: file.mesh, unused: file.unused, model, elastic, cases, transient };
+    let meshes = match file.mesh {
+        MeshFiles::One(path) => vec![path],
+        MeshFiles::Parts(paths) if paths.is_empty() => return Err(invalid("mesh", "the list is empty")),
+        MeshFiles::Parts(paths) => paths,
+    };
+    let tie = |(name, TieEntry { dependent, independent, max_gap })| TiedSurfaces {
+        name,
+        dependent,
+        independent,
+        max_gap,
+    };
+    let ties = file.ties.into_iter().map(tie).collect();
+    let problem = Problem { meshes, ties, unused: file.unused, model, elastic, cases, transient };
     if let Some(used) = problem.uses().iter().find(|used| problem.unused.iter().any(|name| name == used.name))
     {
         return Err(invalid("unused", format!("`{}` is used in {}", used.name, used.at)));
@@ -572,20 +637,89 @@ impl Problem {
         !self.model.conductivities.is_empty()
     }
 
-    /// Checks that the mesh belongs to the problem, and [splits](Mesh::split) it at the joints with a conductance. Solve with the mesh returned.
+    /// Reads the mesh files, connects the parts by the [`ties`](Self::ties), and [prepares](Self::prepare_mesh) the mesh.
+    ///
+    /// # Errors
+    /// If a file cannot be used, the parts cannot be tied, or for the reasons of [`prepare_mesh`](Self::prepare_mesh).
+    pub fn read_mesh(&self) -> Result<Mesh, ProblemError> {
+        let read = |path: &PathBuf| {
+            read_msh_data(path).map_err(|source| ProblemError::MeshFile { path: path.clone(), source })
+        };
+        let parts = self.meshes.iter().map(read).collect::<Result<Vec<_>, _>>()?;
+        let data = MeshData::join(parts).map_err(|error| self.locate(error, read))?;
+        for tie in &self.ties {
+            for (side, name) in [("dependent", &tie.dependent), ("independent", &tie.independent)] {
+                if !data.surfaces.iter().any(|(surface, _)| surface == name) {
+                    let (at, name) = (format!("ties.{}.{side}", tie.name), name.clone());
+                    return Err(ProblemError::UnknownName { at, kind: "surface", name });
+                }
+            }
+        }
+        match Mesh::with_ties(data, &self.ties) {
+            Ok(mesh) => self.prepare_mesh(mesh),
+            Err(error) => Err(self.locate(error, read)),
+        }
+    }
+
+    /// The file that causes an error of the whole mesh, because only its own numbers and not those of all parts help there. An error of another kind in a part alone can come from the missing parts.
+    fn locate(
+        &self,
+        error: MeshError,
+        read: impl Fn(&PathBuf) -> Result<MeshData, ProblemError>,
+    ) -> ProblemError {
+        for path in &self.meshes {
+            let Ok(data) = read(path) else { continue };
+            let is_here = |name: &String| data.surfaces.iter().any(|(surface, _)| surface == name);
+            let (mut ties, mut is_tied_to_others) = (Vec::new(), false);
+            for tie in &self.ties {
+                match (is_here(&tie.dependent), is_here(&tie.independent)) {
+                    (true, true) => ties.push(tie.clone()),
+                    (false, false) => {}
+                    _ => is_tied_to_others = true,
+                }
+            }
+            // Without the ties to other parts, nodes that they allow to coincide look like a mistake.
+            if is_tied_to_others && matches!(error, MeshError::CoincidentNodes { .. }) {
+                continue;
+            }
+            if let Err(own) = Mesh::with_ties(data, &ties)
+                && discriminant(&own) == discriminant(&error)
+            {
+                return ProblemError::MeshFile { path: path.clone(), source: MshError::Mesh(own) };
+            }
+        }
+        ProblemError::Mesh(error)
+    }
+
+    /// Checks that the mesh belongs to the problem, and [splits](Mesh::split) it at the joints with a conductance. Solve with the mesh returned. It must already have the [`ties`](Self::ties), as after [`read_mesh`](Self::read_mesh) or [`Mesh::with_ties`].
     ///
     /// # Errors
     /// If a name occurs only in the problem or only in the mesh, except for those in [`unused`](Self::unused), or if a joint does not lie between two regions.
     pub fn prepare_mesh(&self, mesh: Mesh) -> Result<Mesh, ProblemError> {
         self.check_names(&mesh)?;
-        let joints: Vec<_> = self.model.conductances.keys().map(String::as_str).collect();
+        let joints: Vec<_> = self.joints().map(String::as_str).collect();
         if joints.is_empty() {
             return Ok(mesh);
         }
         mesh.split(&joints).map_err(ProblemError::Split)
     }
 
+    /// Surfaces with a conductance at which the mesh is split. The others are ties.
+    fn joints(&self) -> impl Iterator<Item = &String> {
+        self.model.conductances.keys().filter(|name| !self.ties.iter().any(|tie| tie.name == **name))
+    }
+
     fn check_names(&self, mesh: &Mesh) -> Result<(), ProblemError> {
+        for tie in &self.ties {
+            if !mesh.tie(&tie.name).is_some_and(|found| {
+                (found.dependent(), found.independent()) == (&tie.dependent[..], &tie.independent[..])
+            }) {
+                return Err(invalid(format!("ties.{}", tie.name), "the mesh was built without this tie"));
+            }
+        }
+        if let Some(tie) = mesh.ties().iter().find(|tie| !self.ties.iter().any(|t| t.name == tie.name())) {
+            return Err(invalid("ties", format!("the tie `{}` of the mesh is missing", tie.name())));
+        }
         let elastic = self.elastic.iter().flat_map(|model| model.elasticities.keys());
         let regions: BTreeSet<&String> = self.model.conductivities.keys().chain(elastic).collect();
         if let Some(name) = regions.iter().find(|name| mesh.region(name).is_none()) {
@@ -616,7 +750,7 @@ impl Problem {
             }
         }
         let regions = mesh.element_regions();
-        for name in self.model.conductances.keys() {
+        for name in self.joints() {
             // Otherwise neither the results nor the direction of the heat would tell the two sides apart.
             let is_between = |facet: &Facet| {
                 facet.opposite.is_some_and(|other| regions[other.element] != regions[facet.face.element])
@@ -643,7 +777,12 @@ impl Problem {
             uses.extend(names.keys().map(|name| Use { name, at: at.into(), kind }));
         }
         let mut uses = Vec::new();
-        add(&mut uses, "conductance", Kind::Surface, &self.model.conductances);
+        for TiedSurfaces { name: tie, dependent, independent, .. } in &self.ties {
+            for (side, name) in [("dependent", dependent), ("independent", independent)] {
+                uses.push(Use { name, at: format!("ties.{tie}.{side}"), kind: Kind::Surface });
+            }
+        }
+        uses.extend(self.joints().map(|name| Use { name, at: "conductance".into(), kind: Kind::Surface }));
         add(&mut uses, "radiation", Kind::Surface, &self.model.emissivities);
         add(&mut uses, "convection", Kind::Surface, &self.model.film_coefficients);
         for (case, loads) in &self.cases {

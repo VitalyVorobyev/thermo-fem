@@ -68,6 +68,30 @@ Temperatures are numbers in kelvin or texts with a unit, such as `"15 °C"`, `"1
 Regions, surfaces and node sets are the physical groups of the [mesh](capabilities.md#mesh-files). Surfaces without a condition are insulated, but they must
 be listed in `unused`. A misspelt name or a forgotten condition is therefore an error, not a wrong result.
 
+### Parts with a mesh of their own
+
+Parts can be meshed one by one, each in its own file. They are connected by [ties](ties.md) between surfaces, whose triangles do not have to match:
+
+```toml
+mesh = ["board.msh", "chip.msh"]
+
+[ties]
+glue = { dependent = "chip_bottom", independent = "board_top" }
+
+[conductance]                   # only if the glue resists the heat
+glue = 5000.0                   # W/(m² K)
+```
+
+| Entry | Meaning |
+|---|---|
+| `mesh` | One file or a list. All parts use the same coordinates, and the names of their physical groups must differ |
+| `ties` | Name of each tie with its two surfaces. The dependent one should lie entirely on the other one, or have the [smaller elements](ties.md#which-side-depends) |
+| `max_gap` | Optional, for one tie: [largest distance](ties.md#integration) in m between faces that belong together. An error asks for it if the library cannot tell a gap from a curve |
+
+Ties also work between parts from one file. Parts that touch without a tie are an error if nodes lie at the same place, and stay separate otherwise. In messages and results, the numbers of nodes and elements of each further file continue after the largest one of the files before.
+
+The program prints the area that each tie covers and the largest gap. Compare the area with what you expect, because faces that are too far apart stay open.
+
 ### Transient problems
 
 A problem with the section `[transient]` is integrated in time. It needs the density and specific heat of every material. This shows only what is added to a steady problem:
@@ -210,6 +234,9 @@ Support faces of such regions by surfaces. A set of nodes, from a curve or point
 | `nodal.csv` | Temperature and displacement at every node, all cases and output times in one file. The time of a steady solution is 0. A node of a joint has one row for each region it belongs to, with the name in `region` |
 
 Heat through a joint, under `conductance`, is positive if it leaves the part whose region comes first in the mesh file. It stays in the body and does not count in the balance.
+For each tie, `ties` has the tied area in m² and the largest gap in m, `heat` has under `ties` the heat from the dependent to the independent side, and `force` the force on the part with the dependent surface.
+`tie_difference` is the root mean square of the difference between both sides, in K for the temperature and in m for the deformation. Without a conductance it should be small: above a few percent, [the elements at the tie are too large](ties.md#edges-of-the-tie). The program prints a message if temperatures differ by more than 5 % of their range.
+
 Heat is in W for a steady problem. For a transient one it is the heat in J since time 0, and `stored` is the part that remained in the body.
 
 Under `deformation`, `force` lists the force of every support and the resultant of every load, each as a vector. Their sum `imbalance` is zero up to rounding.
