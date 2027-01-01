@@ -8,6 +8,7 @@ use std::f64::consts::TAU;
 use std::fmt;
 
 use faer::{Mat, Side};
+use rayon::prelude::*;
 
 use super::support::{HeldNode, perpendicular, unit};
 use super::{ElasticError, add};
@@ -179,7 +180,7 @@ pub(super) fn check_supports(
     owners: &[usize],
     held: &BTreeMap<usize, HeldNode>,
 ) -> Result<(), ElasticError> {
-    let (parts, parts_of) = connected_parts(mesh, owners);
+    let (parts, parts_of) = connected_parts(mesh, owners, held);
 
     // For unknowns `v` and `w` of every part, both in m, a node at `x` moves by `v + w × (x - centre) / radius`. A row gives its displacement in one
     // direction, which a support or another part prescribes.
@@ -294,18 +295,22 @@ pub(super) fn check_supports(
     Ok(())
 }
 
-/// Parts joined by faces, and the parts of every node that owns its displacement.
-fn connected_parts(mesh: &Mesh, owners: &[usize]) -> (Vec<Part>, BTreeMap<usize, Vec<usize>>) {
+/// Parts joined by faces, and the parts of every node that is held or belongs to several.
+fn connected_parts(
+    mesh: &Mesh,
+    owners: &[usize],
+    held: &BTreeMap<usize, HeldNode>,
+) -> (Vec<Part>, BTreeMap<usize, Vec<usize>>) {
     let elements = mesh.elements();
-    let mut faces = Vec::with_capacity(4 * elements.len());
-    for element in 0..elements.len() {
-        for face in TET4_FACES {
+    let faces_of = |element: usize| {
+        TET4_FACES.map(|face| {
             let mut corners = face.map(|corner| owners[elements.nodes(element)[corner]]);
             corners.sort_unstable();
-            faces.push((corners, element));
-        }
-    }
-    faces.sort_unstable();
+            (corners, element)
+        })
+    };
+    let mut faces: Vec<_> = (0..elements.len()).into_par_iter().flat_map_iter(faces_of).collect();
+    faces.par_sort_unstable();
     let mut groups = Groups((0..elements.len()).collect());
     for pair in faces.windows(2) {
         if pair[0].0 == pair[1].0 {
@@ -323,7 +328,7 @@ fn connected_parts(mesh: &Mesh, owners: &[usize]) -> (Vec<Part>, BTreeMap<usize,
         }
         nodes.extend(elements.nodes(element).iter().map(|&node| (owners[node], part)));
     }
-    nodes.sort_unstable();
+    nodes.par_sort_unstable();
     nodes.dedup();
 
     let mut centres = vec![([0.0; 3], 0.0); count];
@@ -337,13 +342,14 @@ fn connected_parts(mesh: &Mesh, owners: &[usize]) -> (Vec<Part>, BTreeMap<usize,
         radius: 0.0,
     };
     let mut parts: Vec<_> = regions.into_iter().zip(centres).map(of_part).collect();
-    let mut parts_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (node, part) in nodes {
+    for &(node, part) in &nodes {
         let Part { centre, radius, .. } = &mut parts[part];
         let from = std::array::from_fn(|i| mesh.nodes()[node][i] - centre[i]);
         *radius = radius.max(length(from));
-        parts_of.entry(node).or_default().push(part);
     }
+    let needed = |all: &&[(usize, usize)]| all.len() > 1 || held.contains_key(&all[0].0);
+    let of_node = |all: &[(usize, usize)]| (all[0].0, all.iter().map(|&(_, part)| part).collect());
+    let parts_of = nodes.chunk_by(|a, b| a.0 == b.0).filter(needed).map(of_node).collect();
     (parts, parts_of)
 }
 

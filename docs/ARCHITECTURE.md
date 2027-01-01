@@ -93,7 +93,8 @@ manifest lists surfaces and node sets that are deliberately unused.
    For conduction, every part joined by faces needs a prescribed temperature, convection or an interface to a part that has it.
    As a second line of defence, the solver rejects pivots at rounding level.
    Heat conduction is solved relative to a temperature close to the solution, not to absolute zero, so that rounding follows the temperature differences.
-6. **Assembly is parallel and deterministic**: the same input gives bitwise equal matrices for any thread count.
+6. **Assembly is parallel and deterministic**: the same input gives bitwise equal matrices for any thread count. Elements that
+   follow each other fill neighbouring rows, so threads get small blocks of rows one by one; a few large pieces leave most threads idle.
    Solutions may differ in the last digits, because faer's parallel kernels sum in a different order.
 7. **Invalid input gives a typed error** naming the region, surface or element.
 

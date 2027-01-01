@@ -462,6 +462,25 @@ fn many_held_nodes_do_not_hide_a_free_motion() {
     }
 }
 
+/// A point of a block of 1 m is fixed, and a second one beside it is held across the line between them. This always leaves the rotation about the line. If the points are
+/// 2 µm apart, they do not prevent the other rotations either, because a play of 2 nm there would let the far side move by 1 mm. What counts is the size of the whole block, not of the part with supports.
+#[test]
+fn points_close_together_do_not_hold_a_large_part() {
+    for (distance, expected) in [(0.2, 1), (2e-6, 3)] {
+        let along_x = [0.0, 0.5 - distance / 2.0, 0.5 + distance / 2.0, 1.0];
+        let across = [0.0, 0.5, 1.0];
+        let mut data = grid(Degree::Linear, [&along_x, &across, &across]);
+        add_point(&mut data, "fixed", [along_x[1], 0.5, 0.5]);
+        add_point(&mut data, "guided", [along_x[2], 0.5, 0.5]);
+        let mesh = Mesh::new(data).expect("valid mesh");
+        let supports = named([("fixed", along(&[X, Y, Z])), ("guided", along(&[Y, Z]))]);
+        let case = format!("{distance:e} m");
+        let free = free_motions(check(&mesh, supports), &case);
+        assert_eq!(free.len(), expected, "{case}: {free:?}");
+        assert!(free.iter().all(|motion| matches!(motion, RigidMotion::Rotation { .. })), "{case}: {free:?}");
+    }
+}
+
 /// Two supports without a common node, one along z and the other at the angle t to it, hold a guided block along x only by this angle. Whether that
 /// counts must not depend on the mesh.
 #[test]

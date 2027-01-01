@@ -12,3 +12,6 @@ workspace = true
 [dependencies]
 thermo-fem.workspace = true
 thermo-fem-io.workspace = true
+
+[dev-dependencies]
+rayon.workspace = true

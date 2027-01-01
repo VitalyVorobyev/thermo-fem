@@ -1,5 +1,6 @@
 //! Global sparse matrices, assembled in parallel with results that do not depend on the thread count.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -7,10 +8,11 @@ use rayon::prelude::*;
 /// Groups whose local matrices are held in memory at a time: enough work to spread over the threads, and
 /// little memory even for the 30 x 30 matrices of quadratic elasticity elements.
 const BATCH: usize = 4096;
-/// Smallest number of rows handled by one task.
-const MIN_ROWS: usize = 1024;
-/// Largest number of row blocks. Every block looks at all groups, so their number must not grow with the mesh.
-const MAX_BLOCKS: usize = 64;
+/// Smallest number of rows in a block.
+const MIN_ROWS: usize = 64;
+/// Largest number of row blocks. Elements that follow each other share rows, so a batch fills only a small part of the matrix, which should still contain enough blocks for
+/// all threads.
+const MAX_BLOCKS: usize = 1024;
 
 /// Sparse symmetric matrix with both triangles stored, by rows with ascending column indices.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +28,46 @@ pub(crate) struct Pattern {
     columns: Vec<usize>,
 }
 
+impl Pattern {
+    /// Pattern with the given number of entries in each row, whose columns `fill` writes, ascending.
+    fn new(
+        size: usize,
+        length: impl Fn(usize) -> usize + Sync,
+        fill: impl Fn(usize, &mut [usize]) + Sync,
+    ) -> Self {
+        let mut row_starts = vec![0; size + 1];
+        row_starts[1..].par_iter_mut().enumerate().for_each(|(row, slot)| *slot = length(row));
+        (0..size).for_each(|row| row_starts[row + 1] += row_starts[row]);
+        let mut columns = vec![0; row_starts[size]];
+        blocks(&row_starts, &mut columns).into_par_iter().for_each(|(rows, columns)| {
+            let offset = row_starts[rows.start];
+            for row in rows {
+                fill(row, &mut columns[row_starts[row] - offset..row_starts[row + 1] - offset]);
+            }
+        });
+        Self { row_starts, columns }
+    }
+}
+
+/// Number of rows in each block of a matrix.
+fn block_rows(size: usize) -> usize {
+    size.div_ceil(MAX_BLOCKS).max(MIN_ROWS)
+}
+
+/// Divides the entries of a matrix into blocks of rows, one slice for each, so that threads never write to the same entry.
+fn blocks<'v, T>(row_starts: &[usize], mut entries: &'v mut [T]) -> Vec<(Range<usize>, &'v mut [T])> {
+    let size = row_starts.len() - 1;
+    let block_rows = block_rows(size);
+    let mut blocks = Vec::with_capacity(MAX_BLOCKS);
+    for first in (0..size).step_by(block_rows) {
+        let last = (first + block_rows).min(size);
+        let (block, rest) = entries.split_at_mut(row_starts[last] - row_starts[first]);
+        blocks.push((first..last, block));
+        entries = rest;
+    }
+    blocks
+}
+
 impl SymmetricMatrix {
     /// Zero matrix of size `size` with an entry for every pair of indices that occur together in one of
     /// `groups`, and for the diagonal.
@@ -33,25 +75,49 @@ impl SymmetricMatrix {
     /// # Panics
     /// If an index is not below `size`.
     pub fn with_pattern<'a>(size: usize, groups: impl IntoIterator<Item = &'a [usize]>) -> Self {
-        let mut rows: Vec<Vec<usize>> = (0..size).map(|row| vec![row]).collect();
-        for group in groups {
-            assert!(group.iter().all(|&index| index < size), "index out of range");
-            for &row in group {
-                rows[row].extend(group);
+        let groups: Vec<&[usize]> = groups.into_iter().collect();
+        assert!(groups.iter().all(|group| group.iter().all(|&index| index < size)), "index out of range");
+        // Groups of each index.
+        let mut starts = vec![0; size + 1];
+        groups.iter().copied().flatten().for_each(|&index| starts[index + 1] += 1);
+        (0..size).for_each(|index| starts[index + 1] += starts[index]);
+        let mut next = starts.clone();
+        let mut groups_of = vec![0; starts[size]];
+        for (g, group) in groups.iter().enumerate() {
+            for &index in *group {
+                groups_of[next[index]] = g;
+                next[index] += 1;
             }
         }
-        rows.par_iter_mut().for_each(|row| {
-            row.sort_unstable();
-            row.dedup();
-        });
-        let mut row_starts = vec![0];
-        let mut columns = Vec::with_capacity(rows.iter().map(Vec::len).sum());
-        for row in &rows {
-            columns.extend(row);
-            row_starts.push(columns.len());
-        }
-        let values = vec![0.0; columns.len()];
-        Self { pattern: Arc::new(Pattern { row_starts, columns }), values }
+        // Entities connected to each of some rows, one after the other, and the end of each row. A list for each row would take longer to release than to fill.
+        let connected = |first: usize| {
+            let rows = first..(first + block_rows(size)).min(size);
+            let (mut columns, mut ends, mut row_columns) = (Vec::new(), vec![0], Vec::new());
+            for row in rows {
+                row_columns.clear();
+                row_columns.push(row);
+                let groups_of_row = groups_of[starts[row]..starts[row + 1]].iter();
+                groups_of_row.for_each(|&g| row_columns.extend(groups[g]));
+                row_columns.sort_unstable();
+                row_columns.dedup();
+                columns.extend_from_slice(&row_columns);
+                ends.push(columns.len());
+            }
+            (columns, ends)
+        };
+        let firsts: Vec<_> = (0..size).step_by(block_rows(size)).collect();
+        let blocks: Vec<_> = firsts.into_par_iter().map(connected).collect();
+        let row = |row: usize| {
+            let (columns, ends) = &blocks[row / block_rows(size)];
+            let i = row % block_rows(size);
+            &columns[ends[i]..ends[i + 1]]
+        };
+        Self::zero(Pattern::new(size, |i| row(i).len(), |i, columns| columns.copy_from_slice(row(i))))
+    }
+
+    fn zero(pattern: Pattern) -> Self {
+        let values = vec![0.0; pattern.columns.len()];
+        Self { pattern: Arc::new(pattern), values }
     }
 
     /// Zero matrix for `size` entities with `components` unknowns each, numbered `components * entity + component`. All unknowns of
@@ -65,18 +131,14 @@ impl SymmetricMatrix {
         groups: impl IntoIterator<Item = &'a [usize]>,
     ) -> Self {
         let entities = Self::with_pattern(size, groups);
-        let mut row_starts = vec![0];
-        let mut columns = Vec::with_capacity(entities.columns().len() * components * components);
-        for entity in 0..size {
-            for _ in 0..components {
-                for (other, _) in entities.row(entity) {
-                    columns.extend((0..components).map(|component| components * other + component));
-                }
-                row_starts.push(columns.len());
+        let Pattern { row_starts, columns } = &*entities.pattern;
+        let connected = |row: usize| &columns[row_starts[row / components]..row_starts[row / components + 1]];
+        let fill = |row: usize, columns: &mut [usize]| {
+            for (columns, other) in columns.chunks_mut(components).zip(connected(row)) {
+                columns.iter_mut().enumerate().for_each(|(i, column)| *column = components * other + i);
             }
-        }
-        let values = vec![0.0; columns.len()];
-        Self { pattern: Arc::new(Pattern { row_starts, columns }), values }
+        };
+        Self::zero(Pattern::new(components * size, |row| components * connected(row).len(), fill))
     }
 
     /// Rows and columns `kept`, which must ascend, renumbered by their positions there.
@@ -85,17 +147,19 @@ impl SymmetricMatrix {
         for (new, &old) in kept.iter().enumerate() {
             position[old] = Some(new);
         }
-        let (mut row_starts, mut columns, mut values) = (vec![0], Vec::new(), Vec::new());
-        for &row in kept {
-            for (column, value) in self.row(row) {
-                if let Some(column) = position[column] {
-                    columns.push(column);
-                    values.push(value);
-                }
-            }
-            row_starts.push(columns.len());
-        }
-        Self { pattern: Arc::new(Pattern { row_starts, columns }), values }
+        let entries = |row: usize| {
+            self.row(kept[row]).filter_map(|(column, value)| position[column].map(|column| (column, value)))
+        };
+        let fill = |row: usize, columns: &mut [usize]| {
+            columns.iter_mut().zip(entries(row)).for_each(|(slot, (column, _))| *slot = column);
+        };
+        let mut matrix = Self::zero(Pattern::new(kept.len(), |row| entries(row).count(), fill));
+        let Pattern { row_starts, .. } = &*matrix.pattern;
+        blocks(row_starts, &mut matrix.values).into_par_iter().for_each(|(rows, values)| {
+            let all = rows.flat_map(entries);
+            values.iter_mut().zip(all).for_each(|(slot, (_, value))| *slot = value);
+        });
+        matrix
     }
 
     /// Positions of the entries.
@@ -159,36 +223,43 @@ impl SymmetricMatrix {
         local: impl Fn(usize) -> Result<[[f64; N]; N], E> + Sync,
     ) -> Result<(), E> {
         let Pattern { row_starts, columns } = &*self.pattern;
-        // One slice of values per block of rows, so that threads never write to the same entry.
         let size = row_starts.len() - 1;
-        let block_rows = size.div_ceil(MAX_BLOCKS).max(MIN_ROWS);
-        let mut blocks = Vec::with_capacity(MAX_BLOCKS);
-        let mut rest = self.values.as_mut_slice();
-        for first in (0..size).step_by(block_rows) {
-            let last = (first + block_rows).min(size);
-            let (block, tail) = rest.split_at_mut(row_starts[last] - row_starts[first]);
-            blocks.push((first..last, block));
-            rest = tail;
-        }
+        let mut blocks = blocks(row_starts, &mut self.values);
+        // Used for all batches, because one thread alone would allocate and copy them.
+        let mut matrices = vec![[[0.0; N]; N]; groups.len().min(BATCH)];
         for (batch, groups) in groups.chunks(BATCH).enumerate() {
             assert!(groups.iter().flatten().all(|&index| index < size), "index out of range");
-            let results: Vec<_> =
-                (0..groups.len()).into_par_iter().map(|g| local(batch * BATCH + g)).collect();
-            let matrices = results.into_iter().collect::<Result<Vec<_>, E>>()?;
-            // Every block goes through all groups in order and picks its own rows.
-            blocks.par_iter_mut().for_each(|(rows, values)| {
+            let fill = |(g, matrix): (usize, &mut _)| local(batch * BATCH + g).map(|found| *matrix = found);
+            let results: Vec<Result<(), E>> =
+                matrices[..groups.len()].par_iter_mut().enumerate().map(fill).collect();
+            results.into_iter().collect::<Result<(), E>>()?;
+            // Rows of the groups by block, in the order of the groups.
+            let mut rows_of: Vec<Vec<(u32, u32)>> = vec![Vec::new(); blocks.len()];
+            for (g, group) in groups.iter().enumerate() {
+                for (a, &row) in group.iter().enumerate() {
+                    rows_of[row / block_rows(size)].push((g as u32, a as u32));
+                }
+            }
+            // One task for each block with work. Otherwise a thread could get all of them, as neighbours in the list.
+            let filled: Vec<_> =
+                blocks.iter_mut().zip(&rows_of).filter(|(_, members)| !members.is_empty()).collect();
+            filled.into_par_iter().with_max_len(1).for_each(|((rows, values), members)| {
                 let offset = row_starts[rows.start];
-                for (group, matrix) in groups.iter().zip(&matrices) {
-                    for (a, &row) in group.iter().enumerate() {
-                        if !rows.contains(&row) {
-                            continue;
-                        }
-                        let range = row_starts[row]..row_starts[row + 1];
-                        for (b, column) in group.iter().enumerate() {
-                            let position = columns[range.clone()].binary_search(column);
-                            let position = position.expect("pair of indices in the pattern");
-                            values[range.start - offset + position] += matrix[a.min(b)][a.max(b)];
-                        }
+                for &(g, a) in members {
+                    let (group, matrix, a) = (&groups[g as usize], &matrices[g as usize], a as usize);
+                    let range = row_starts[group[a]]..row_starts[group[a] + 1];
+                    let columns = &columns[range.clone()];
+                    let values = &mut values[range.start - offset..range.end - offset];
+                    // The unknowns of a node often follow each other.
+                    let mut next = 0;
+                    for (b, column) in group.iter().enumerate() {
+                        let position = if columns.get(next) == Some(column) {
+                            next
+                        } else {
+                            columns.binary_search(column).expect("pair of indices in the pattern")
+                        };
+                        values[position] += matrix[a.min(b)][a.max(b)];
+                        next = position + 1;
                     }
                 }
             });
