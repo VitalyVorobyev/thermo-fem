@@ -177,17 +177,20 @@ Support faces of such regions by surfaces. A set of nodes, from a curve or point
 
 | File | Content |
 |---|---|
-| `<case>.vtu` | Steady: mesh, temperature `T` in K and displacement `u` in m, for ParaView |
+| `<case>.vtu` | Steady: mesh, temperature `T` in K, displacement `u` in m, `stress` and the equivalent stress `von_mises` in Pa, for ParaView. Also the mean stress in each element, `element_stress` and `element_von_mises` |
 | `<case>-0001.vtu`, … | Transient: the same for each output time |
 | `<case>.pvd` | Transient: list of these files with their times. Open it in ParaView to see all of them as an animation |
-| `report.json` | Per case: lowest and highest temperature, heat into the body through each surface and from each region, heat through each joint, and how well the solution satisfies the equations. Steady with radiation: also the largest change of a temperature in each [iteration](heat-conduction.md#radiation-to-the-surroundings), under `corrections`. Transient: these values for each output time, and the number of steps. With supports: under `deformation`, the largest displacement and the forces in N on the body |
+| `report.json` | Per case: lowest and highest temperature, heat into the body through each surface and from each region, heat through each joint, and how well the solution satisfies the equations. Steady with radiation: also the largest change of a temperature in each [iteration](heat-conduction.md#radiation-to-the-surroundings), under `corrections`. Transient: these values for each output time, and the number of steps. With supports: under `deformation`, the largest displacement, the forces in N on the body, and for each region the extreme stresses in Pa |
 | `nodal.csv` | Temperature and displacement at every node, all cases and output times in one file. The time of a steady solution is 0. A node of a joint has one row for each region it belongs to, with the name in `region` |
 
 Heat through a joint, under `conductance`, is positive if it leaves the part whose region comes first in the mesh file. It stays in the body and does not count in the balance.
 Heat is in W for a steady problem. For a transient one it is the heat in J since time 0, and `stored` is the part that remained in the body.
 
 Under `deformation`, `force` lists the force of every support and the resultant of every load, each as a vector. Their sum `imbalance` is zero up to rounding.
-Stress is not written.
+Under `stress`, each region has its largest equivalent stress `von_mises`, and the smallest and largest of all `principal` stresses, where positive values are tension. They are the extremes of the
+[stress recovered at the nodes](thermo-elasticity.md#stress-recovery). Where the exact stress is infinite, such as at re-entrant corners, at the rim of a bond and at point supports, the values depend on the mesh and grow with every refinement. Within about four elements from such an edge, recovered stress can also show peaks that do not exist. Use `element_stress` in the VTU file there, which is not extrapolated, and compare several meshes.
+
+Stress jumps between materials. In VTU files with stress, the nodes between regions therefore occur once for each region, with the same `node` and its own stress.
 
 If anything goes wrong, the program prints the reason and ends with exit code 1.
 

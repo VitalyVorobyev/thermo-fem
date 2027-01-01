@@ -2,6 +2,7 @@
 //! independent reader, see `validation/check_vtu.py`.
 
 use thermo_fem::mesh::{Elements, Mesh, MeshData};
+use thermo_fem::recover::RegionStress;
 use thermo_fem_io::{Field, FieldValues, NodalRecord, format_nodal, parse_nodal, write_vtu};
 
 fn record() -> NodalRecord {
@@ -131,4 +132,17 @@ fn vtu_fields_must_fit_the_mesh() {
         assert_eq!(message, format!("the field name {name:?} is empty or contains control characters"));
     }
     assert!(error(&[], &[]).starts_with("cannot write no/such/directory/x.vtu: "));
+    // Stress belongs to all nodes of every region.
+    let whole = RegionStress { nodes: vec![0, 1, 2, 3], values: vec![[1.0; 6]; 4] };
+    let part = RegionStress { nodes: vec![0, 1, 2], values: vec![[1.0; 6]; 3] };
+    let short = RegionStress { values: vec![[1.0; 6]; 3], ..whole.clone() };
+    let expected = "field `stress` must have the stress at all nodes of every region";
+    for regions in [&[][..], &[part][..], &[short][..], &[whole.clone(), whole.clone()][..]] {
+        let field = Field { name: "stress", values: FieldValues::Stress(regions) };
+        assert_eq!(error(&[field], &[]), expected);
+    }
+    let whole = [whole];
+    let field = Field { name: "stress", values: FieldValues::VonMises(&whole) };
+    assert_eq!(error(&[], &[field]), expected);
+    assert!(error(&[field], &[]).starts_with("cannot write no/such/directory/x.vtu: "));
 }
