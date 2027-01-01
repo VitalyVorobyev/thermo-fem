@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use super::ViewFactors;
 use crate::linsolve::SolveError;
 
-/// Share of a face that is not covered by other parts, below which it is taken as rounding.
+/// Share of a face that is not covered by other parts or sees others, below which it is taken as rounding.
 const SMALLEST_UNCOVERED: f64 = 1e-9;
 
 /// Balance of the radiation that leaves and reaches every face of an enclosure, ready for any temperatures.
@@ -26,7 +26,7 @@ pub(crate) struct Exchange {
     seen: Vec<f64>,
     /// `e_i` in m², zero in a closed enclosure.
     openings: Vec<f64>,
-    /// Faces that reflect. Those without uncovered area have no equation.
+    /// Faces that reflect. Those that are covered and see nothing have no equation.
     reflecting: Vec<usize>,
     /// Cholesky factor of `A - √ρ S √ρ` for these, where `ρ = 1 - ε` and `S` includes the error of a closed enclosure. The unknowns are `√ρ G`.
     factor: Mat<f64>,
@@ -46,7 +46,9 @@ impl Exchange {
         let openings =
             (0..seen.len()).map(|face| if is_open { missing(face).max(0.0) } else { 0.0 }).collect();
         let reflects = |&face: &usize| {
-            emissivities[face] < 1.0 && uncovered[face] > SMALLEST_UNCOVERED * factors.areas[face]
+            let others = seen[face] - factors.exchange_area(face, face);
+            emissivities[face] < 1.0
+                && f64::max(uncovered[face], others) > SMALLEST_UNCOVERED * factors.areas[face]
         };
         let reflecting = (0..emissivities.len()).filter(reflects).collect();
         let factor = Mat::new();
@@ -177,6 +179,28 @@ impl ViewFactors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A face that is covered, but sees another one because of errors of both values. Equal temperatures exchange nothing, and so the flows do not depend on the value that counts as zero.
+    #[test]
+    fn covered_face_with_a_view() {
+        // `S` of three faces of 1 m²: the first one sees the others.
+        let factors = ViewFactors {
+            surfaces: [("faces".into(), 0..3)].into(),
+            areas: vec![1.0; 3],
+            exchange: vec![0.0, 0.9, 0.0, 0.01, 0.0, 0.0],
+            covered: vec![0.0, 0.0, 1.0],
+            uncertainty: 0.0,
+        };
+        for is_open in [false, true] {
+            let exchange = Exchange::new(factors.clone(), vec![0.1; 3], is_open).expect("solvable");
+            let net = exchange.net(&[500.0; 3], &[500.0; 3]);
+            assert!(net.iter().all(|net| net.abs() < 1e-10), "{net:?}");
+            let [from, above] = [0.0, 500.0]
+                .map(|zero| exchange.net(&[600.0 - zero, 500.0 - zero, 500.0 - zero], &[500.0 - zero; 3]));
+            assert!(from.iter().zip(&above).all(|(a, b)| (a - b).abs() < 1e-10), "{from:?} {above:?}");
+            assert!(net[2].abs() < 1e-10, "{net:?}");
+        }
+    }
 
     /// Polished faces deep in an open enclosure, whose view factors add up to 1.01. The excess is an error, not radiation from the surroundings, and does not make the equations unsolvable.
     #[test]

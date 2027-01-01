@@ -432,6 +432,19 @@ pub enum ThermalError {
         /// Centre of this face in m.
         at: [f64; 3],
     },
+    /// The view factors of a face add up to clearly more than 1, so the calculation failed there.
+    #[error(
+        "the view factors of enclosure `{enclosure}` add up to {sum:.3} instead of 1 for the face at ({}, {}, {}); use smaller faces there",
+        at[0], at[1], at[2]
+    )]
+    ViewFactors {
+        /// Name of the enclosure.
+        enclosure: String,
+        /// Largest sum for a face, with its covered share.
+        sum: f64,
+        /// Centre of this face in m.
+        at: [f64; 3],
+    },
     /// A face belongs to two enclosures, or to one and to a surface that radiates to surroundings.
     #[error("surfaces `{first}` and `{second}` share a face, which would radiate twice")]
     RadiatesTwice {

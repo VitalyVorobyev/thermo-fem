@@ -81,15 +81,8 @@ impl<'a> Cavity<'a> {
             cavity.areas.push(area);
             cavity.centres.push(moment.map(|moment| moment / area));
         }
-        if !enclosure.is_open {
-            let missing = (0..cavity.facets.len()).map(|face| cavity.exchange.missing(face));
-            let (face, share) =
-                missing.enumerate().fold((0, 0.0), |most, next| if next.1 > most.1 { next } else { most });
-            if share > LARGEST_OPENING {
-                let (enclosure, at) = (name.into(), cavity.centres[face]);
-                return Err(ThermalError::Opening { enclosure, share, at });
-            }
-        }
+        let missing: Vec<_> = (0..cavity.facets.len()).map(|face| cavity.exchange.missing(face)).collect();
+        check_sums(name, &missing, &cavity.centres, enclosure.is_open)?;
         Ok(cavity)
     }
 
@@ -191,6 +184,27 @@ impl<'a> Cavity<'a> {
             false => Ok(vec![0.0; self.centres.len()]),
         }
     }
+}
+
+/// Checks the part of the radiation of every face that reaches no surface. Negative values are errors of the view factors in every enclosure.
+fn check_sums(name: &str, missing: &[f64], centres: &[[f64; 3]], is_open: bool) -> Result<(), ThermalError> {
+    let (mut low, mut high) = ((0.0, 0), (0.0, 0));
+    for (face, &share) in missing.iter().enumerate() {
+        if share < low.0 {
+            low = (share, face);
+        }
+        if share > high.0 {
+            high = (share, face);
+        }
+    }
+    let enclosure = name.to_owned();
+    if low.0 < -LARGEST_OPENING {
+        return Err(ThermalError::ViewFactors { enclosure, sum: 1.0 - low.0, at: centres[low.1] });
+    }
+    if !is_open && high.0 > LARGEST_OPENING {
+        return Err(ThermalError::Opening { enclosure, share: high.0, at: centres[high.1] });
+    }
+    Ok(())
 }
 
 impl<'a> System<'a> {
@@ -324,5 +338,30 @@ impl<'a> System<'a> {
             let change = &case.loads.surroundings[name];
             Ok(slope(1.0, state) * case.temperature(SURROUNDINGS, name, change, centre, time)?)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sums_of_view_factors() {
+        let centres = [[0.0; 3], [1.0, 2.0, 3.0]];
+        let check = |missing: [f64; 2], is_open| check_sums("room", &missing, &centres, is_open);
+        assert_eq!(check([1e-3, -1e-3], false), Ok(()));
+        assert_eq!(check([0.0, 0.7], true), Ok(()));
+        let opening = check([0.01, 0.7], false);
+        assert!(
+            matches!(opening, Err(ThermalError::Opening { share: 0.7, at: [1.0, 2.0, 3.0], .. })),
+            "{opening:?}"
+        );
+        for is_open in [false, true] {
+            let excess = check([0.7, -0.5], is_open);
+            assert!(
+                matches!(excess, Err(ThermalError::ViewFactors { sum: 1.5, at: [1.0, 2.0, 3.0], .. })),
+                "{excess:?}"
+            );
+        }
     }
 }

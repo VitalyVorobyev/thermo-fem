@@ -36,7 +36,9 @@ Far apart, at more than twice the sum of their radii, the integral over the area
 
 All outer faces of the mesh can block the view, whether they exchange radiation or not. A tree of boxes finds those that reach into the space between two triangles. If there are none, nothing is hidden.
 
-Otherwise, the library determines how much of one triangle can be seen from some points of the other one. From a point, a blocking triangle hides what is behind it, within the three planes through the point and its edges. It does so from both sides, so that where one part stands on another, the covered area sees nothing. These shadows are cut out of the triangle one after the other, which leaves
+Area that is covered by another part sees nothing. It is cut out first: where other faces lie in the plane of a triangle, and along the lines where they pass through it, the triangle is divided, so that every piece is covered completely or not at all.
+
+If something is between two triangles, the library determines how much of one triangle can be seen from some points of the other one. From a point, a blocking triangle hides what is behind it, within the three planes through the point and its edges. It does so from both sides. These shadows are cut out of the triangle one after the other, which leaves
 convex polygons. The share of the radiation that arrives at such a polygon from a small area with the normal $\mathbf{n}$ has a closed form, with the angle $\beta_k$ at which edge $k$ is seen and the normal $\mathbf{e}_k$ of the plane through the edge and the point:
 
 $$
@@ -93,7 +95,7 @@ The simpler way, to keep the irradiation or the flux of the step before, has "si
 The problem is not equivalent to a minimisation, as it is for radiation to surroundings, and not even monotone {{#cite tiihonen1997nonlocal}}. So no proof guarantees that the iteration converges. Every step must reduce the residual, otherwise it is shortened. From a start that is far too cold, a step can be a hundred times too long. It is then also tried
 along $T^4$, in which the exchange is linear. With that, up to 20 shields, emissivities down to $10^{-4}$ and walls at 4 K took 5 or 6 steps in our tests. If the iteration fails, this is an error.
 
-A part needs no other connection to a known temperature than a view of one: of the surroundings, or of a surface on a part that has it. But parts that send less than 0.1 % of their radiation to the surroundings, with no face that sends more than 2 %, are reported as an error, because the view factors are not accurate enough for such a small difference.
+A part needs no other connection to a known temperature than a view of one: of the surroundings, or of a surface on a part that has it. But parts that send less than 0.1 % of their radiation to the surroundings, with no face that sends more than 2 %, are reported as an error, because the view factors are not accurate enough for such a small difference. Just above this limit, the error of the heat loss can still be as large as the loss itself, so calculate the view factors and judge `to_surroundings` by the largest deficit of a similar closed enclosure.
 
 The [linear response](heat-conduction.md#linear-response) uses the same derivative.
 
@@ -111,7 +113,7 @@ loads.surroundings.insert("fins".into(), Value::Uniform(293.15));
 
 All surfaces that see each other belong to the same enclosure. A surface can belong to one enclosure only, and then not also radiate to surroundings. It can have convection too. The heat flow of every surface is in `heat.radiation`.
 
-If radiation escapes from an enclosure that is declared as closed, this is an error. An opening of which every face sees less than 2 % is not noticed. Its radiation then returns to the faces, as if the opening were a perfect mirror.
+If radiation escapes from an enclosure that is declared as closed, this is an error. An opening to which every face sends less than 2 % of what its whole area would radiate is not noticed. Its radiation then returns to the faces, as if the opening were a perfect mirror.
 
 The view factors alone are available as well:
 
@@ -133,7 +135,7 @@ Emissivities below 1 add another dense matrix, twice as large as the factors.
 - The irradiation is constant on each face. Small hot parts close to a wall need faces there that are smaller than their distance.
 - Curved faces exchange radiation as flat triangles between their nodes, with their smaller area. For spheres of 128, 512 and 2048 such triangles, the heat flow was 4.9 %, 1.3 % and 0.3 % too small.
 - The surfaces must be at the outside of the parts. Faces between two parts, for example at a joint, have no empty space in front of them.
-- The covered area is exact where flat faces lie on each other. Where parts cut into each other, as the flat triangles of a shaft in a bore do, points decide, and it is accurate to about 1 % of the faces concerned.
+- The covered area is exact for the flat triangles, also where parts cut into each other, as those of a shaft in a bore do.
 - Parts only cover each other if they touch. If a gap remains, even one of a nanometre, the faces on both sides must belong to the surfaces. Otherwise, the radiation into the gap counts as leaving the enclosure.
 - Radiation that arrives at a face outside of the given surfaces counts as leaving the enclosure, just like radiation through an opening.
 

@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use crate::element::{TET4_FACES, TET10_FACES};
 use crate::integrate::length;
 use crate::mesh::{Elements, Face, Mesh};
-use contact::covered_area;
+use contact::{Covered, covered};
 pub(crate) use exchange::Exchange;
 use geometry::{Polygon, Triangle, Vector, cross, exchange_area, minus};
 use shadow::{Blocker, Blockers, Side, Work, visible_part};
@@ -158,7 +158,7 @@ impl ViewFactors {
         let outer = shape.outer(&faces, &first);
         let all: Vec<Triangle> = outer.iter().map(|blocker| blocker.triangle).collect();
         let covered =
-            triangles.par_iter().map(|triangle| covered_area(triangle, &all, tolerance)).collect::<Vec<_>>();
+            triangles.par_iter().map(|triangle| covered(triangle, &all, tolerance)).collect::<Vec<_>>();
         let blockers = Blockers::new(shape.blockers(outer, &triangles));
 
         let mut exchange = vec![0.0; faces.len() * (faces.len() + 1) / 2];
@@ -180,7 +180,8 @@ impl ViewFactors {
                     let mut error = 0.0;
                     for i in first[row]..first[row + 1] {
                         for j in first[column]..first[column + 1] {
-                            let [found, uncertain] = between([i, j], &triangles, &blockers, tolerance, work);
+                            let [found, uncertain] =
+                                between([i, j], &triangles, &covered, &blockers, tolerance, work);
                             *value += found;
                             error += uncertain;
                         }
@@ -196,6 +197,7 @@ impl ViewFactors {
             first.windows(2).map(|ends| of_triangles[ends[0]..ends[1]].iter().sum()).collect()
         };
         let areas = of_faces(&triangles.iter().map(|triangle| triangle.area).collect::<Vec<_>>());
+        let covered = of_faces(&covered.iter().map(|covered| covered.area).collect::<Vec<_>>());
         let mut errors = vec![0.0; faces.len()];
         for (row, all) in uncertain.iter().enumerate() {
             for &(column, error) in all {
@@ -206,7 +208,7 @@ impl ViewFactors {
             }
         }
         let uncertainty = errors.iter().zip(&areas).map(|(error, area)| error / area).fold(0.0, f64::max);
-        Ok(Self { surfaces: ranges, areas, exchange, covered: of_faces(&covered), uncertainty })
+        Ok(Self { surfaces: ranges, areas, exchange, covered, uncertainty })
     }
 
     /// Number of faces of all surfaces.
@@ -237,7 +239,7 @@ impl ViewFactors {
 
     /// Share of the surface `from` that lies on or inside another part. Nothing can be seen from there, so this share is missing in the sum of its factors. Without a surface of this name, nothing.
     ///
-    /// Where flat faces lie on each other, it is exact. Where parts cut into each other, it is accurate to about 1 % of the faces concerned. Parts with a gap between them, however small, do not cover each other.
+    /// It is exact for the flat triangles, whether parts lie on each other or cut into each other. Parts with a gap between them, however small, do not cover each other.
     pub fn covered(&self, from: &str) -> Option<f64> {
         let rows = self.surfaces.get(from)?;
         let [area, covered] =
@@ -271,11 +273,15 @@ impl ViewFactors {
 fn between<'b>(
     pair: [usize; 2],
     triangles: &[Triangle],
+    covered: &[Covered],
     blockers: &'b Blockers,
     tolerance: f64,
     work: &mut Work<'b>,
 ) -> [f64; 2] {
     let [a, b] = pair.map(|index| &triangles[index]);
+    if pair.iter().any(|&index| covered[index].area >= triangles[index].area) {
+        return [0.0; 2];
+    }
     let (Some(part_a), Some(part_b)) = (in_front(a, b, tolerance), in_front(b, a, tolerance)) else {
         return [0.0; 2];
     };
@@ -284,7 +290,7 @@ fn between<'b>(
     if value == 0.0 {
         return [0.0; 2];
     }
-    let side = |index, triangle, part| Side { index, triangle, part };
+    let side = |index: usize, triangle, part| Side { index, triangle, part, covered: &covered[index] };
     let sides = [side(pair[0], a, &part_a), side(pair[1], b, &part_b)];
     visible_part(blockers, sides, value, tolerance, work)
 }

@@ -499,8 +499,7 @@ fn box_on_a_plate() {
     }
 }
 
-/// The same box, turned and sunk by 0.1 into the plate. Its sides cut through the faces of the plate, and a fifth of each is inside. No limit is known for the covered area from the points, which
-/// are about 1/40 of an edge apart.
+/// The same box, turned and sunk by 0.1 into the plate. Its sides cut through the faces of the plate, and a fifth of each is inside. All faces are flat, so the covered areas are exact.
 #[test]
 fn box_sunk_into_a_plate() {
     for degree in DEGREES {
@@ -511,8 +510,8 @@ fn box_sunk_into_a_plate() {
         let lower = cuboid(degree, "lower", [0.0, 0.0, -0.2], [1.0, 1.0, 0.0], [3, 3, 1]);
         let mesh = mesh(join([lower, moved(standing, turned)]));
         let factors = view_factors(&mesh, &["lower_z1", "box_x0", "box_z0", "box_z1"], &case);
-        check(&case, covered(&factors, "lower_z1"), 0.25, 5e-3);
-        check(&case, covered(&factors, "box_x0"), 0.2, 5e-3);
+        check(&case, covered(&factors, "lower_z1"), 0.25, 1e-9);
+        check(&case, covered(&factors, "box_x0"), 0.2, 1e-9);
         check(&case, covered(&factors, "box_z0"), 1.0, ROUNDING);
         check(&case, covered(&factors, "box_z1"), 0.0, ROUNDING);
     }
@@ -528,8 +527,31 @@ fn box_with_edges_in_the_plane_of_a_plate() {
             let lower = cuboid(degree, "lower", [0.0, 0.0, -0.2], [1.0, 1.0, 0.0], [cells, cells, 1]);
             let mesh = mesh(join([lower, part(standing, "box")]));
             let factors = view_factors(&mesh, &["lower_z1", "box_x0"], &case);
-            check(&case, covered(&factors, "lower_z1"), 0.25, 5e-3);
-            check(&case, covered(&factors, "box_x0"), 0.2, 5e-3);
+            check(&case, covered(&factors, "lower_z1"), 0.25, 1e-9);
+            check(&case, covered(&factors, "box_x0"), 0.2, 1e-9);
+        }
+    }
+}
+
+/// A spacer between two plates touches both. It blocks the view between the areas that it covers, although none of its sides is between them. In a second arrangement, it ends inside both plates.
+///
+/// The expected values come from a separate program. A ray between the plates passes the spacer exactly if its projection onto the plates passes the square, so the visible part is a polygon. Ray casting gives the same, with standard errors of 3e-5.
+#[test]
+fn spacer_between_plates() {
+    for (width, expected) in [(0.5, 0.361_31), (0.9, 0.021_61), (1.2, 0.0)] {
+        for (degree, cells) in [(Degree::Linear, 1), (Degree::Linear, 3), (Degree::Quadratic, 2)] {
+            for depth in [0.0, 0.03] {
+                let case = format!("spacer of {width}, {degree:?}, {cells} cells, {depth} deep");
+                let [low, high] = [0.5 - 0.5 * width, 0.5 + 0.5 * width];
+                let spacer =
+                    cuboid(degree, "spacer", [low, low, -depth], [high, high, 0.2 + depth], [2, 2, 1]);
+                let lower = cuboid(degree, "lower", [0.0, 0.0, -0.1], [1.0, 1.0, 0.0], [cells, cells, 1]);
+                let upper = cuboid(degree, "upper", [0.0, 0.0, 0.2], [1.0, 1.0, 0.3], [cells, cells, 1]);
+                let mesh = mesh(join([lower, upper, spacer]));
+                let factors = view_factors(&mesh, &["lower_z1", "upper_z0", "spacer_x0"], &case);
+                check(&case, covered(&factors, "lower_z1"), f64::min(width * width, 1.0), 1e-9);
+                check(&case, between(&factors, "lower_z1", "upper_z0"), expected, SHADOWED);
+            }
         }
     }
 }
