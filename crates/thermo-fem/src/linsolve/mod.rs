@@ -5,10 +5,14 @@
 //!
 //! Solutions may differ in the last digits for different numbers of threads, unlike the assembled matrix.
 
+mod automatic;
 mod cholesky;
+mod conjugate_gradients;
 mod dissection;
 
+pub use automatic::Automatic;
 pub use cholesky::SparseCholesky;
+pub use conjugate_gradients::ConjugateGradients;
 
 use crate::assembly::SymmetricMatrix;
 
@@ -50,6 +54,9 @@ pub trait LinearSolver {
 
 /// Result of analysing a pattern.
 pub trait Analysis: Send + Sync {
+    /// Name of the method, for reports.
+    fn name(&self) -> &'static str;
+
     /// Memory that a factorization will hold, in bytes, without the matrix itself.
     fn factor_bytes(&self) -> usize;
 
@@ -65,9 +72,15 @@ pub trait Factorization: Send + Sync {
     /// Solves for one right-hand side. The residual is computed with the matrix itself, and a solution whose
     /// backward error exceeds [`MAX_BACKWARD_ERROR`] is an error.
     fn solve(&self, load: &[f64]) -> Result<Solution, SolveError>;
+
+    /// Like [`solve`](Self::solve), for the correction of an approximate solution in Newton's method. The next step corrects errors of this one, so an iterative solver need not reject a matrix for being
+    /// [ill-conditioned](SolveError::IllConditioned). In return, the caller must not take a small correction alone as a sign of convergence.
+    fn solve_correction(&self, load: &[f64]) -> Result<Solution, SolveError> {
+        self.solve(load)
+    }
 }
 
-/// Largest accepted [`Solution::backward_error`] of a direct solver, which normally reaches 1e-15.
+/// Largest accepted [`Solution::backward_error`]. Direct solvers normally reach 1e-15.
 ///
 /// This detects a broken factorization. It says little about the error of the solution, which can be larger by
 /// about twice the condition number. The relative residual cannot serve as the criterion: with weak convection,
@@ -120,6 +133,20 @@ pub enum SolveError {
         /// Memory needed.
         bytes: usize,
     },
+    /// The matrix is so close to a singular one that the solution of an iterative solver could be wrong, although it fulfils the equations.
+    #[error("the temperature or position is held too weakly for an iterative solver, use a direct one")]
+    IllConditioned,
+    /// The iteration did not reach the accuracy in the allowed number of steps.
+    #[error(
+        "no convergence in {iterations} iterations: backward error {backward_error:e}, needed {MAX_BACKWARD_ERROR:e}; \
+         a direct solver needs more memory but no iterations"
+    )]
+    NotConverged {
+        /// Number of iterations.
+        iterations: usize,
+        /// See [`Solution::backward_error`].
+        backward_error: f64,
+    },
     /// The solution does not satisfy the equations.
     #[error(
         "the solution is not accurate: backward error {backward_error:e}, allowed {MAX_BACKWARD_ERROR:e}"
@@ -134,13 +161,49 @@ fn check_size(what: &'static str, expected: usize, found: usize) -> Result<(), S
     if found == expected { Ok(()) } else { Err(SolveError::Size { what, expected, found }) }
 }
 
+fn check_structure(matrix: &SymmetricMatrix, structure: &Structure<'_>) -> Result<(), SolveError> {
+    check_size("the list of unknowns", matrix.size(), structure.unknowns.len())?;
+    let entities = structure.unknowns.iter().map(|unknown| unknown.entity + 1).max().unwrap_or(0);
+    if entities > structure.coordinates.len() {
+        let found = structure.coordinates.len();
+        return Err(SolveError::Size { what: "the list of coordinates", expected: entities, found });
+    }
+    Ok(())
+}
+
 fn check_finite(what: &'static str, values: &[f64]) -> Result<(), SolveError> {
     if values.iter().all(|v| v.is_finite()) { Ok(()) } else { Err(SolveError::NotFinite(what)) }
 }
 
+/// Largest absolute value.
+fn largest(values: &[f64]) -> f64 {
+    values.iter().fold(0.0, |max: f64, value| max.max(value.abs()))
+}
+
+/// Checks a load, and solves with `solve` for a multiple of it whose largest entry is about one. Without that, products of large numbers could overflow. Numbers below 1e-308 have fewer digits,
+/// which would make correct solutions of tiny loads look inaccurate. Loads get there when a field fades away over many time steps.
+fn solve_scaled(
+    matrix: &SymmetricMatrix,
+    load: &[f64],
+    solve: impl FnOnce(&[f64]) -> Result<Vec<f64>, SolveError>,
+) -> Result<Solution, SolveError> {
+    check_size("the load", matrix.size(), load.len())?;
+    check_finite("the load", load)?;
+    // Powers of two scale without rounding.
+    let exponent = largest(load).max(f64::MIN_POSITIVE).log2().round().clamp(-1000.0, 1000.0);
+    let scale = 2_f64.powf(-exponent);
+    let load: Vec<f64> = load.iter().map(|value| value * scale).collect();
+    let values = solve(&load)?;
+    let mut solution = accept(matrix, &load, values)?;
+    solution.values.iter_mut().for_each(|value| *value /= scale);
+    match check_finite("the solution", &solution.values) {
+        Ok(()) => Ok(solution),
+        Err(_) => Err(SolveError::Inaccurate { backward_error: f64::INFINITY }),
+    }
+}
+
 /// Computes how well `values` solve the system, and rejects them if that is not good enough.
 fn accept(matrix: &SymmetricMatrix, load: &[f64], values: Vec<f64>) -> Result<Solution, SolveError> {
-    let largest = |values: &[f64]| values.iter().fold(0.0, |max: f64, value| max.max(value.abs()));
     // Squares of the unscaled values could overflow.
     let euclidean =
         |values: &[f64], scale: f64| values.iter().map(|value| (value / scale).powi(2)).sum::<f64>().sqrt();

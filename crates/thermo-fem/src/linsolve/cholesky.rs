@@ -12,7 +12,8 @@ use faer::{Conj, MatMut, Par, Side};
 
 use super::dissection;
 use super::{
-    Analysis, Factorization, LinearSolver, Solution, SolveError, Structure, accept, check_finite, check_size,
+    Analysis, Factorization, LinearSolver, Solution, SolveError, Structure, check_finite, check_size,
+    check_structure, solve_scaled,
 };
 use crate::assembly::{Pattern, SymmetricMatrix};
 
@@ -52,12 +53,7 @@ impl LinearSolver for SparseCholesky {
         matrix: &SymmetricMatrix,
         structure: &Structure<'_>,
     ) -> Result<Box<dyn Analysis>, SolveError> {
-        check_size("the list of unknowns", matrix.size(), structure.unknowns.len())?;
-        let entities = structure.unknowns.iter().map(|unknown| unknown.entity + 1).max().unwrap_or(0);
-        if entities > structure.coordinates.len() {
-            let found = structure.coordinates.len();
-            return Err(SolveError::Size { what: "the list of coordinates", expected: entities, found });
-        }
+        check_structure(matrix, structure)?;
         let order = dissection::order(matrix, structure);
         let mut positions = vec![0; order.len()];
         order.iter().enumerate().for_each(|(position, &unknown)| positions[unknown] = position);
@@ -84,6 +80,10 @@ fn symbolic(
 }
 
 impl Analysis for CholeskyAnalysis {
+    fn name(&self) -> &'static str {
+        "sparse Cholesky"
+    }
+
     fn factor_bytes(&self) -> usize {
         self.0.factor.len_val() * size_of::<f64>()
     }
@@ -163,26 +163,18 @@ impl Factorization for CholeskyFactorization {
     }
 
     fn solve(&self, load: &[f64]) -> Result<Solution, SolveError> {
-        let size = self.matrix.size();
-        check_size("the load", size, load.len())?;
-        check_finite("the load", load)?;
-        // Numbers below 1e-308 have fewer digits, which would make correct solutions of tiny loads look inaccurate. Loads
-        // get there when a field fades away over many time steps. Powers of two scale without rounding.
-        let is_tiny = load.iter().all(|value| value.abs() < 1e-100);
-        let scale = if is_tiny { 2_f64.powi(600) } else { 1.0 };
-        let load: Vec<f64> = load.iter().map(|value| value * scale).collect();
-        let mut values = load.clone();
-        let par = Par::rayon(0);
-        let mut memory = workspace(self.symbolic.factor.solve_in_place_scratch::<f64>(1, par))?;
-        LltRef::new(&self.symbolic.factor, &self.factor).solve_in_place_with_conj(
-            Conj::No,
-            MatMut::from_column_major_slice_mut(&mut values, size, 1),
-            par,
-            MemStack::new(&mut memory),
-        );
-        let mut solution = accept(&self.matrix, &load, values)?;
-        solution.values.iter_mut().for_each(|value| *value /= scale);
-        Ok(solution)
+        solve_scaled(&self.matrix, load, |load| {
+            let mut values = load.to_vec();
+            let par = Par::rayon(0);
+            let mut memory = workspace(self.symbolic.factor.solve_in_place_scratch::<f64>(1, par))?;
+            LltRef::new(&self.symbolic.factor, &self.factor).solve_in_place_with_conj(
+                Conj::No,
+                MatMut::from_column_major_slice_mut(&mut values, load.len(), 1),
+                par,
+                MemStack::new(&mut memory),
+            );
+            Ok(values)
+        })
     }
 }
 

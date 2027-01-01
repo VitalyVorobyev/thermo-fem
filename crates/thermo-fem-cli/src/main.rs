@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use thermo_fem::elastic::Elastostatics;
-use thermo_fem::linsolve::SparseCholesky;
+use thermo_fem::linsolve::{Automatic, ConjugateGradients, LinearSolver, SparseCholesky};
 use thermo_fem::mesh::Mesh;
 use thermo_fem::recover::{nodal_stress, von_mises};
 use thermo_fem::thermal::{SteadyConduction, ThermalError, TransientConduction, Value};
@@ -18,13 +18,16 @@ use thermo_fem_io::{
 };
 
 const USAGE: &str = "\
-usage: thermo-fem solve <problem.toml> [--output <directory>] [--csv]
+usage: thermo-fem solve <problem.toml> [--output <directory>] [--csv] [--solver <name>]
 
 Solves steady or transient heat conduction for every load case of a problem file, and the deformation and
 stress by temperature and mechanical loads if the problem has supports.
 
   --output <directory>  where to write the results (default: results)
   --csv                 also write nodal.csv with temperature and displacement of every node
+  --solver <name>       how to solve for temperatures: direct, which is best for thin parts, many load cases
+                        and time steps, but needs much memory for large models; iterative; or automatic
+                        (default), which is direct as long as that takes less than 2 GB
   --help, --version
 
 Results: report.json and, for each load case, <case>.vtu if the problem is steady. If it is transient,
@@ -75,6 +78,8 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     };
     let mut output = PathBuf::from("results");
     let mut csv = false;
+    let (automatic, iterative) = (Automatic::default(), ConjugateGradients::default());
+    let mut solver: &dyn LinearSolver = &automatic;
     while let Some(option) = arguments.next() {
         match option.to_str() {
             Some("--csv") => csv = true,
@@ -82,6 +87,14 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
                 Some(directory) if !is_option(directory) => output = directory.into(),
                 _ => return Err("--output needs a directory".into()),
             },
+            Some("--solver") => {
+                solver = match arguments.next().and_then(|name| name.to_str()) {
+                    Some("automatic") => &automatic,
+                    Some("direct") => &SparseCholesky,
+                    Some("iterative") => &iterative,
+                    _ => return Err("--solver needs one of automatic, direct and iterative".into()),
+                }
+            }
             _ => return Err(format!("unknown option {}\n\n{USAGE}", option.display()).into()),
         }
     }
@@ -101,7 +114,7 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     let rows = csv.then(|| nodal_rows(&mesh)).transpose();
     let rows =
         rows.map_err(|error| format!("{}: {error}, or solve without --csv", problem.mesh.display()))?;
-    calculate(&mesh, &problem, &output, rows)
+    calculate(&mesh, &problem, solver, &output, rows)
 }
 
 /// Why a load case ended early.
@@ -156,15 +169,27 @@ fn deform(
 /// Solves all load cases and writes results as soon as they are known. A case that fails keeps the results it has, and does
 /// not stop the others.
 ///
-/// With `rows`, also writes `nodal.csv`.
+/// `solver` is used for temperatures. With `rows`, also writes `nodal.csv`.
 fn calculate(
     mesh: &Mesh,
     problem: &Problem,
+    solver: &dyn LinearSolver,
     output: &Path,
     rows: Option<Rows<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     let no_access = |error: Box<dyn Error>| format!("cannot write to {}: {error}", output.display());
-    let open = || Results::create(output, mesh, problem, rows).map_err(no_access);
+    let open = |of_temperature: Option<&str>| {
+        // Deformation is always solved directly.
+        let direct = problem.elastic.as_ref().map(|_| "sparse Cholesky");
+        let solver = match (of_temperature, direct) {
+            (Some(of_temperature), Some(direct)) if of_temperature != direct => {
+                format!("{of_temperature} for temperature, {direct} for deformation")
+            }
+            (Some(name), _) | (None, Some(name)) => name.to_owned(),
+            (None, None) => String::new(),
+        };
+        Results::create(output, mesh, problem, &solver, rows).map_err(no_access)
+    };
     let mut failed = 0;
     // At once, because an error of the output can follow.
     let mut check = |name: &str, failure: Option<Failure>| match failure {
@@ -184,9 +209,9 @@ fn calculate(
         None => {
             let conduction = problem
                 .has_temperature()
-                .then(|| SteadyConduction::new(mesh, &problem.model, &SparseCholesky))
+                .then(|| SteadyConduction::new(mesh, &problem.model, solver))
                 .transpose()?;
-            results = open()?;
+            results = open(conduction.as_ref().map(SteadyConduction::solver_name))?;
             for (name, case) in &problem.cases {
                 let (mut state, mut deformation) = (None, None);
                 let mut solve = || {
@@ -218,9 +243,8 @@ fn calculate(
             }
         }
         Some(transient) => {
-            let conduction =
-                TransientConduction::new(mesh, &problem.model, &transient.capacities, &SparseCholesky)?;
-            results = open()?;
+            let conduction = TransientConduction::new(mesh, &problem.model, &transient.capacities, solver)?;
+            results = open(Some(conduction.solver_name()))?;
             for (name, case) in &problem.cases {
                 let initial = Value::Uniform(transient.initial);
                 let loads = case.loads();
@@ -311,11 +335,12 @@ impl<'a> Results<'a> {
         directory: &'a Path,
         mesh: &'a Mesh,
         problem: &Problem,
+        solver: &str,
         rows: Option<Rows<'a>>,
     ) -> Result<Self, Box<dyn Error>> {
         std::fs::create_dir_all(directory)?;
         // First, so that no report describes files that are gone.
-        let report = Report::new(mesh, "sparse Cholesky");
+        let report = Report::new(mesh, solver);
         report.write(directory.join("report.json"))?;
         for (case, _) in &problem.cases {
             let outputs = problem.transient.as_ref().map_or(0, |transient| transient.output_times.len());

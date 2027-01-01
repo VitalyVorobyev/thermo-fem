@@ -93,7 +93,22 @@ Incomplete Cholesky factorization is a stronger preconditioner. Its existence is
 {{#cite meijerink1977iterative}}, which elasticity matrices generally are not; shifted {{#cite manteuffel1980incomplete}} and
 robust {{#cite ajiz1984robust}} variants exist for the general positive definite case.
 
-For thin parts, simple preconditioning is not enough. With 3×3 block-diagonal preconditioning, the cube above took 1225 iterations
+For heat conduction, the library offers conjugate gradients with diagonal scaling (`ConjugateGradients`). On quadratic elements, incomplete Cholesky factorization needed a third of the iterations
+but no less time, because its triangular solves run on one thread, and doubled the memory. The number of iterations grows with the number of elements across the model, and much more with flat elements or thin layers of a good conductor:
+
+| Model | Nodes | Direct solver | Conjugate gradients |
+|---|---|---|---|
+| Cube | 223 000 | 3.2 s, 1.35 GB | 0.8 s, 710 iterations |
+| Cube | 1 020 000 | 10.8 GB (predicted) | 4.7 s, 1150 iterations |
+| Plate, 200:200:1, cells 10:1 | 481 000 | 2.5 s, 0.6 GB | 18 s, 11 900 iterations |
+| Board with 1 mm cells and a copper layer of 1 mm | 78 000 | 0.7 s | 0.3 s, 550 iterations |
+| The same with 35 µm of copper | 78 000 | 0.7 s | 3.2 s, 7070 iterations |
+
+So the direct solver is better for thin parts, whose factor is small. A compact model with a thin layer, such as a board with copper foil, has a large factor and also needs many iterations. There, the direct solver is better as long as there is enough memory. It is also better for many load cases or time steps, because an existing factor gives another solution in 0.2 s for the smaller cube, against 0.8 s for another iteration.
+The command-line program (`Automatic` in the library) uses it for temperatures up to a predicted factor of 2 GB, and conjugate gradients beyond that, unless `--solver` says otherwise.
+Both meet the same limit for the backward error, given below. With flat cells or strongly different conductivities, conjugate gradients end closer to it, and their error can be much larger than that of the direct solver.
+
+For thin elastic parts, simple preconditioning is not enough. With 3×3 block-diagonal preconditioning, the elastic cube with 202 000 unknowns took 1225 iterations
 to reach a relative residual of $10^{-10}$. The plate was still at 0.17 after 2112 iterations.
 
 **When to stop.** A residual should be judged relative to the size of matrix, solution and right-hand side, that is, as a
@@ -105,11 +120,14 @@ Comparing the residual with $\mathbf f$ alone would reject correct results. Erro
 $\varepsilon \approx 10^{-16}$, already leave a residual of the order $\varepsilon \lVert \mathbf K \rVert \lVert \mathbf x \rVert$,
 which can be far larger than $\varepsilon \lVert \mathbf f \rVert$. Take a copper bar with a uniform temperature of 293.15 K, divided into 25 600 cells of
 0.1 mm and cooled at one end with 10 W/(m² K), and solve for absolute temperatures. Errors in the last digit of the temperatures give $\lVert \mathbf f - \mathbf K \mathbf x \rVert / \lVert \mathbf f \rVert \approx 2 \cdot 10^{-8}$,
-but $\eta = 10^{-16}$. The library reduces this effect by solving relative to the middle of the given temperatures, but it remains wherever the solution is far from this value. It accepts a direct solution if $\eta \le 10^{-14}$ in the maximum norm, which detects a broken factorization.
+but $\eta = 10^{-16}$. The library reduces this effect by solving relative to the middle of the given temperatures, but it remains wherever the solution is far from this value. It accepts a solution if $\eta \le 10^{-14}$ in the maximum norm, which detects a broken factorization and ends the iteration.
 
 A body that nothing holds needs a separate check. Rounding can leave a tiny positive last pivot, and the huge solution that follows has a small $\eta$.
 The library therefore rejects a pivot below $10^{-11}$ of its diagonal entry. In exact arithmetic this ratio is at least the inverse condition number
 of the matrix scaled to a unit diagonal, so rounding would affect the fifth digit of such a solution.
+Conjugate gradients have no pivots. Their coefficients form a tridiagonal matrix. In exact arithmetic, its smallest eigenvalue approaches from above the smallest one of the scaled matrix whose eigenvector the load contains. Rounding changes that part of the solution by a few $\varepsilon$ divided by the eigenvalue.
+Below $10^{-11}$, the solution is rejected. The direct solver accepts weaker supports, because its pivot is larger than the eigenvalue by up to about the number of nodes. In large models, its solutions can then be wrong by 0.1 % or more, too. A singular matrix whose load is balanced goes unnoticed, as the load does not contain the eigenvector; for heat conduction, the library checks beforehand that every part is held.
+Steps of Newton's method for radiation have no such limit, because the next step corrects the error. The iteration only ends when the changes are negligible, or when they no longer decrease and the equations are fulfilled up to rounding. If rounding makes the corrections much too small, it does not get there and reports that.
 
 Even then, a small residual does not guarantee a small error, which can be larger than $\eta$ by about twice the condition number. The error in the energy norm can
 be estimated from quantities the iteration computes anyway {{#cite meurant2021accurate}}.

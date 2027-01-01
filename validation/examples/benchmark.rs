@@ -1,4 +1,4 @@
-//! Time and memory of a large linear elastic problem, and the speed-up of the assembly by threads.
+//! Time and memory of a large linear elastic problem, the speed-up of the assembly by threads, and both solvers for heat conduction.
 //!
 //! `cargo run --release -p validation --example benchmark [-- <cells> <cells> <cells>]`
 
@@ -10,10 +10,13 @@ use std::time::{Duration, Instant};
 
 use thermo_fem::assembly::SymmetricMatrix;
 use thermo_fem::elastic::{ElasticLoads, ElasticModel, Elastostatics};
-use thermo_fem::linsolve::{Analysis, Factorization, LinearSolver, SolveError, SparseCholesky, Structure};
+use thermo_fem::linsolve::{
+    Analysis, ConjugateGradients, Factorization, LinearSolver, SolveError, SparseCholesky, Structure,
+};
+use thermo_fem::material::Conductivity;
 use thermo_fem::mesh::Mesh;
 use thermo_fem::recover::nodal_stress;
-use thermo_fem::thermal::Value;
+use thermo_fem::thermal::{ConductionModel, SteadyConduction, ThermalLoads, Value};
 use validation::elasticity::{IDENTITY, Material, along, named};
 use validation::meshes::{Degree, block};
 
@@ -45,6 +48,10 @@ impl LinearSolver for Timed {
 }
 
 impl Analysis for TimedAnalysis {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
     fn factor_bytes(&self) -> usize {
         self.0.factor_bytes()
     }
@@ -99,6 +106,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         let best = (0..5).map(run).fold(f64::INFINITY, f64::min);
         let speed_up = *single.get_or_insert(best) / best;
         println!("  {threads} threads: {best:.3} s, {speed_up:.2} times as fast as one");
+    }
+
+    let data = block(Degree::Quadratic, [0.3; 3], [30; 3], 0.1);
+    let mesh = Mesh::new(data)?;
+    println!("heat conduction, {} nodes", mesh.nodes().len());
+    let model = ConductionModel {
+        conductivities: [("body".into(), Conductivity::isotropic(200.0)?)].into(),
+        prescribed: ["z0".into()].into(),
+        ..Default::default()
+    };
+    let loads = ThermalLoads {
+        temperatures: [("z0".into(), Value::Uniform(300.0))].into(),
+        sources: [("body".into(), Value::Uniform(1e5))].into(),
+        ..Default::default()
+    };
+    let solvers: [(&str, &dyn LinearSolver); 2] =
+        [("direct solver", &SparseCholesky), ("conjugate gradients", &ConjugateGradients::default())];
+    for (name, solver) in solvers {
+        timed(name, || SteadyConduction::new(&mesh, &model, solver)?.solve(&loads))?;
     }
     Ok(())
 }

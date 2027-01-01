@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use thermo_fem::linsolve::SparseCholesky;
+use thermo_fem::linsolve::{ConjugateGradients, LinearSolver, SparseCholesky};
 use thermo_fem::material::Conductivity;
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem::thermal::{
@@ -846,5 +846,52 @@ fn load_cases_do_not_influence_each_other() {
             assert!((a - b).abs() <= 1e-10 * 300.0, "step {step}, case {case}: {a} instead of {b}");
         }
         assert!((here.values[4] - elsewhere.values[4]).abs() > 1.0, "the states have different responses");
+    }
+}
+
+/// A weakly emitting heated body beside a large cold one, without contact. Together they would emit the heat at 40 K, where the radiation of the heated one hardly holds its temperature compared with its conductance, so that the matrix
+/// cannot be told from a singular one. The iteration must start again from a higher temperature. A direct solver reports such a matrix when it factorizes, an iterative one when it solves.
+///
+/// The heated body is nearly uniform and emits all its heat: `ε σ A (T⁴ - T_s⁴) = q V`. The other one keeps the temperature of the surroundings.
+#[test]
+fn both_solvers_start_again_from_a_higher_temperature() {
+    const EMISSIVITY: f64 = 1e-4;
+    const SOURCE: f64 = 0.3;
+    const CONDUCTIVITY: f64 = 1e6;
+    let mut data = one_element();
+    let second: Vec<_> = data.nodes.iter().map(|x| [x[0] + 5.0, x[1], x[2]]).collect();
+    data.nodes.extend(second);
+    data.node_tags.extend([50, 60, 70, 80]);
+    data.elements = Elements::Tet4(vec![[0, 1, 2, 3], [4, 5, 6, 7]]);
+    data.element_tags = vec![1, 2];
+    data.regions = vec![("heated".into(), vec![0]), ("cold".into(), vec![1])];
+    let all = [[4, 5, 6], [4, 5, 7], [4, 6, 7], [5, 6, 7]];
+    data.surfaces.push(("panel".into(), Triangles::Tri3(all.to_vec())));
+    let mesh = Mesh::new(data).expect("valid mesh");
+    let model = ConductionModel {
+        conductivities: named([("heated", isotropic(CONDUCTIVITY)), ("cold", isotropic(CONDUCTIVITY))]),
+        emissivities: named([("skin", EMISSIVITY), ("panel", 1.0)]),
+        ..Default::default()
+    };
+    let loads = ThermalLoads {
+        surroundings: named([("skin", Value::Uniform(4.0)), ("panel", Value::Uniform(4.0))]),
+        sources: named([("heated", Value::Uniform(SOURCE))]),
+        ..Default::default()
+    };
+    let hot = (4_f64.powi(4) + SOURCE / 6.0 / (EMISSIVITY * SIGMA * skin_area())).sqrt().sqrt();
+    let solvers: [&dyn LinearSolver; 2] = [&SparseCholesky, &ConjugateGradients::default()];
+    for solver in solvers {
+        let problem = SteadyConduction::new(&mesh, &model, solver).expect("valid model");
+        let found = problem.solve(&loads).expect("solvable").values;
+        // Rounding of temperatures up to `hot` changes the heat flows by about `K ε hot`, which the film `4 ε σ T³` turns into a change of temperature. Differences within a body are below 1e-6 K.
+        for (values, expected, emissivity) in [(&found[..4], hot, EMISSIVITY), (&found[4..], 4.0, 1.0)] {
+            let film = 4.0 * emissivity * SIGMA * expected.powi(3);
+            let allowed = 1e-6 + 16.0 * f64::EPSILON * CONDUCTIVITY * hot / film;
+            assert!(allowed < 0.1, "{allowed} K");
+            assert!(
+                values.iter().all(|t| (t - expected).abs() <= allowed),
+                "{values:?} instead of {expected} K"
+            );
+        }
     }
 }

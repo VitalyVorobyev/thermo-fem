@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use thermo_fem::assembly::SymmetricMatrix;
 use thermo_fem::linsolve::{
-    Analysis, Factorization, LinearSolver, MAX_BACKWARD_ERROR, SolveError, SparseCholesky, Structure,
+    Analysis, ConjugateGradients, Factorization, LinearSolver, MAX_BACKWARD_ERROR, SolveError,
+    SparseCholesky, Structure,
 };
 use thermo_fem::material::{Conductivity, Orientation};
 use thermo_fem::mesh::{Mesh, MeshData};
@@ -606,6 +607,41 @@ fn known_heat_flows_through_a_curved_surface() {
     assert!(orders[1] > 2.85, "{orders:?}");
 }
 
+/// Two plates of 2 mm with 200 W/(m K), joined by 0.1 mm of glue with 0.2 W/(m K) in cells 25 times as wide as high. The heat flux through them in series is `ΔT / Σ (t / k)`,
+/// and the temperature is linear in each layer. For the iterative solver, both the ratio of conductivities and the flat cells are unfavourable.
+#[test]
+fn both_solvers_reproduce_layers() {
+    let sides: Vec<f64> = (0..=12).map(|i| 2.5e-3 * f64::from(i)).collect();
+    let heights = [0.0, 1e-3, 2e-3, 2.1e-3, 3.1e-3, 4.1e-3];
+    let in_glue = |x: Vector| x[2] > 2e-3 && x[2] < 2.1e-3;
+    let mesh = grid(Degree::Quadratic, [&sides, &sides, &heights]);
+    let mesh = Mesh::new(divide(mesh, ["plates", "glue"], "joint", in_glue)).expect("valid mesh");
+    let isotropic = |k| Conductivity::isotropic(k).expect("positive");
+    let model = ConductionModel {
+        conductivities: [("plates".into(), isotropic(200.0)), ("glue".into(), isotropic(0.2))].into(),
+        prescribed: ["z0".into(), "z1".into()].into(),
+        ..Default::default()
+    };
+    let loads = ThermalLoads {
+        temperatures: [("z0".into(), Value::Uniform(290.0)), ("z1".into(), Value::Uniform(340.0))].into(),
+        ..Default::default()
+    };
+    let flux = 50.0 / (4e-3 / 200.0 + 1e-4 / 0.2);
+    let exact = |x: Vector| {
+        let in_glue = (x[2] - 2e-3).clamp(0.0, 1e-4);
+        290.0 + flux * (in_glue / 0.2 + (x[2] - in_glue) / 200.0)
+    };
+    let solvers: [(&str, &dyn LinearSolver); 2] =
+        [("direct", &SparseCholesky), ("iterative", &ConjugateGradients::default())];
+    for (name, solver) in solvers {
+        let problem = SteadyConduction::new(&mesh, &model, solver).expect("valid model");
+        let found = problem.solve(&loads).expect("valid loads");
+        assert_field(&mesh, &found, exact, name);
+        let inflow = assert_balanced(&found, name);
+        assert_heat(found.heat.prescribed["z1"], flux * 0.03 * 0.03, inflow, name);
+    }
+}
+
 /// Solver that counts how often it is asked to analyse and to factorize.
 #[derive(Default)]
 struct Counting {
@@ -631,6 +667,10 @@ impl LinearSolver for Counting {
 }
 
 impl Analysis for CountingAnalysis {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
     fn factor_bytes(&self) -> usize {
         self.inner.factor_bytes()
     }

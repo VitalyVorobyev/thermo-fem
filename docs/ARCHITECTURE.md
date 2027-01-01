@@ -121,7 +121,12 @@ Measured with faer 0.24 on Tet10 elasticity, Apple M4 Pro:
   to the permuted matrix (counted from one for simplicial, from zero for supernodal factors), and its built-in CG has no iteration limit by default.
 - **CG with block-Jacobi is not a general fallback.** It needed 1200 iterations on the cube and did not converge on the
   plate within 2100 (relative residual 0.17). Thin bending parts are the main use case, so large elasticity problems
-  need multigrid with rigid-body modes. For conduction, simple preconditioners remain reasonable.
+  need multigrid with rigid-body modes. For conduction, CG with diagonal scaling is
+  enough: incomplete Cholesky saves iterations but no time, since its triangular solves are serial. `Automatic` picks it above a
+  predicted factor of 2 GB. Flat elements slow it down. Flat parts have small factors and stay direct, but a compact model
+  with a thin conducting layer can exceed the limit and need many iterations; `--solver direct` is the way out.
+- **Only final solutions need a limit on the smallest eigenvalue.** A Newton correction may be 10 % wrong, and radiation at a
+  few kelvin has tangents that a limit strict enough for linear problems would reject. Hence `solve_correction`.
 
 ## Dependencies
 

@@ -23,8 +23,7 @@ const MAX_ITERATIONS: usize = 60;
 /// Relative change after which the next one would be about its square, below the precision of the numbers.
 const CONVERGED_CHANGE: f64 = 1e-8;
 
-/// Relative change from which on only rounding can keep the changes from decreasing quickly. Such steps are not checked, because
-/// rounding could decide the check.
+/// Relative change below which a step is not checked, because rounding could decide the check.
 const QUADRATIC_CHANGE: f64 = 1e-4;
 
 /// Ratio of two consecutive changes above which a factorization is replaced. A factorization costs as much as tens of solutions.
@@ -67,6 +66,17 @@ fn flux(emissivity: f64, surroundings: f64, temperature: f64, reference: f64) ->
 /// Derivative of `ε σ |T| T³` in W/(m² K) at an absolute temperature.
 fn slope(emissivity: f64, temperature: f64) -> f64 {
     4.0 * emissivity * STEFAN_BOLTZMANN * temperature.abs().powi(3)
+}
+
+/// Whether the cause can be a matrix that is almost singular, because radiation hardly holds the temperature. A direct solver notices that directly. An iteration may also fail to converge.
+fn is_hardly_held(error: &SolveError) -> bool {
+    matches!(
+        error,
+        SolveError::NotPositiveDefinite { .. }
+            | SolveError::IllConditioned
+            | SolveError::NotConverged { .. }
+            | SolveError::Inaccurate { .. }
+    )
 }
 
 impl System<'_> {
@@ -158,8 +168,14 @@ impl System<'_> {
             let Iterate { case, load, temperature, net } = &iterate;
             let tangent = self.tangent(&self.matrix, 1.0, temperature, case.reference);
             let tangent = self.elimination.reduce_matrix(&tangent);
-            let factorization = match analysis.factorize(tangent) {
-                Err(SolveError::NotPositiveDefinite { .. }) if !is_second_attempt => {
+            let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
+            // An iterative solver finds out only while it solves.
+            let solved = analysis.factorize(tangent).and_then(|factorization| {
+                let direction = factorization.solve_correction(&reduced)?;
+                Ok((factorization, direction))
+            });
+            let (factorization, direction) = match solved {
+                Err(error) if is_hardly_held(&error) && !is_second_attempt => {
                     is_second_attempt = true;
                     iterate = self.centred(given, high_start.clone())?;
                     corrections.clear();
@@ -167,8 +183,7 @@ impl System<'_> {
                 }
                 result => result?,
             };
-            let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
-            let direction = self.elimination.expand(&factorization.solve(&reduced)?.values, &zero);
+            let direction = self.elimination.expand(&direction.values, &zero);
             let change = self.relative_change(*case, Instant::Steady, temperature, &direction)?;
 
             let equations = self.steady_equations(*case, load);
@@ -182,9 +197,10 @@ impl System<'_> {
             let correction =
                 direction.iter().fold(0.0, |largest: f64, step| largest.max((factor * step).abs()));
             iterate = self.centred(*case, next)?;
+            // Changes also decrease slowly if rounding makes the tangent too stiff. Then the solution is still far away, which the residual shows.
             let stagnates = corrections.last().is_some_and(|&last| correction >= 0.5 * last);
             corrections.push(correction);
-            if change <= CONVERGED_CHANGE || (change <= QUADRATIC_CHANGE || is_rounding) && stagnates {
+            if change <= CONVERGED_CHANGE || is_rounding && stagnates {
                 break factorization;
             }
             if corrections.len() == MAX_ITERATIONS {
@@ -193,10 +209,15 @@ impl System<'_> {
         };
 
         // The last step was relative to the iterate before it. If this was far away, rounding errors remain that one more correction
-        // removes. The last tangent is accurate enough for it.
+        // removes. The last tangent is accurate enough for it. If it cannot be calculated or is not small, it consists of rounding errors itself. The result is checked either way.
         let Iterate { case, load, mut temperature, net } = iterate;
-        let correction = factorization.solve(&free.iter().map(|&i| net[i]).collect::<Vec<_>>())?;
-        free.iter().zip(&correction.values).for_each(|(&node, change)| temperature[node] += change);
+        let rest: Vec<_> = free.iter().map(|&i| net[i]).collect();
+        if let Ok(correction) = factorization.solve_correction(&rest) {
+            let size = correction.values.iter().fold(0.0, |largest: f64, step| largest.max(step.abs()));
+            if corrections.last().is_some_and(|&last| size <= last) {
+                free.iter().zip(&correction.values).for_each(|(&node, change)| temperature[node] += change);
+            }
+        }
 
         let (_, mut heat) = self.load(case, Instant::Steady)?;
         let (_, owners) = self.prescribed_values(case, Instant::Steady)?;
@@ -294,25 +315,30 @@ impl System<'_> {
             let net = self.net(stage, temperature)?;
             let is_new = factorization.is_none();
             let current = match factorization.take() {
-                Some(known) => known,
+                Some(known) => Ok(known),
                 None => {
                     factorizations += 1;
                     let tangent = self.tangent(stage.matrix, stage.weight, temperature, stage.case.reference);
-                    match analysis.factorize(self.elimination.reduce_matrix(&tangent)) {
-                        Err(SolveError::NotPositiveDefinite { .. }) if !is_second_attempt => {
-                            // In a very long step, only radiation holds the temperature, and hardly does so at a few kelvin.
-                            is_second_attempt = true;
-                            let warm = self.warm_start(stage.case, stage.time, temperature)?;
-                            free.iter().for_each(|&node| temperature[node] = warm);
-                            last_new = None;
-                            continue;
-                        }
-                        result => result?,
-                    }
+                    analysis.factorize(self.elimination.reduce_matrix(&tangent))
                 }
             };
             let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
-            let direction = self.elimination.expand(&current.solve(&reduced)?.values, &zero);
+            let solved = current.and_then(|current| {
+                let direction = current.solve_correction(&reduced)?;
+                Ok((current, direction))
+            });
+            let (current, direction) = match solved {
+                Err(error) if is_hardly_held(&error) && !is_second_attempt => {
+                    // In a very long step, only radiation holds the temperature, and hardly does so at a few kelvin.
+                    is_second_attempt = true;
+                    let warm = self.warm_start(stage.case, stage.time, temperature)?;
+                    free.iter().for_each(|&node| temperature[node] = warm);
+                    last_new = None;
+                    continue;
+                }
+                result => result?,
+            };
+            let direction = self.elimination.expand(&direction.values, &zero);
             let change = self.relative_change(stage.case, stage.time, temperature, &direction)?;
             let is_rounding = self.is_rounding(stage, temperature, &net);
             let ratio = last.map(|last| change / last);
@@ -333,9 +359,9 @@ impl System<'_> {
             *temperature = moved(temperature, factor, &direction);
             correction = direction.iter().fold(0.0, |largest: f64, step| largest.max((factor * step).abs()));
             let is_done = if is_new {
-                // The next change would be about the square of this one. If it is not much smaller than the one before, only rounding is left.
+                // The next change would be about the square of this one. If it is not much smaller than the one before and the residual is only rounding, no step gets closer.
                 let stagnates = last_new.is_some_and(|last| change >= 0.5 * last);
-                change <= CONVERGED_CHANGE || (change <= QUADRATIC_CHANGE || is_rounding) && stagnates
+                change <= CONVERGED_CHANGE || is_rounding && stagnates
             } else {
                 match ratio {
                     // All later changes together, as a geometric series.
