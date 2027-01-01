@@ -85,7 +85,7 @@ Loads may jump where two parts of the time axis meet; in a problem file, jumps a
 
 ## Elasticity
 
-Used from Rust or with a [problem file](usage.md#deformation), alone or after steady or transient heat conduction. Inertia is neglected. Values that depend on position, temperatures from other sources and stress are available only from Rust.
+Used from Rust or with a [problem file](usage.md#deformation), alone or after steady or transient heat conduction. Inertia is neglected. Values that depend on position and temperatures from other sources are available only from Rust.
 
 - Isotropic or orthotropic elasticity per region, orthotropic with any orientation of the material axes. Impossible constants are rejected.
 - An [element for nearly incompressible materials](incompressibility.md) such as silicone, per region and with quadratic elements only. Isotropic elasticity can be given by Young's modulus and bulk modulus. Supports of such regions should be surfaces, because a set of nodes [does not hold the faces](incompressibility.md#using-it) between them.
@@ -93,7 +93,7 @@ Used from Rust or with a [problem file](usage.md#deformation), alone or after st
 - Pressure and traction on surfaces, forces on nodes, volume forces and gravity. Values may depend on position, but not on time.
 - [Thermal expansion](thermo-elasticity.md#interpolation-of-the-thermal-strain), isotropic or orthotropic, by an absolute temperature at every node, such as a result of heat conduction on the same mesh. Every region has its own stress-free temperature. The coefficients do not depend on temperature. On both sides of a [joint](#joints), each part expands with its own temperature.
 - Any number of load cases that differ in loads, temperatures and given displacements share one factorization.
-- Displacement at every node, and stress at four points in each element. From Rust, `thermo_fem::recover` gives a [smooth stress at the nodes](thermo-elasticity.md#stress-recovery) of each region, and its von Mises and principal stresses.
+- Displacement at every node, and a [smooth stress at the nodes](thermo-elasticity.md#stress-recovery) of each region, with its von Mises and principal stresses. Also the stress in the elements: its mean in result files, and the values at four points from Rust.
 - Every result reports the force on each support and the resultant of each load. Their sum is zero up to rounding, which [grows](incompressibility.md#using-it) for nearly incompressible materials.
 - Parts that share faces are bonded, also where a [joint](#joints) resists heat.
 - Supports that leave a part free to move are an error that [names the part and its free motions](thermo-elasticity.md#missing-supports).

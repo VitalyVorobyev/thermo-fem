@@ -6,11 +6,12 @@ use std::path::Path;
 use serde::Serialize;
 use thermo_fem::elastic::{Displacement, ForceBalance};
 use thermo_fem::mesh::{Elements, Mesh};
+use thermo_fem::recover::{RegionStress, principal_stresses, von_mises};
 use thermo_fem::thermal::{HeatBalance, SteadyTemperature, StepStatistics, TransientTemperature};
 
 /// Summary of all load cases, for `report.json`: size of the mesh, name of the linear solver and, for each case, the range of
 /// temperatures in K, the heat into the body by surface and region under the keys of the problem file, the largest displacement in m
-/// with the forces in N in the same way, and the accuracy of the solution. Heat is in W for a steady state, and in J since time 0 for each output time of a transient problem.
+/// with the forces in N in the same way, the extreme stresses in Pa by region, and the accuracy of the solution. Heat is in W for a steady state, and in J since time 0 for each output time of a transient problem.
 #[derive(Debug, Serialize)]
 pub struct Report {
     /// Version of this file format.
@@ -71,7 +72,19 @@ struct DeformationReport {
     /// Largest length of a displacement in m.
     maximum: f64,
     force: ForceReport,
+    /// By region. Empty if the stress is not known.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    stress: BTreeMap<String, StressReport>,
     backward_error: f64,
+}
+
+/// Extreme stresses at the nodes of a region in Pa.
+#[derive(Debug, Serialize)]
+struct StressReport {
+    /// Largest equivalent stress.
+    von_mises: f64,
+    /// Smallest and largest of all principal stresses. Positive is tension.
+    principal: Range,
 }
 
 /// Forces on the body in N.
@@ -143,12 +156,33 @@ impl HeatReport {
     }
 }
 
+impl StressReport {
+    fn new(stress: &RegionStress) -> Self {
+        let principal: Vec<_> = stress.values.iter().flat_map(principal_stresses).collect();
+        Self {
+            von_mises: stress.values.iter().map(von_mises).fold(0.0, f64::max),
+            principal: Range::new(&principal),
+        }
+    }
+}
+
+/// Deformation of a load case with the stress at the nodes of each region.
+#[derive(Debug, Clone)]
+pub struct Deformation {
+    /// Displacement and forces.
+    pub displacement: Displacement,
+    /// In the order of [`Mesh::regions`], see [`nodal_stress`](thermo_fem::recover::nodal_stress).
+    pub stress: Vec<RegionStress>,
+}
+
 impl DeformationReport {
-    fn new(result: &Displacement) -> Self {
+    fn new(mesh: &Mesh, Deformation { displacement: result, stress }: &Deformation) -> Self {
+        let regions = mesh.regions().iter().map(|region| region.name().to_owned());
         let lengths = result.values.iter().map(|u| u.iter().map(|v| v * v).sum::<f64>().sqrt());
         Self {
             maximum: lengths.fold(0.0, f64::max),
             force: ForceReport::new(&result.forces),
+            stress: regions.zip(stress.iter().map(StressReport::new)).collect(),
             backward_error: result.backward_error,
         }
     }
@@ -180,13 +214,13 @@ impl Range {
 
 impl OutputReport {
     /// Summary of the state at one output time, with the deformation if it was calculated.
-    pub fn new(state: &TransientTemperature, deformation: Option<&Displacement>) -> Self {
+    pub fn new(mesh: &Mesh, state: &TransientTemperature, deformation: Option<&Deformation>) -> Self {
         Self {
             time: state.time,
             temperature: Range::new(&state.values),
             heat: HeatReport::new(&state.heat, state.stored),
             stored: state.stored,
-            deformation: deformation.map(DeformationReport::new),
+            deformation: deformation.map(|deformation| DeformationReport::new(mesh, deformation)),
         }
     }
 }
@@ -213,9 +247,10 @@ impl Report {
     /// Adds a steady load case: the results that exist, and the reason if one is missing.
     pub fn add_steady(
         &mut self,
+        mesh: &Mesh,
         case: &str,
         temperature: Option<&SteadyTemperature>,
-        deformation: Option<&Displacement>,
+        deformation: Option<&Deformation>,
         error: Option<String>,
     ) {
         let temperature = temperature.map(|result| {
@@ -226,7 +261,7 @@ impl Report {
                 corrections: result.corrections.clone(),
             })
         });
-        let deformation = deformation.map(|result| Box::new(DeformationReport::new(result)));
+        let deformation = deformation.map(|result| Box::new(DeformationReport::new(mesh, result)));
         self.cases.insert(case.into(), CaseReport::Steady { temperature, deformation, error });
     }
 

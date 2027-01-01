@@ -625,7 +625,10 @@ fn a_mechanical_problem_is_solved_and_written() {
     let result = run(&arguments);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let messages = String::from_utf8_lossy(&result.stdout);
-    assert!(messages.contains("rest: displacement up to 0.000e0 m\n"), "{messages}");
+    assert!(
+        messages.contains("rest: displacement up to 0.000e0 m, von Mises stress up to 0.000e0 Pa\n"),
+        "{messages}"
+    );
 
     let report = report(&output);
     let case = &report["cases"]["loaded"];
@@ -648,6 +651,40 @@ fn a_mechanical_problem_is_solved_and_written() {
     assert!(records.iter().all(|r| r.temperature.is_none() && r.displacement.is_some()));
     let vtu = std::fs::read_to_string(output.join("loaded.vtu")).expect("a VTU file");
     assert!(vtu.contains("Name=\"u\"") && !vtu.contains("Name=\"T\""));
+}
+
+/// A bar pulled at both ends: the stress is the same everywhere.
+#[test]
+fn stress_is_written_and_reported() {
+    let output = directory("stress");
+    let problem = output.with_extension("toml");
+    let text = format!(
+        "format = 1\nmesh = '{VALIDATION}/{BLOCK}'\n\
+         [materials.m]\nyoung = 70e9\npoisson = 0.33\n[regions]\nbody = {{ material = 'm' }}\n\
+         [supports]\np_origin = 'fixed'\np_y = [[1, 0, 0], [0, 0, 1]]\np_z = [[1, 0, 0]]\n\
+         [cases.pulled]\ntraction = {{ hot = [3e6, 0, 0], cold = [-3e6, 0, 0] }}\n\
+         [cases.pushed]\npressure = {{ hot = 2e6, cold = 2e6 }}\n"
+    );
+    std::fs::write(&problem, text).expect("a file");
+    let result =
+        run(&["solve", problem.to_str().expect("UTF-8"), "--output", output.to_str().expect("UTF-8")]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let messages = String::from_utf8_lossy(&result.stdout);
+    assert!(messages.contains(", von Mises stress up to 3.000e6 Pa\n"), "{messages}");
+    let report = report(&output);
+    for (case, expected) in [("pulled", [3e6, 0.0, 3e6]), ("pushed", [2e6, -2e6, 0.0])] {
+        let stress = &report["cases"][case]["deformation"]["stress"]["body"];
+        let found = [&stress["von_mises"], &stress["principal"]["minimum"], &stress["principal"]["maximum"]];
+        for (found, expected) in found.iter().zip(expected) {
+            assert!((found.as_f64().expect("a number") - expected).abs() < 1e-8 * 3e6, "{case}: {stress}");
+        }
+    }
+    let vtu = std::fs::read_to_string(output.join("pulled.vtu")).expect("a VTU file");
+    assert!(vtu.contains("Name=\"stress\" format=\"binary\" NumberOfComponents=\"6\""));
+    assert!(vtu.contains("Name=\"von_mises\""));
+    let (_, in_elements) = vtu.split_once("<CellData>").expect("values of elements");
+    assert!(in_elements.contains("Name=\"element_stress\" format=\"binary\" NumberOfComponents=\"6\""));
+    assert!(in_elements.contains("Name=\"element_von_mises\""));
 }
 
 /// A bar of silicone held at both ends. The choice of the element reaches the solver: the force is that of the library, and differs from that of standard elements.
