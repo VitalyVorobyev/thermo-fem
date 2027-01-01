@@ -351,16 +351,11 @@ pub enum ElasticError {
     /// A model has supports, but the problem is one without them.
     #[error("the model has the support `{0}`, but inertia alone must balance the loads")]
     Supported(String),
-    /// Inertia does not balance the loads.
+    /// Rounding could change the deformation of a body without supports, because its stiffnesses differ too much.
     #[error(
-        "inertia does not balance the loads: {force:.3e} N are left of {load:.3e} N; check the gaps of ties"
+        "rounding could change the deformation of the body without supports: it is too slender, or a material too close to incompressible"
     )]
-    Unbalanced {
-        /// Force left at a node in N.
-        force: f64,
-        /// Sum of the sizes of the forces on all nodes in N.
-        load: f64,
-    },
+    Imprecise,
     /// Too many parts touch only at edges or nodes and are not held on their own. The effort of checking them together grows as the cube of their number.
     #[error("{count} parts hang together only at edges or nodes, but at most {limit} can be checked")]
     DependentParts {
@@ -415,6 +410,16 @@ impl std::fmt::Debug for Elastostatics<'_> {
     }
 }
 
+/// The solver takes a matrix that is almost singular for a part that is not held. Without supports, this has been excluded.
+fn without_supports(error: ElasticError) -> ElasticError {
+    match error {
+        ElasticError::Solve(SolveError::NotPositiveDefinite { .. } | SolveError::IllConditioned) => {
+            ElasticError::Imprecise
+        }
+        other => other,
+    }
+}
+
 impl<'a> Elastostatics<'a> {
     /// Checks the model and that its supports hold every part, assembles the matrix and factorizes it. If an elasticity depends on temperature, [`solve`](Self::solve)
     /// does the last two steps for every load case instead.
@@ -451,7 +456,7 @@ impl<'a> Elastostatics<'a> {
         }
         Self::build(mesh, model, solver, true).map_err(|error| match error {
             ElasticError::Free { regions, centre, .. } => ElasticError::Separate { regions, centre },
-            other => other,
+            other => without_supports(other),
         })
     }
 
@@ -599,6 +604,11 @@ impl<'a> Elastostatics<'a> {
     /// # Errors
     /// If a name does not belong to the model or the mesh, a value is not finite, a region lacks a property that the load needs, a temperature is outside a table, or the solution is not accurate.
     pub fn solve(&self, loads: &ElasticLoads<'_>) -> Result<Displacement, ElasticError> {
+        let result = self.solve_case(loads);
+        if self.inertia.is_some() { result.map_err(without_supports) } else { result }
+    }
+
+    fn solve_case(&self, loads: &ElasticLoads<'_>) -> Result<Displacement, ElasticError> {
         let (mut load, mut forces) = self.load(loads)?;
         // Before inertia balances them: in free fall, nothing but rounding remains.
         let size_of_loads: f64 = load.shared.iter().map(|f| integrate::length(*f)).sum();

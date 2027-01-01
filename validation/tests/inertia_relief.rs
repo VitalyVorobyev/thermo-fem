@@ -689,7 +689,7 @@ fn loads_off_the_centre_turn_the_body() {
             let straight = cut_block::body();
             let motion = straight.accelerated(&cut_block::resultants());
             assert_near(motion[0], [79.767_123_29, 0.858_447_49, 134.835_616_44], 1e-10, 1e2, "a");
-            assert_near(motion[1], [1475.565_487_98, -6185.021_274_36, -1617.307_007_61], 1e-11, 1e3, "α");
+            assert_near(motion[1], [1_475.565_487_98, -6_185.021_274_36, -1_617.307_007_61], 1e-11, 1e3, "α");
             let heavy = apply(axes, cut_block::inertia_of_heavy(motion));
             let motion = motion.map(|v| apply(axes, v));
             let body = Body {
@@ -1034,7 +1034,7 @@ fn stiffness_that_depends_on_temperature_is_taken_into_account() {
         let stress = |x: f64| young(at(x)) * STRAIN;
         let uniform = |[x, y, z]: Vector| [STRAIN * x, -POISSON * STRAIN * y, -POISSON * STRAIN * z];
         let a = check("warmer at one end", [-stress(0.0), stress(SIZE[0])], &at, &uniform, &stress, SLOPE);
-        assert!((a / -5095.541_401_273_885 - 1.0).abs() < 1e-12, "{a}");
+        assert!((a / -5_095.541_401_273_885 - 1.0).abs() < 1e-12, "{a}");
 
         // See `a_pulled_bar_has_a_linear_stress`. Constants do not matter here.
         let (pull, l) = (5e6, SIZE[0]);
@@ -1144,6 +1144,38 @@ fn a_body_without_loads_stays_at_rest() {
     let held = Elastostatics::new(&mesh, &ElasticModel { supports, ..model }, &SparseCholesky);
     let found = held.expect("valid model").solve(&cut_block::loads(IDENTITY)).expect("valid loads");
     assert!(found.acceleration.is_none() && found.forces.inertia.is_empty());
+}
+
+/// Square rod of the length L with a force F across one end. With `ξ = x/L`, it accelerates with `F (4 - 6ξ) / m`, so that the bending moment is `F L ξ (1 - ξ)²`. Integrating it twice, without mean shift and rotation, gives the
+/// deflection `F L³ / (105 E I)` at the loaded end. Shear adds terms in the order of `(h/L)²`.
+#[test]
+fn a_slender_rod_bends_as_a_beam() {
+    const YOUNG: f64 = 70e9;
+    const SHEAR: f64 = 1e3;
+    let model = ElasticModel {
+        elasticities: named([("body", Elasticity::isotropic(YOUNG, 0.33).expect("stable"))]),
+        densities: named([("body", ALUMINIUM)]),
+        ..Default::default()
+    };
+    let loads = ElasticLoads {
+        tractions: named([("x0", VectorValue::Uniform([0.0, 0.0, SHEAR]))]),
+        ..Default::default()
+    };
+    let rod =
+        |h: f64| Mesh::new(block(Degree::Quadratic, [1.0, h, h], [100, 2, 2], 0.1)).expect("valid mesh");
+
+    let h = 3e-3;
+    let found = unsupported(&rod(h), &model).solve(&loads).expect("accurate");
+    let expected = SHEAR * h * h / (105.0 * YOUNG * h.powi(4) / 12.0);
+    let ratio = largest(found.values.iter().copied()) / expected;
+    println!("ratio to the deflection of a beam: {ratio:.5}");
+    assert!((ratio - 1.0).abs() < 2e-3, "{ratio}");
+
+    // So thin that nothing is left of the digits. There is no support that the user could add.
+    let mesh = rod(1e-5);
+    let result = Elastostatics::unsupported(&mesh, &model, &SparseCholesky)
+        .and_then(|problem| problem.solve(&loads).map(|found| found.values));
+    assert_eq!(result.expect_err("too slender"), ElasticError::Imprecise);
 }
 
 // Errors.

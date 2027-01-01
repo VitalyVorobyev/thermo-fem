@@ -230,7 +230,7 @@ If no material has a conductivity, the problem has no temperature, and the defor
 
 #### Bodies without supports
 
-A body in free flight has `inertia_relief = true` before the first section, and no section `[supports]`. The loads then accelerate it, and its [inertia](thermo-elasticity.md#inertia-relief) balances them. All regions need a `density`, and all parts must be joined by common faces or ties.
+A body in free flight has `inertia_relief = true` before the first section, and no section `[supports]`. The loads then accelerate it, and its [inertia](thermo-elasticity.md#inertia-relief) balances them. All regions need a `density`, and the parts must be joined, by common faces or ties, so that they cannot move against each other.
 
 ```toml
 inertia_relief = true
