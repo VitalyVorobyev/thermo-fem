@@ -67,6 +67,18 @@ Larger problems on an Apple M4 Pro:
 | Plate, 8:8:1 | 217 000 | Library | 1.5 GB | 2.5 s |
 | Cube | 986 000 | Library | 20.6 GB (predicted) | not run |
 
+The whole calculation for the cube with 202 000 unknowns takes 5 s and 3.8 GB on the same computer, which has 8 fast and 4 efficient cores:
+
+| Step | Time |
+|---|---|
+| Checks of mesh and model, assembly | 0.14 s |
+| Order of elimination | 0.48 s |
+| Factorization | 4.2 s |
+| Solution, and for each further load | 0.11 s |
+| Stress in the elements and at the nodes | 0.08 s |
+
+`just bench` in the repository repeats this measurement.
+
 Memory grows faster than the number of unknowns, which is the limit of direct solvers: from a
 few hundred thousand unknowns upwards, an iterative method is needed. The factor size is known before any numerical work,
 so the choice can be based on predicted memory.

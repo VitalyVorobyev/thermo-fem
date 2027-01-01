@@ -106,11 +106,13 @@ the answer. Nodal stress recovery per material region.
 Nested dissection ordering, preconditioned CG for conduction, benchmarks, examples, API audit (`rust-api-revision`,
 `rust-workspace-review`), embedding guide.
 
-- [ ] 200k DoF Tet10 elasticity from mesh to result in under 15 s and 4 GB on an Apple M4 Pro
-- [ ] Assembly speed-up at least 5 on 8 threads
+- [x] 200k DoF Tet10 elasticity from mesh to result in under 15 s and 4 GB on an Apple M4 Pro. *5.0 s and 3.8 GB (`just bench`)*
+- [x] Assembly speed-up at least 5 on 8 threads. *5.0 to 5.2 with the checks of the model; 0.06 s for 202k
+      DoF*
 - [x] Ordering fill within 10 % of a prototype on regular meshes: 2.5 GB for a cube with 202k DoF, 1.8 GB for a plate 8:8:1 with
       214k. *2.29 GB, and 1.46 GB for 217k*
-- [ ] Repeated right-hand sides reuse the factorization
+- [x] Repeated right-hand sides reuse the factorization. *One factorization for all load cases and equal time steps; 0.11 s per
+      further load against 5 s for the first*
 - [ ] API review findings resolved; crates ready to publish (publishing itself needs the owner)
 
 ## 8. Multigrid for a million unknowns

@@ -6,6 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use thermo_fem::assembly::SymmetricMatrix;
+use thermo_fem::constraint::Elimination;
 
 /// Reproducible pseudo-random bits from a key (SplitMix64).
 fn bits(key: usize) -> u64 {
@@ -127,6 +128,41 @@ fn pattern_of_irregular_groups() {
     let matrix = SymmetricMatrix::with_pattern(size, slices(&volume).chain(slices(&other)));
     assert_eq!(matrix.row_starts(), row_starts);
     assert_eq!(matrix.columns(), columns);
+}
+
+/// Three unknowns per entity are connected like the entities themselves. Keeping only some unknowns keeps their mutual entries. Both for more rows than one thread handles at once.
+#[test]
+fn blocks_and_parts_of_a_large_matrix() {
+    let size = 300;
+    let groups = irregular::<4>(size, 200);
+    let unknowns: Vec<[usize; 12]> =
+        groups.iter().map(|group| std::array::from_fn(|a| 3 * group[a / 3] + a % 3)).collect();
+    let mut matrix = SymmetricMatrix::with_block_pattern(size, 3, slices(&groups));
+    // All three unknowns of an entity in no group are connected too.
+    let mut pairs: BTreeSet<_> = (0..9 * size).map(|k| (k / 3, k / 9 * 3 + k % 3)).collect();
+    for group in &unknowns {
+        pairs.extend(group.iter().flat_map(|&i| group.iter().map(move |&j| (i, j))));
+    }
+    let size = 3 * size;
+    let row_starts: Vec<_> = (0..=size).map(|row| pairs.range(..(row, 0)).count()).collect();
+    assert_eq!(matrix.row_starts(), row_starts);
+    assert_eq!(matrix.columns(), pairs.iter().map(|&(_, j)| j).collect::<Vec<_>>());
+
+    let local = |position| symmetric::<12>(1, position, integer);
+    add(&mut matrix, &unknowns, local);
+    let mut dense = vec![0.0; size * size];
+    add_dense(&mut dense, size, unknowns.iter().enumerate(), local);
+    assert_eq!(to_dense(&matrix), dense);
+
+    let prescribed: Vec<_> = (0..size).filter(|&i| bits(i) % 3 == 0).collect();
+    let elimination = Elimination::new(size, &prescribed);
+    let free = elimination.free();
+    let expected: Vec<_> = free.iter().flat_map(|i| free.iter().map(move |j| (i, j))).collect();
+    let expected: Vec<_> = expected.iter().map(|(i, j)| dense[*i * size + *j]).collect();
+    let reduced = elimination.reduce_matrix(&matrix);
+    assert_eq!(to_dense(&reduced), expected);
+    let is_kept = |&(i, j): &(usize, usize)| bits(i) % 3 > 0 && bits(j) % 3 > 0;
+    assert_eq!(reduced.columns().len(), pairs.iter().filter(|pair| is_kept(pair)).count());
 }
 
 /// Two regions with their own coefficients and a surface term on `S` of the `N` nodes of some elements, as in

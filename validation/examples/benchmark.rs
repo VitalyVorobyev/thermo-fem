@@ -1,0 +1,104 @@
+//! Time and memory of a large linear elastic problem, and the speed-up of the assembly by threads.
+//!
+//! `cargo run --release -p validation --example benchmark [-- <cells> <cells> <cells>]`
+
+#![allow(clippy::print_stdout, reason = "a report")]
+
+use std::error::Error;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use thermo_fem::assembly::SymmetricMatrix;
+use thermo_fem::elastic::{ElasticLoads, ElasticModel, Elastostatics};
+use thermo_fem::linsolve::{Analysis, Factorization, LinearSolver, SolveError, SparseCholesky, Structure};
+use thermo_fem::mesh::Mesh;
+use thermo_fem::recover::nodal_stress;
+use thermo_fem::thermal::Value;
+use validation::elasticity::{IDENTITY, Material, along, named};
+use validation::meshes::{Degree, block};
+
+/// Notes when the solver gets the matrix, and how long its steps take.
+struct Timed {
+    start: Instant,
+    assembled: Mutex<Duration>,
+    /// Without it, stops with an error once the matrix is assembled.
+    solves: bool,
+}
+
+struct TimedAnalysis(Box<dyn Analysis>);
+
+impl LinearSolver for Timed {
+    fn analyse(
+        &self,
+        matrix: &SymmetricMatrix,
+        structure: &Structure<'_>,
+    ) -> Result<Box<dyn Analysis>, SolveError> {
+        *self.assembled.lock().expect("one thread") = self.start.elapsed();
+        if !self.solves {
+            return Err(SolveError::NotFinite("nothing"));
+        }
+        println!("  {:<28}{:>9.3} s", "checks and assembly", self.start.elapsed().as_secs_f64());
+        let analysis = timed("order of elimination", || SparseCholesky.analyse(matrix, structure))?;
+        println!("  {} unknowns, factor of {:.2} GB", matrix.size(), analysis.factor_bytes() as f64 * 1e-9);
+        Ok(Box::new(TimedAnalysis(analysis)))
+    }
+}
+
+impl Analysis for TimedAnalysis {
+    fn factor_bytes(&self) -> usize {
+        self.0.factor_bytes()
+    }
+
+    fn factorize(&self, matrix: SymmetricMatrix) -> Result<Box<dyn Factorization>, SolveError> {
+        timed("factorization", || self.0.factorize(matrix))
+    }
+}
+
+fn timed<T>(name: &str, work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = work();
+    println!("  {name:<28}{:>9.3} s", start.elapsed().as_secs_f64());
+    result
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let arguments = std::env::args().skip(1).map(|argument| argument.parse());
+    let cells: Vec<usize> = arguments.collect::<Result<_, _>>()?;
+    let cells =
+        if cells.is_empty() { [20; 3] } else { cells.try_into().map_err(|_| "three numbers of cells")? };
+    let data = block(Degree::Quadratic, cells.map(|n| 0.01 * n as f64), cells, 0.1);
+    let model = ElasticModel {
+        elasticities: named([("body", Material::isotropic(70e9, 0.33).elasticity())]),
+        supports: named([("z0", along(&IDENTITY))]),
+        ..Default::default()
+    };
+    let loads = ElasticLoads { pressures: named([("z1", Value::Uniform(1e6))]), ..Default::default() };
+
+    println!("{cells:?} cells of six quadratic tetrahedra");
+    let start = Instant::now();
+    let mesh = timed("check of the mesh", || Mesh::new(data))?;
+    let solver = Timed { start: Instant::now(), assembled: Mutex::default(), solves: true };
+    let problem = Elastostatics::new(&mesh, &model, &solver)?;
+    let displacement = timed("solution", || problem.solve(&loads))?;
+    let stresses = timed("stress in the elements", || problem.stresses(&displacement, None))?;
+    timed("stress at the nodes", || nodal_stress(&mesh, &stresses))?;
+    println!("  {:<28}{:>9.3} s", "total", start.elapsed().as_secs_f64());
+    timed("solution of a further load", || problem.solve(&loads))?;
+    drop(problem);
+
+    println!("checks and assembly by threads, best of five");
+    let mut single = None;
+    for threads in [1, 2, 4, 8] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
+        let run = |_| {
+            let solver = Timed { start: Instant::now(), assembled: Mutex::default(), solves: false };
+            let stopped = pool.install(|| Elastostatics::new(&mesh, &model, &solver).is_err());
+            assert!(stopped, "the solver stops");
+            solver.assembled.into_inner().expect("one thread").as_secs_f64()
+        };
+        let best = (0..5).map(run).fold(f64::INFINITY, f64::min);
+        let speed_up = *single.get_or_insert(best) / best;
+        println!("  {threads} threads: {best:.3} s, {speed_up:.2} times as fast as one");
+    }
+    Ok(())
+}

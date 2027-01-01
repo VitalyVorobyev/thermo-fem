@@ -44,6 +44,10 @@ test *args:
 test-full *args:
     cargo test --workspace {{args}} -- --include-ignored
 
+# Time of a large elastic problem and speed-up of the assembly by threads; needs 4 GB of memory and a quiet computer
+bench *args:
+    cargo run --release --package validation --example benchmark -- {{args}}
+
 # API documentation, warnings are errors
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
