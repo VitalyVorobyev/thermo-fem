@@ -3,6 +3,13 @@
 /// Largest accepted deviation from perpendicular unit axes.
 const ROTATION_TOLERANCE: f64 = 1e-5;
 
+/// Smallest accepted determinant of the scaled compliance, which is 1 without Poisson effect and 0 for an incompressible material. Rounding
+/// leaves about 1e-15.
+const STABILITY_LIMIT: f64 = 1e-12;
+
+/// Tensor components in Voigt order.
+const VOIGT: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)];
+
 /// Directions of the material axes in global coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Orientation {
@@ -14,6 +21,23 @@ pub struct Orientation {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Conductivity {
     tensor: [[f64; 3]; 3],
+}
+
+/// Elasticity tensor in global coordinates, in Pa.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Elasticity {
+    matrix: [[f64; 6]; 6],
+}
+
+/// Engineering constants along the material axes 1, 2 and 3.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngineeringConstants {
+    /// Young's moduli `E1, E2, E3` in Pa.
+    pub young: [f64; 3],
+    /// Poisson ratios `ν23, ν13, ν12`. `ν_ij` is the contraction along `j` under stress along `i`.
+    pub poisson: [f64; 3],
+    /// Shear moduli `G23, G13, G12` in Pa.
+    pub shear: [f64; 3],
 }
 
 /// Material data are not usable.
@@ -28,6 +52,9 @@ pub enum MaterialError {
         /// Value given.
         value: f64,
     },
+    /// The elastic constants allow a deformation that releases energy.
+    #[error("the elastic constants are not possible: a deformation would release energy, because {0}")]
+    Unstable(&'static str),
     /// The axes do not form a right-handed set of perpendicular unit vectors.
     #[error(
         "the orientation matrix is not a rotation: its columns must be perpendicular unit vectors, right-handed"
@@ -87,5 +114,86 @@ impl Conductivity {
     /// The symmetric tensor in global coordinates.
     pub fn tensor(&self) -> [[f64; 3]; 3] {
         self.tensor
+    }
+}
+
+impl Elasticity {
+    /// Isotropic material with Young's modulus in Pa and Poisson's ratio, which must lie between -1 and 0.5, both excluded.
+    pub fn isotropic(young: f64, poisson: f64) -> Result<Self, MaterialError> {
+        check_positive("Young's modulus", young)?;
+        if !(poisson > -1.0 && poisson < 0.5) {
+            return Err(MaterialError::Unstable("Poisson's ratio is not between -1 and 0.5"));
+        }
+        let shear = young / (2.0 * (1.0 + poisson));
+        let lame = 2.0 * shear * poisson / (1.0 - 2.0 * poisson);
+        let entry = |i: usize, j: usize| match (i < 3, j < 3) {
+            (true, true) => lame + if i == j { 2.0 * shear } else { 0.0 },
+            (false, false) if i == j => shear,
+            _ => 0.0,
+        };
+        Ok(Self { matrix: std::array::from_fn(|i| std::array::from_fn(|j| entry(i, j))) })
+    }
+
+    /// Orthotropic material with its axes in the given directions.
+    pub fn orthotropic(
+        constants: &EngineeringConstants,
+        orientation: &Orientation,
+    ) -> Result<Self, MaterialError> {
+        let EngineeringConstants { young, poisson: [nu23, nu13, nu12], shear } = *constants;
+        young.into_iter().try_for_each(|value| check_positive("Young's modulus", value))?;
+        shear.into_iter().try_for_each(|value| check_positive("shear modulus", value))?;
+        // The compliance `[1/E1 -ν12/E1 -ν13/E1; . 1/E2 -ν23/E2; . . 1/E3]`, scaled with `√(E_i E_j)`, has a unit diagonal and
+        // these entries beside it.
+        let [e1, e2, e3] = young;
+        let [a, b, c] = [-nu12 * (e2 / e1).sqrt(), -nu13 * (e3 / e1).sqrt(), -nu23 * (e3 / e2).sqrt()];
+        let minors = [1.0 - c * c, 1.0 - b * b, 1.0 - a * a];
+        let determinant = minors[2] - b * b - c * c + 2.0 * a * b * c;
+        // Written so that NaN is rejected too.
+        if !(minors.into_iter().all(|minor| minor > 0.0) && determinant > STABILITY_LIMIT) {
+            return Err(MaterialError::Unstable("the Poisson ratios are too large for the Young's moduli"));
+        }
+        let inverse = [
+            [minors[0], b * c - a, a * c - b],
+            [b * c - a, minors[1], a * b - c],
+            [a * c - b, a * b - c, minors[2]],
+        ];
+        let entry = |i: usize, j: usize| match (i < 3, j < 3) {
+            (true, true) => inverse[i][j] / determinant * (young[i] * young[j]).sqrt(),
+            (false, false) if i == j => shear[i - 3],
+            _ => 0.0,
+        };
+        let material: [[f64; 6]; 6] = std::array::from_fn(|i| std::array::from_fn(|j| entry(i, j)));
+
+        // `σ_global = T σ_material` from `σ_ij = R_ip R_jq σ_pq`, and `ε_material = Tᵀ ε_global` because both give the same energy.
+        let r = orientation.matrix;
+        let transform: [[f64; 6]; 6] = std::array::from_fn(|row| {
+            let (i, j) = VOIGT[row];
+            std::array::from_fn(|column| match VOIGT[column] {
+                (p, q) if p == q => r[i][p] * r[j][p],
+                (p, q) => r[i][p] * r[j][q] + r[i][q] * r[j][p],
+            })
+        });
+        let mut matrix = [[0.0; 6]; 6];
+        for i in 0..6 {
+            for j in i..6 {
+                let terms = (0..6).flat_map(|p| (0..6).map(move |q| (p, q)));
+                let sum = terms.map(|(p, q)| transform[i][p] * material[p][q] * transform[j][q]).sum();
+                (matrix[i][j], matrix[j][i]) = (sum, sum);
+            }
+        }
+        Ok(Self { matrix })
+    }
+
+    /// The symmetric matrix `D` in `σ = D ε` in global coordinates, in Voigt order xx, yy, zz, yz, xz, xy with engineering shear strain.
+    pub fn matrix(&self) -> [[f64; 6]; 6] {
+        self.matrix
+    }
+}
+
+fn check_positive(property: &'static str, value: f64) -> Result<(), MaterialError> {
+    if value > 0.0 && value.is_finite() {
+        Ok(())
+    } else {
+        Err(MaterialError::NotPositive { property, value })
     }
 }

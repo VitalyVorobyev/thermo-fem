@@ -5,7 +5,9 @@
 
 pub mod assembly;
 pub mod constraint;
+pub mod elastic;
 pub mod element;
+mod integrate;
 pub mod linsolve;
 pub mod material;
 pub mod mesh;

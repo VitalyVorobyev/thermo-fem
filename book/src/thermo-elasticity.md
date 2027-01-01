@@ -10,6 +10,15 @@ $$ \mathbf K = \int_\Omega \mathbf B^T \mathbf D \mathbf B \,dV, \qquad
 
 plus the usual terms for body force and traction. Orthotropic elasticity and expansion are given in material axes and rotated to global axes.
 
+$\mathbf K$ is integrated with one point in Tet4 and four points in Tet10, which is exact for elements with straight edges. A pressure acts along the normal at each integration point of the surface, so that it stays normal
+to curved faces. The load does not follow the deformation.
+
+Orthotropic constants must give every deformation a positive energy, otherwise $\mathbf K$ is not positive definite. With $\nu_{ij}$ as in the compliance $-\nu_{ij} / E_i$, this requires $\nu_{ij}^2 < E_i / E_j$ for each pair, and for all together
+
+$$ 1 - \nu_{12}^2 \frac{E_2}{E_1} - \nu_{13}^2 \frac{E_3}{E_1} - \nu_{23}^2 \frac{E_3}{E_2} - 2\, \nu_{12} \nu_{13} \nu_{23} \frac{E_3}{E_1} > 0 . $$
+
+Constants from different sources can violate this, and are rejected.
+
 $T_{ref}$ is the temperature at which the assembly is free of stress, often that of curing or assembly. It can differ between
 materials, for example when an adhesive cures at a raised temperature.
 
@@ -38,8 +47,35 @@ A static problem has a unique solution only if the supports prevent all six rigi
 without resisting thermal expansion: all three directions at one point, two at a second, and one at a third. A free body with a uniform or linear temperature
 change then stays [free of stress](verification.md#patch-tests).
 
+A support holds each of its nodes in one to three directions, which need not follow the global axes. At such a node, the unknowns are the displacements along perpendicular axes of its own, and the first ones span the directions held. With the
+matrix $\mathbf Q$ of these axes, $\mathbf u = \mathbf Q^T \mathbf u'$ and the element matrices become $\mathbf Q \mathbf K \mathbf Q^T$. The unknowns held are then eliminated like prescribed temperatures, and the matrix stays symmetric and positive definite. Where supports meet, a node is held in the
+directions of all of them. If they prescribe different displacements for a common direction, this is an error.
+
+Two directions that differ by a small angle $\theta$ would also hold the node at right angles to them, with opposite forces that grow as $1/\theta$. This usually comes from rounded numbers. Directions of different supports at a common node therefore count as equal below $10^{-5}$ rad, and are an error between that and $10^{-3}$ rad. Close to these limits, it can depend on the order of the names whether there is an error. Supports without a common node are used as given. If only a small angle between them holds a body, its displacement can be very large.
+
+The reaction at a node follows from $\mathbf K \mathbf u - \mathbf f$. Every support pushes only along its own directions, like a guide without friction. This divides the reaction at a node between up to three independent directions. Any further ones are redundant and get no force.
+
 Additional constraints model real over-constraint, such as a housing screwed to a rigid plate, and create real stress. Displacement and stress close to a
 point support are not meaningful, because the exact solution is singular there.
+
+### Missing supports
+
+Before solving, the library checks that no part can move without deforming. Elements joined by faces form one part. Parts that share only an edge can turn about it like a hinge, and those that share a node can turn
+about it in all directions. Each part $p$ with centre $\mathbf c_p$ and radius $r_p$ gets six unknowns, $\mathbf v_p$ and $\mathbf w_p$, for the motion
+
+$$ \mathbf u(\mathbf x) = \mathbf v_p + \mathbf w_p \times \frac{\mathbf x - \mathbf c_p}{r_p} . $$
+
+It must vanish along every direction held at a node, and parts must agree at common nodes. The motions that fulfil all these conditions are free. They are
+reported for the first part that has any, as translations, rotations about an axis, or screws.
+
+Of all conditions, the library first selects the few that decide, at most six for each part: always the one that the motions still possible violate most. Motions whose largest displacement along any direction held is below $10^{-5}$ of their size count as free. The result therefore does not depend on the number of nodes. In very slender bodies, two short
+lever arms can multiply, so that a motion counts as free although each of them is above this limit. The same is possible in long chains of parts that only hold each other.
+
+Parts that are held on their own are taken as fixed for their neighbours. Up to 500 of the others can hold each other, for example in a closed loop of hinges. More are an error.
+
+The result does not depend on the material, unlike a test by the factorization. For a block in a guide that was tilted by between $3 \cdot 10^{-6}$ and $10^{-2}$ rad, about half of the factorizations succeeded although the block could slide, with displacements of $10^6$ m or more.
+
+If the solver still reports that the matrix is not positive definite, rounding errors would decide the result. Possible causes are an extremely slender body (a beam 3000 times longer than high) or extremely different stiffnesses.
 
 ## Stress recovery
 
