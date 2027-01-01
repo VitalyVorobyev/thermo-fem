@@ -99,21 +99,22 @@ manifest lists surfaces and node sets that are deliberately unused.
 
 ## Linear solvers
 
-Measured with faer 0.24 on Tet10 elasticity, 8 threads of an Apple M4 Pro:
+Measured with faer 0.24 on Tet10 elasticity, Apple M4 Pro:
 
 | Model | DoF | Ordering | Factor size | Factorization |
 |---|---|---|---|---|
-| Cube (worst case) | 202k | faer AMD | 4.1 GB | 18.5 s |
-| Cube | 202k | geometric nested dissection | 2.5 GB | 8.8 s |
-| Plate 8:8:1 | 214k | faer AMD | 2.3 GB | 6.8 s |
-| Plate 8:8:1 | 214k | geometric nested dissection | 1.8 GB | 4.2 s |
-| Cube | 971k | geometric nested dissection | 22 GB (predicted) | not feasible on 24 GB |
+| Cube (worst case) | 202k | faer AMD | 4.6 GB | 11.5 s |
+| Cube | 202k | nested dissection | 2.3 GB | 4.2 s |
+| Plate 8:8:1 | 217k | nested dissection | 1.5 GB | 2.5 s |
+| Cube | 986k | nested dissection | 20.6 GB (predicted) | not feasible on 24 GB |
 
 - **Sparse Cholesky is the default** up to a few hundred thousand DoF. A solve takes about 0.2 s once factorized, which
   suits transient runs.
-- **Nested dissection from node coordinates** is worth its small size (recursive bisection along the longest axis,
-  smallest separator among a few cuts near the median, passed to faer as a custom permutation). It takes under 0.1 s. Order
-  nodes, then expand to unknowns. Compare with `feral-metis` (pure Rust, MIT) on irregular assemblies before settling.
+- **Nested dissection from node coordinates** (`linsolve/dissection.rs`): the best of all cuts along the three axes, then single exchanges that
+  smooth the separator. On unstructured assemblies it is as good as multilevel graph partitioning (`feral-metis`), which would be another
+  dependency, and the smoothing is what makes it so. Hill climbing would gain another 1 %. AMD wins for wires, coils and strips a few
+  cells thick, up to twice, so it is tried too if the predicted factor is below 300 MB.
+  Orders entities, then expands to unknowns.
 - **Decide by predicted factor size**, which the symbolic step gives before numeric work, not by the number of unknowns.
 - **faer details**: supernodes are factorized one after another (only dense kernels are parallel), pivot indices in errors refer
   to the permuted matrix (counted from one for simplicial, from zero for supernodal factors), and its built-in CG has no iteration limit by default.

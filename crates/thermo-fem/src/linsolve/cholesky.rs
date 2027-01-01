@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::cholesky::llt::factor::LltError;
+use faer::perm::PermRef;
 use faer::sparse::linalg::cholesky::{
     CholeskySymbolicParams, LltRef, SymbolicCholesky, SymbolicCholeskyRaw, SymmetricOrdering,
     factorize_symbolic_cholesky,
@@ -9,14 +10,20 @@ use faer::sparse::linalg::cholesky::{
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
 use faer::{Conj, MatMut, Par, Side};
 
+use super::dissection;
 use super::{
     Analysis, Factorization, LinearSolver, Solution, SolveError, Structure, accept, check_finite, check_size,
 };
 use crate::assembly::{Pattern, SymmetricMatrix};
 
-/// Sparse Cholesky factorization with a fill-reducing order (approximate minimum degree).
+/// Sparse Cholesky factorization. The order of elimination comes from nested dissection, which needs the coordinates in [`Structure`], or from approximate minimum degree if that
+/// gives a small problem a smaller factor.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SparseCholesky;
+
+/// Size of a factor in bytes up to which minimum degree is tried too. For wires, coils and other parts of a few cells in their section, its factor can be half as large, which makes
+/// each step of a transient problem faster. Their factors are small, and so is the time for another analysis. For larger factors, it takes longer and gains nothing.
+const SMALL_FACTOR: usize = 300_000_000;
 
 /// Smallest accepted pivot relative to its diagonal entry in the matrix.
 ///
@@ -51,16 +58,29 @@ impl LinearSolver for SparseCholesky {
             let found = structure.coordinates.len();
             return Err(SolveError::Size { what: "the list of coordinates", expected: entities, found });
         }
-        let factor = factorize_symbolic_cholesky(
-            pattern(matrix),
-            Side::Upper,
-            SymmetricOrdering::Amd,
-            CholeskySymbolicParams::default(),
-        )
-        // The only other error, an index overflow, means that no memory could hold the factor either.
-        .map_err(|_| SolveError::OutOfMemory { bytes: size_of_val(matrix.columns()) })?;
+        let order = dissection::order(matrix, structure);
+        let mut positions = vec![0; order.len()];
+        order.iter().enumerate().for_each(|(position, &unknown)| positions[unknown] = position);
+        let order = PermRef::new_checked(&order, &positions, order.len());
+        let mut factor = symbolic(matrix, SymmetricOrdering::Custom(order))?;
+        if factor.len_val() * size_of::<f64>() < SMALL_FACTOR {
+            let other = symbolic(matrix, SymmetricOrdering::Amd)?;
+            if other.len_val() < factor.len_val() {
+                factor = other;
+            }
+        }
         Ok(Box::new(CholeskyAnalysis(Arc::new(Symbolic { pattern: Arc::clone(matrix.pattern()), factor }))))
     }
+}
+
+/// Pattern of the factor for an order of elimination.
+fn symbolic(
+    matrix: &SymmetricMatrix,
+    order: SymmetricOrdering<'_, usize>,
+) -> Result<SymbolicCholesky<usize>, SolveError> {
+    factorize_symbolic_cholesky(pattern(matrix), Side::Upper, order, CholeskySymbolicParams::default())
+        // The only other error, an index overflow, means that no memory could hold the factor either.
+        .map_err(|_| SolveError::OutOfMemory { bytes: size_of_val(matrix.columns()) })
 }
 
 impl Analysis for CholeskyAnalysis {
