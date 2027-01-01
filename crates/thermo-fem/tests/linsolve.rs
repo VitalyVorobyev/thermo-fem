@@ -644,3 +644,57 @@ fn tiny_loads_are_solved_like_others() {
         }
     }
 }
+
+// Order of elimination.
+
+/// Grid of entities with three unknowns each, all connected with those of the neighbours, as in elasticity. Some unknowns are missing, as if supports held them. `place` gives the coordinates
+/// that the solver sees. They may only change the size of the factor, never the solution.
+fn assert_solved(name: &str, place: impl Fn([usize; 3]) -> [f64; 3]) {
+    const N: [usize; 3] = [9, 7, 5];
+    let entity = |[i, j, k]: [usize; 3]| i + N[0] * (j + N[1] * k);
+    let cells: Vec<[usize; 3]> =
+        (0..N[0] * N[1] * N[2]).map(|e| [e % N[0], e / N[0] % N[1], e / N[0] / N[1]]).collect();
+    let unknowns: Vec<Unknown> = (0..3 * cells.len())
+        .filter(|i| bits(*i) % 7 > 0 && i / 3 != 50)
+        .map(|i| Unknown { entity: i / 3, component: i % 3 })
+        .collect();
+    let index = |entity, component| unknowns.iter().position(|u| *u == Unknown { entity, component });
+    let mut entries: Vec<(usize, usize, f64)> = Vec::new();
+    for &cell in &cells {
+        let ahead = (0..3)
+            .filter(|&d| cell[d] + 1 < N[d])
+            .map(|d| std::array::from_fn(|i| cell[i] + usize::from(i == d)));
+        for other in ahead {
+            let (a, b): (usize, usize) = (entity(cell), entity(other));
+            for (p, q) in (0..9).map(|c| (c / 3, c % 3)) {
+                if let (Some(i), Some(j)) = (index(a, p), index(b, q)) {
+                    entries.push((i, j, if p == q { -1.0 } else { 0.25 }));
+                }
+            }
+        }
+    }
+    // At most six neighbours with 1.5 each.
+    entries.extend((0..unknowns.len()).map(|i| (i, i, 10.0)));
+    let matrix = matrix(unknowns.len(), &entries);
+    let coordinates: Vec<_> = cells.iter().map(|&cell| place(cell)).collect();
+    let expected = integers(3, unknowns.len());
+    let load = matrix.multiply(&expected);
+    let analysis =
+        SparseCholesky.analyse(&matrix, &Structure::new(&unknowns, &coordinates)).expect("valid structure");
+    let solution = analysis.factorize(matrix).expect("positive definite").solve(&load).expect("accurate");
+    assert_close(&solution.values, &expected, name);
+}
+
+#[test]
+fn coordinates_do_not_change_the_solution() {
+    assert_solved("grid", |cell| cell.map(|i| i as f64));
+    assert_solved("thin", |[i, j, k]| [i as f64, j as f64, 1e-6 * k as f64]);
+    assert_solved("one point", |_| [1.0; 3]);
+    assert_solved("arbitrary", |[i, j, k]| {
+        [0, 1, 2].map(|d| (bits(100 * i + 10 * j + k + 1000 * d) % 1000) as f64)
+    });
+    assert_solved("huge", |cell| cell.map(|i| i as f64 * 1e307));
+    assert_solved("not a number", |[i, j, k]| {
+        [if i == 3 { f64::NAN } else { i as f64 }, f64::INFINITY, (j + k) as f64]
+    });
+}

@@ -6,6 +6,7 @@
 //! Solutions may differ in the last digits for different numbers of threads, unlike the assembled matrix.
 
 mod cholesky;
+mod dissection;
 
 pub use cholesky::SparseCholesky;
 

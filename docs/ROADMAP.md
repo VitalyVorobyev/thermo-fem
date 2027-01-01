@@ -108,7 +108,8 @@ Nested dissection ordering, preconditioned CG for conduction, benchmarks, exampl
 
 - [ ] 200k DoF Tet10 elasticity from mesh to result in under 15 s and 4 GB on an Apple M4 Pro
 - [ ] Assembly speed-up at least 5 on 8 threads
-- [ ] Ordering fill within 10 % of the figures in `docs/ARCHITECTURE.md`
+- [x] Ordering fill within 10 % of a prototype on regular meshes: 2.5 GB for a cube with 202k DoF, 1.8 GB for a plate 8:8:1 with
+      214k. *2.29 GB, and 1.46 GB for 217k*
 - [ ] Repeated right-hand sides reuse the factorization
 - [ ] API review findings resolved; crates ready to publish (publishing itself needs the owner)
 

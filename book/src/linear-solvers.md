@@ -37,18 +37,37 @@ For 3D meshes with $N$ unknowns, nested dissection needs $O(N^{4/3})$ memory and
 {{#cite cambier2020algebraic}}. Well-shaped meshes have good separators that can be found from node coordinates alone
 {{#cite miller1998geometric}}; multilevel graph methods also work without coordinates {{#cite karypis1998fast}}.
 
-The simplest geometric variant cuts at a plane across the longest side of the bounding box. We measured it with faer 0.24 on
-Tet10 elasticity, using 8 threads of an Apple M4 Pro:
+The library uses nested dissection from node coordinates:
+
+1. Sort the nodes of a part along each axis. Nodes below a cut with a neighbour above it, or the other way round, form a separator. A single sweep gives its size for every cut, and the smallest one is taken, as long as no side gets more than 70 % of the nodes. More equal sides are preferred.
+2. In irregular meshes, such a separator is ragged. Nodes leave it if none or one of their neighbours has to replace them, as long as this makes the separator smaller or the sides more equal, within the same limit.
+3. Take the axis with the best result, and repeat in both sides.
+
+The factor for quadratic elasticity, as predicted by faer 0.24, compared with AMD and with the multilevel graph method in the Rust library `feral-metis` 0.4:
+
+| Model | Unknowns | AMD | Graph method | Library |
+|---|---|---|---|---|
+| Cube | 73 000 | 1002 MB | 585 MB | 560 MB |
+| Plate, 20:20:1 | 98 000 | 372 MB | 372 MB | 359 MB |
+| Bar, 50:1:1 | 97 000 | 354 MB | 279 MB | 264 MB |
+| Thin ring | 66 000 | 243 MB | 192 MB | 235 MB |
+| Board with a bonded part, unstructured | 99 000 | 431 MB | 357 MB | 329 MB |
+| Pressed module, unstructured | 82 000 | 921 MB | 625 MB | 632 MB |
+| Two blocks, unstructured | 83 000 | 588 MB | 414 MB | 405 MB |
+| Assembly with three parts, unstructured | 67 000 | 432 MB | 322 MB | 308 MB |
+
+For plates and shells one cell thick, both orders are within about 5 % of each other. AMD is better for wires, coils, thin strips and other parts that are only a few cells thick, by up to a factor of about two, and for very small meshes. All these have small factors. If the predicted factor is below 300 MB, the library therefore tries AMD as well and keeps the better order.
+
+Larger problems on an Apple M4 Pro:
 
 | Model | Unknowns | Ordering | Factor | Factorization time |
 |---|---|---|---|---|
-| Cube | 202 000 | AMD | 4.1 GB | 18.5 s |
-| Cube | 202 000 | Coordinate nested dissection | 2.5 GB | 8.8 s |
-| Plate, 8:8:1 | 214 000 | AMD | 2.3 GB | 6.8 s |
-| Plate, 8:8:1 | 214 000 | Coordinate nested dissection | 1.8 GB | 4.2 s |
-| Cube | 971 000 | Coordinate nested dissection | 22 GB (predicted) | not run |
+| Cube | 202 000 | AMD | 4.6 GB | 11.5 s |
+| Cube | 202 000 | Library | 2.3 GB | 4.2 s |
+| Plate, 8:8:1 | 217 000 | Library | 1.5 GB | 2.5 s |
+| Cube | 986 000 | Library | 20.6 GB (predicted) | not run |
 
-These are regular meshes; the advantage on irregular assemblies may differ. The last row shows the limit of direct solvers: from a
+Memory grows faster than the number of unknowns, which is the limit of direct solvers: from a
 few hundred thousand unknowns upwards, an iterative method is needed. The factor size is known before any numerical work,
 so the choice can be based on predicted memory.
 
