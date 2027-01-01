@@ -6,11 +6,11 @@ With the strain-displacement matrix $\mathbf B$ and the elasticity matrix $\math
 [weak form](governing-equations.md#linear-thermo-elasticity) becomes $\mathbf K \mathbf u = \mathbf f$ with
 
 $$ \mathbf K = \int_\Omega \mathbf B^T \mathbf D \mathbf B \,dV, \qquad
-\mathbf f_{th} = \int_\Omega \mathbf B^T \mathbf D\, \boldsymbol\alpha\, (T - T_{ref}) \,dV , $$
+\mathbf f_{th} = \int_\Omega \mathbf B^T \mathbf D\, \boldsymbol\alpha\, (T - T_0) \,dV , $$
 
 plus the usual terms for body force and traction. Orthotropic elasticity and expansion are given in material axes and rotated to global axes.
 
-$\mathbf K$ is integrated with one point in Tet4 and four points in Tet10, which is exact for elements with straight edges. Regions of [nearly incompressible materials](incompressibility.md) can use
+$\mathbf K$ is integrated with one point in Tet4 and four points in Tet10, which is exact for elements with straight edges and constant $\mathbf D$. Regions of [nearly incompressible materials](incompressibility.md) can use
 an element of their own. It and its neighbours are integrated with 14 points, which is not exact but [accurate enough](incompressibility.md#choosing-an-element). A pressure acts along the normal at each integration point of the surface, so that it stays normal
 to curved faces. The load does not follow the deformation.
 
@@ -20,7 +20,7 @@ $$ 1 - \nu_{12}^2 \frac{E_2}{E_1} - \nu_{13}^2 \frac{E_3}{E_1} - \nu_{23}^2 \fra
 
 Constants from different sources can violate this, and are rejected.
 
-$T_{ref}$ is the temperature at which the assembly is free of stress, often that of curing or assembly. It can differ between
+$T_0$ is the temperature at which the assembly is free of stress, often that of curing or assembly. It can differ between
 materials, for example when an adhesive cures at a raised temperature.
 
 ## Interpolation of the thermal strain
@@ -41,6 +41,29 @@ profile, the second overestimated the expansion by 3 %, against 0.06 % for the f
 
 CalculiX offers both, as element types `C3D10` and `C3D10T`. We confirmed the difference by changing only the mid-edge temperatures of a model:
 the displacement changed with `C3D10` and stayed identical with `C3D10T`. Comparisons with `thermo-fem` need `C3D10`.
+
+## Properties that depend on temperature
+
+**Expansion.** Data sheets give two kinds of coefficients, and mixing them up causes significant errors {{#cite tucker2023calculating}}:
+
+- The *secant* or mean coefficient $\alpha(T)$ is the strain between a reference temperature $T_{ref}$, often 20 °C, and $T$, divided by $T - T_{ref}$. `Expansion::table` needs this one, with its $T_{ref}$.
+- The *tangent* or instantaneous coefficient is the derivative $d\varepsilon / dT$ at $T$. Its mean value between $T_{ref}$ and $T$ is the secant coefficient.
+
+The reference temperature belongs to the measurement and has nothing to do with the temperature $T_0$ at which a part of the assembly is free of stress. The strain from $T_0$ is the difference of two strains from $T_{ref}$:
+
+$$ \boldsymbol\varepsilon^{th} = \boldsymbol\alpha(T)\,(T - T_{ref}) - \boldsymbol\alpha(T_0)\,(T_0 - T_{ref}) . $$
+
+For a constant $\boldsymbol\alpha$, $T_{ref}$ cancels. For a bar with a tangent coefficient of 12 · 10⁻⁶ /K at 20 °C that rises by 1.5 · 10⁻⁸ /K for each kelvin, cooled from $T_0$ = 350 K to 250 K, the formula $\alpha(T)\,(T - T_0)$ would be wrong by 3.5 %.
+
+**Elasticity.** A table of isotropic materials is linear in Young's modulus and Poisson's ratio. If any entry is orthotropic or given by its bulk modulus, the components of $\mathbf D$ are linear instead. This keeps every value in between possible,
+because a mean of positive definite matrices is positive definite. Both agree at the entries of the table.
+
+Stress is $\mathbf D(T)\,(\boldsymbol\varepsilon - \boldsymbol\varepsilon^{th})$ with the current temperature, so it does not depend on the order in which loads and temperatures were applied. All properties are taken at each integration point. In Tet4, this is the centroid; in Tet10, a mean temperature of the element would be worse.
+In a bar between walls whose modulus falls from 200 GPa to 80 GPa along its length, the modulus at the mean temperature would make the stress 7 % too large.
+
+The matrix then depends on the temperature, so every load case and every output time takes a factorization of its own. Without such tables, all of them share one.
+
+Each table must cover the temperatures at all nodes and integration points of its region, and that of the expansion also $T_0$. Only an excess of 0.025 % of the absolute temperature, 0.1 K at 400 K, counts as inside. Otherwise the load case is an error.
 
 ## Supports
 

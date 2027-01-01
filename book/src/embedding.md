@@ -29,7 +29,7 @@ Conduction comes first, and its result is a load of the elastic problem.
 ```
 
 `new` checks the model, assembles the matrix and factorizes it, which takes most of the time. `solve` then takes little time, so keep the problem object
-for further load cases. With [radiation](heat-conduction.md), every load case needs factorizations of its own.
+for further load cases. With [radiation](heat-conduction.md) or a conductivity or elasticity that depends on temperature, `solve` factorizes for every load case.
 
 Values of loads can also depend on position or time, see `Value` in the documentation of the library.
 

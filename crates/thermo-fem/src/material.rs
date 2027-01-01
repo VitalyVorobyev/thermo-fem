@@ -31,16 +31,28 @@ pub struct HeatCapacity {
     values: Table<1, 1>,
 }
 
-/// Elasticity tensor in global coordinates, in Pa.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Elasticity tensor in global coordinates, in Pa, which can depend on the temperature.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Elasticity {
-    matrix: [[f64; 6]; 6],
+    constants: ElasticConstants,
 }
 
-/// Thermal expansion tensor in global coordinates, in 1/K. The coefficients are secant values from the stress-free temperature.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// What is linear between the temperatures of a table.
+#[derive(Debug, Clone, PartialEq)]
+enum ElasticConstants {
+    /// Young's modulus in Pa and Poisson's ratio.
+    Isotropic(Table<1, 2>),
+    /// The matrix in Pa. Between two positive definite matrices, all are positive definite.
+    Matrix(Table<6, 6>),
+}
+
+/// Thermal expansion tensor in global coordinates, in 1/K, which can depend on the temperature. The coefficients are secant values: a strain divided by the change of the
+/// temperature that causes it.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Expansion {
-    tensor: [[f64; 3]; 3],
+    tensors: Table<3, 3>,
+    /// Temperature in K from which the coefficients of a table count. Without a table, it does not matter.
+    reference: f64,
 }
 
 /// Engineering constants along the material axes 1, 2 and 3.
@@ -85,6 +97,9 @@ pub enum MaterialError {
     /// The temperatures of a table are not usable.
     #[error("a table needs at least two absolute temperatures in K, in ascending order")]
     Temperatures,
+    /// The reference temperature of an expansion table is not usable.
+    #[error("the reference temperature of an expansion table must be positive and finite, not {0} K")]
+    ReferenceTemperature(f64),
     /// A value in a table is a table itself.
     #[error("the values of a table must not depend on the temperature themselves")]
     NestedTable,
@@ -235,9 +250,48 @@ impl Elasticity {
         if !(poisson > -1.0 && poisson < 0.5) {
             return Err(MaterialError::Unstable("Poisson's ratio is not between -1 and 0.5"));
         }
-        let shear = young / (2.0 * (1.0 + poisson));
-        let lame = 2.0 * shear * poisson / (1.0 - 2.0 * poisson);
-        Ok(Self::from_lame(shear, lame))
+        Ok(Self { constants: ElasticConstants::Isotropic(Table::constant([[young, poisson]])) })
+    }
+
+    /// Elasticities at ascending absolute temperatures in K.
+    ///
+    /// If all of them come from [`isotropic`](Self::isotropic), Young's modulus and Poisson's ratio are linear in between, otherwise the components of the matrix. The
+    /// table must cover all temperatures that occur: a load case outside it is an error.
+    ///
+    /// ```
+    /// use thermo_fem::material::Elasticity;
+    ///
+    /// let steel = Elasticity::table([
+    ///     (300.0, Elasticity::isotropic(200e9, 0.28)?),
+    ///     (500.0, Elasticity::isotropic(180e9, 0.30)?),
+    /// ])?;
+    /// // The shear modulus is E / (2 (1 + ν)).
+    /// let shear = |temperature| steel.matrix(temperature).map(|matrix| matrix[5][5]);
+    /// assert!(shear(400.0).is_some_and(|shear| (shear / (190e9 / 2.58) - 1.0).abs() < 1e-12));
+    /// assert_eq!(shear(600.0), None);
+    /// # Ok::<_, thermo_fem::material::MaterialError>(())
+    /// ```
+    ///
+    /// # Errors
+    /// If there are fewer than two temperatures, they do not ascend, or an elasticity depends on the temperature itself.
+    pub fn table(points: impl IntoIterator<Item = (f64, Self)>) -> Result<Self, MaterialError> {
+        let points: Vec<_> = points.into_iter().collect();
+        let isotropic = |(temperature, elasticity): &(f64, Self)| match &elasticity.constants {
+            ElasticConstants::Isotropic(table) => Some((*temperature, table.clone())),
+            ElasticConstants::Matrix(_) => None,
+        };
+        let constants = match points.iter().map(isotropic).collect::<Option<Vec<_>>>() {
+            Some(points) => ElasticConstants::Isotropic(Table::join(points)?),
+            None => {
+                let constant = |(temperature, elasticity): (f64, Self)| {
+                    let matrix = elasticity.as_constant().ok_or(MaterialError::NestedTable)?;
+                    Ok((temperature, Table::constant(matrix)))
+                };
+                let points = points.into_iter().map(constant).collect::<Result<Vec<_>, MaterialError>>()?;
+                ElasticConstants::Matrix(Table::join(points)?)
+            }
+        };
+        Ok(Self { constants })
     }
 
     /// Isotropic material with Young's modulus `E` and bulk modulus `K` in Pa, which must be above `E / 9`. For a material that hardly changes its volume, a rounded
@@ -253,16 +307,11 @@ impl Elasticity {
         }
         // 1/G = 3/E - 1/(3 K).
         let shear = 1.0 / (3.0 / young - 1.0 / (3.0 * bulk));
-        Ok(Self::from_lame(shear, bulk - 2.0 / 3.0 * shear))
+        Ok(Self::from_matrix(lame_matrix(shear, bulk - 2.0 / 3.0 * shear)))
     }
 
-    fn from_lame(shear: f64, lame: f64) -> Self {
-        let entry = |i: usize, j: usize| match (i < 3, j < 3) {
-            (true, true) => lame + if i == j { 2.0 * shear } else { 0.0 },
-            (false, false) if i == j => shear,
-            _ => 0.0,
-        };
-        Self { matrix: std::array::from_fn(|i| std::array::from_fn(|j| entry(i, j))) }
+    fn from_matrix(matrix: [[f64; 6]; 6]) -> Self {
+        Self { constants: ElasticConstants::Matrix(Table::constant(matrix)) }
     }
 
     /// Orthotropic material with its axes in the given directions.
@@ -315,13 +364,55 @@ impl Elasticity {
                 (matrix[i][j], matrix[j][i]) = (sum, sum);
             }
         }
-        Ok(Self { matrix })
+        Ok(Self::from_matrix(matrix))
     }
 
-    /// The symmetric matrix `D` in `σ = D ε` in global coordinates, in Voigt order xx, yy, zz, yz, xz, xy with engineering shear strain.
-    pub fn matrix(&self) -> [[f64; 6]; 6] {
-        self.matrix
+    /// The symmetric matrix `D` in `σ = D ε` in global coordinates, in Voigt order xx, yy, zz, yz, xz, xy with engineering shear strain, at an absolute
+    /// temperature in K, or nothing outside the table. Without a table, the temperature does not matter.
+    pub fn matrix(&self, temperature: f64) -> Option<[[f64; 6]; 6]> {
+        self.covers(temperature).then(|| self.at(temperature))
     }
+
+    /// Like [`matrix`](Self::matrix), but beyond the ends of a table, the value stays the same.
+    pub(crate) fn at(&self, temperature: f64) -> [[f64; 6]; 6] {
+        match &self.constants {
+            ElasticConstants::Isotropic(table) => {
+                let ([[young, poisson]], _) = table.at(temperature);
+                let shear = young / (2.0 * (1.0 + poisson));
+                lame_matrix(shear, 2.0 * shear * poisson / (1.0 - 2.0 * poisson))
+            }
+            ElasticConstants::Matrix(table) => table.at(temperature).0,
+        }
+    }
+
+    /// The matrix, if it is the same at all temperatures.
+    pub(crate) fn as_constant(&self) -> Option<[[f64; 6]; 6]> {
+        self.range().is_none().then(|| self.at(0.0))
+    }
+
+    pub(crate) fn range(&self) -> Option<[f64; 2]> {
+        match &self.constants {
+            ElasticConstants::Isotropic(table) => table.range(),
+            ElasticConstants::Matrix(table) => table.range(),
+        }
+    }
+
+    pub(crate) fn covers(&self, temperature: f64) -> bool {
+        match &self.constants {
+            ElasticConstants::Isotropic(table) => table.covers(temperature),
+            ElasticConstants::Matrix(table) => table.covers(temperature),
+        }
+    }
+}
+
+/// Matrix of an isotropic material from its shear modulus and Lamé's first parameter in Pa.
+fn lame_matrix(shear: f64, lame: f64) -> [[f64; 6]; 6] {
+    let entry = |i: usize, j: usize| match (i < 3, j < 3) {
+        (true, true) => lame + if i == j { 2.0 * shear } else { 0.0 },
+        (false, false) if i == j => shear,
+        _ => 0.0,
+    };
+    std::array::from_fn(|i| std::array::from_fn(|j| entry(i, j)))
 }
 
 impl Expansion {
@@ -341,12 +432,50 @@ impl Expansion {
         if let Some(&value) = values.iter().find(|v| !v.is_finite()) {
             return Err(MaterialError::NotFinite { property: "thermal expansion", value });
         }
-        Ok(Self { tensor: orientation.rotate(values) })
+        Ok(Self { tensors: Table::constant(orientation.rotate(values)), reference: 0.0 })
     }
 
-    /// The symmetric tensor in global coordinates.
-    pub fn tensor(&self) -> [[f64; 3]; 3] {
-        self.tensor
+    /// Coefficients at ascending absolute temperatures in K, linear in between.
+    ///
+    /// They are secant values from the temperature `reference` in K, as most data sheets give them, often from 293.15 K: a free body that is heated from there to `T` has the
+    /// strain `α(T) (T - reference)`. This is not the temperature at which a region is [free of stress](crate::elastic::ElasticModel::stress_free_temperatures). From that one, `T₀`, the strain is
+    /// `α(T) (T - reference) - α(T₀) (T₀ - reference)`. Coefficients that are valid at a single temperature, `dε/dT`, must be converted first.
+    ///
+    /// The table must cover the stress-free temperature and all others that occur, but not the reference temperature: a load case outside it is an error.
+    ///
+    /// # Errors
+    /// If the reference temperature is not positive and finite, there are fewer than two temperatures, they do not ascend, or an expansion depends on the temperature itself.
+    pub fn table(
+        reference: f64,
+        points: impl IntoIterator<Item = (f64, Self)>,
+    ) -> Result<Self, MaterialError> {
+        if !(reference > 0.0 && reference.is_finite()) {
+            return Err(MaterialError::ReferenceTemperature(reference));
+        }
+        let points = points.into_iter().map(|(temperature, expansion)| (temperature, expansion.tensors));
+        Ok(Self { tensors: Table::join(points)?, reference })
+    }
+
+    /// The symmetric tensor of the secant coefficients in global coordinates at an absolute temperature in K, or nothing outside the table. Without a table, the temperature does not matter.
+    pub fn tensor(&self, temperature: f64) -> Option<[[f64; 3]; 3]> {
+        self.tensors.covers(temperature).then(|| self.tensors.at(temperature).0)
+    }
+
+    pub(crate) fn tensors(&self) -> &Table<3, 3> {
+        &self.tensors
+    }
+
+    /// Strain of a free body that is `warmer` by this many kelvins than at the temperature `start`, where it is zero.
+    pub(crate) fn strain(&self, start: f64, warmer: f64) -> [[f64; 3]; 3] {
+        let (now, _) = self.tensors.at(start + warmer);
+        if self.tensors.as_constant().is_some() {
+            return now.map(|row| row.map(|a| a * warmer));
+        }
+        // `α(T) (T - T_ref) - α(T₀) (T₀ - T_ref)` without the difference of two large numbers.
+        let (before, _) = self.tensors.at(start);
+        let entry =
+            |i: usize, j: usize| now[i][j] * warmer + (now[i][j] - before[i][j]) * (start - self.reference);
+        std::array::from_fn(|i| std::array::from_fn(|j| entry(i, j)))
     }
 }
 

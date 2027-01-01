@@ -1,6 +1,8 @@
 //! Conductivity and expansion tensors against values computed in exact rational arithmetic.
 
-use thermo_fem::material::{Conductivity, Expansion, MaterialError, Orientation};
+use thermo_fem::material::{
+    Conductivity, Elasticity, EngineeringConstants, Expansion, MaterialError, Orientation,
+};
 
 type Matrix = [[f64; 3]; 3];
 
@@ -92,8 +94,9 @@ fn unusable_conductivities_are_rejected() {
 fn expansion_may_be_zero_or_negative() {
     const VALUES: [f64; 3] = [10e-6, -2e-6, 0.0];
     let assert_expansion = |found: Expansion, expected: Matrix| {
+        let found = found.tensor(300.0).expect("constant");
         for (i, j) in (0..9).map(|k| (k / 3, k % 3)) {
-            let (found, expected) = (found.tensor()[i][j], expected[i][j]);
+            let (found, expected) = (found[i][j], expected[i][j]);
             assert!(
                 (found - expected).abs() <= 1e-12 * 10e-6,
                 "entry {i}, {j}: {found} instead of {expected}"
@@ -102,7 +105,7 @@ fn expansion_may_be_zero_or_negative() {
     };
     for value in [23e-6, 0.0, -1.5e-6] {
         let isotropic = Expansion::isotropic(value).expect("finite");
-        assert_eq!(isotropic.tensor(), diagonal([value; 3]));
+        assert_eq!(isotropic.tensor(300.0), Some(diagonal([value; 3])));
     }
     let global = Expansion::orthotropic(VALUES, &Orientation::GLOBAL).expect("finite");
     assert_expansion(global, diagonal(VALUES));
@@ -165,5 +168,59 @@ fn only_rotations_are_accepted() {
     }
     for (name, matrix) in invalid {
         assert_eq!(Orientation::from_matrix(matrix), Err(MaterialError::NotARotation), "{name}: {matrix:?}");
+    }
+}
+
+/// E and ν are linear between isotropic entries, and the components of the matrix between others. Half of the way from 200 to 180 GPa and from 0.28 to 0.32, the shear modulus
+/// is 190 / 2.6 = 73.0769 GPa for the former. The mean of both shear moduli, 200 / 2.56 and 180 / 2.64, is 73.1534 GPa.
+#[test]
+fn elasticity_tables_interpolate_constants_or_components() {
+    let isotropic = |young, poisson| Elasticity::isotropic(young, poisson).expect("valid");
+    let equal = |young: f64, poisson: f64| {
+        let shear = [young / (2.0 * (1.0 + poisson)); 3];
+        let constants = EngineeringConstants { young: [young; 3], poisson: [poisson; 3], shear };
+        Elasticity::orthotropic(&constants, &Orientation::GLOBAL).expect("valid")
+    };
+    let of_constants = Elasticity::table([(200.0, isotropic(200e9, 0.28)), (300.0, isotropic(180e9, 0.32))])
+        .expect("ascending");
+    let of_components =
+        Elasticity::table([(200.0, isotropic(200e9, 0.28)), (300.0, equal(180e9, 0.32))]).expect("ascending");
+    for (table, shear) in
+        [(&of_constants, 190e9 / 2.6), (&of_components, 0.5 * (200e9 / 2.56 + 180e9 / 2.64))]
+    {
+        let found = table.matrix(250.0).expect("inside")[3][3];
+        assert!((found / shear - 1.0).abs() < 1e-12, "{found} instead of {shear} Pa");
+        assert_eq!(table.matrix(199.0), None);
+        assert_eq!(table.matrix(301.0), None);
+    }
+}
+
+#[test]
+fn unusable_tables_are_rejected() {
+    let elasticity = Elasticity::isotropic(200e9, 0.3).expect("valid");
+    let expansion = Expansion::isotropic(1e-5).expect("finite");
+    for temperatures in
+        [&[][..], &[300.0], &[300.0, 300.0], &[300.0, 200.0], &[0.0, 300.0], &[200.0, f64::NAN]]
+    {
+        let table = Elasticity::table(temperatures.iter().map(|&t| (t, elasticity.clone())));
+        assert_eq!(table, Err(MaterialError::Temperatures), "{temperatures:?}");
+        let table = Expansion::table(293.15, temperatures.iter().map(|&t| (t, expansion.clone())));
+        assert_eq!(table, Err(MaterialError::Temperatures), "{temperatures:?}");
+    }
+    let inner = Elasticity::table([(200.0, elasticity.clone()), (300.0, elasticity.clone())]).expect("valid");
+    let soft = Elasticity::from_bulk_modulus(1e6, 1e9).expect("valid");
+    for other in [elasticity, soft] {
+        assert_eq!(
+            Elasticity::table([(200.0, inner.clone()), (300.0, other)]),
+            Err(MaterialError::NestedTable)
+        );
+    }
+    let table =
+        |reference| Expansion::table(reference, [(200.0, expansion.clone()), (300.0, expansion.clone())]);
+    let inner = table(293.15).expect("valid");
+    let nested = Expansion::table(293.15, [(200.0, inner), (300.0, expansion.clone())]);
+    assert_eq!(nested, Err(MaterialError::NestedTable));
+    for reference in [0.0, -20.0, f64::INFINITY] {
+        assert_eq!(table(reference), Err(MaterialError::ReferenceTemperature(reference)));
     }
 }

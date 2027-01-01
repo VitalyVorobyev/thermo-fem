@@ -40,10 +40,10 @@ $$
 \nabla \cdot \boldsymbol\sigma + \mathbf b = 0, \qquad
 \boldsymbol\sigma = \mathbf C : (\boldsymbol\varepsilon - \boldsymbol\varepsilon^{th}), \qquad
 \boldsymbol\varepsilon = \tfrac12 (\nabla \mathbf u + \nabla \mathbf u^T), \qquad
-\boldsymbol\varepsilon^{th} = \boldsymbol\alpha\,(T - T_{ref}) .
+\boldsymbol\varepsilon^{th} = \boldsymbol\alpha\,(T - T_0) .
 $$
 
-$T_{ref}$ is the temperature at which the assembled part is free of stress. The weak form is: find $\mathbf u$ such
+$T_0$ is the temperature at which the assembled part is free of stress. With $\boldsymbol\alpha$ as a table over temperature, the strain has [two terms](thermo-elasticity.md#properties-that-depend-on-temperature). The weak form is: find $\mathbf u$ such
 that for all admissible $\mathbf v$
 
 $$

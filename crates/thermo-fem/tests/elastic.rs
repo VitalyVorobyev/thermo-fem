@@ -134,7 +134,7 @@ fn isotropic_elasticity_has_the_lame_constants() {
                 _ => 0.0,
             })
         });
-        let found = Elasticity::isotropic(young, poisson).expect("valid").matrix();
+        let found = Elasticity::isotropic(young, poisson).expect("valid").matrix(300.0).expect("constant");
         assert_matrix(found, expected, &format!("E = {young:e}, ν = {poisson}"));
     }
 }
@@ -184,7 +184,10 @@ fn turn(r: Tensor, t: Tensor) -> Tensor {
 fn orthotropic_elasticity_follows_the_engineering_constants() {
     const IDENTITY: Tensor = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for (r, orientation) in [(IDENTITY, Orientation::GLOBAL), (rotation(), turned())] {
-        let matrix = Elasticity::orthotropic(&CONSTANTS, &orientation).expect("valid").matrix();
+        let matrix = Elasticity::orthotropic(&CONSTANTS, &orientation)
+            .expect("valid")
+            .matrix(300.0)
+            .expect("constant");
         for (test, (stress, strain)) in material_tests().into_iter().enumerate() {
             let (stress, strain) = (turn(r, stress), turn(r, strain));
             let strain = std::array::from_fn(|k| {
@@ -202,7 +205,8 @@ fn orthotropic_elasticity_follows_the_engineering_constants() {
         let transposed = std::array::from_fn(|i| std::array::from_fn(|j| matrix[j][i]));
         assert_matrix(matrix, transposed, "symmetry");
     }
-    let matrix = Elasticity::orthotropic(&CONSTANTS, &turned()).expect("valid").matrix();
+    let matrix =
+        Elasticity::orthotropic(&CONSTANTS, &turned()).expect("valid").matrix(300.0).expect("constant");
     assert_matrix(matrix, TURNED.map(|row| row.map(|v| 1e9 * v)), "turned");
 }
 
@@ -215,9 +219,12 @@ fn isotropic_constants_make_orthotropic_elasticity_isotropic() {
             poisson: [poisson; 3],
             shear: [0.5 * young / (1.0 + poisson); 3],
         };
-        let expected = Elasticity::isotropic(young, poisson).expect("valid").matrix();
+        let expected = Elasticity::isotropic(young, poisson).expect("valid").matrix(300.0).expect("constant");
         for orientation in [Orientation::GLOBAL, turned()] {
-            let found = Elasticity::orthotropic(&constants, &orientation).expect("valid").matrix();
+            let found = Elasticity::orthotropic(&constants, &orientation)
+                .expect("valid")
+                .matrix(300.0)
+                .expect("constant");
             assert_matrix(found, expected, &format!("ν = {poisson}, {orientation:?}"));
         }
     }
@@ -265,7 +272,8 @@ fn bulk_modulus_and_youngs_modulus_give_the_lame_constants() {
         nearly(1e12),
     ];
     for (young, bulk, lambda, mu) in cases {
-        let found = Elasticity::from_bulk_modulus(young, bulk).expect("valid").matrix();
+        let found =
+            Elasticity::from_bulk_modulus(young, bulk).expect("valid").matrix(300.0).expect("constant");
         for (i, row) in found.into_iter().enumerate() {
             for (j, found) in row.into_iter().enumerate() {
                 let (expected, scale) = match (i < 3, j < 3) {
@@ -281,9 +289,9 @@ fn bulk_modulus_and_youngs_modulus_give_the_lame_constants() {
             }
         }
     }
-    let by_poisson = Elasticity::isotropic(78e9, 0.3).expect("valid").matrix();
+    let by_poisson = Elasticity::isotropic(78e9, 0.3).expect("valid").matrix(300.0).expect("constant");
     assert_matrix(
-        Elasticity::from_bulk_modulus(78e9, 65e9).expect("valid").matrix(),
+        Elasticity::from_bulk_modulus(78e9, 65e9).expect("valid").matrix(300.0).expect("constant"),
         by_poisson,
         "both ways",
     );
