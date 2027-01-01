@@ -79,7 +79,7 @@ displacement continuity.
       deflection, which includes end effects); with suppressed lateral strain, larger by the factor 1 + ν. *Both within 1e-6*
 - [x] Hollow cylinder with radial conduction, solved end to end: hoop stress against the exact solution. *0.27 % of `E α ΔT`; orders 2.94 in displacement, 1.90 in stress*
 - [x] NAFEMS LE10 (−5.38 MPa, within 3 %) and LE11 (−105 MPa, within 2 %). *−5.37 and −105.5 MPa*
-- [ ] Orthotropic board and a housing-like part: CalculiX parity 1e-4
+- [x] Orthotropic board and a housing-like part: CalculiX parity 1e-4. *`bonded_board`: T within 1.1e-5 of the range, u within 1.6e-7 of its maximum*
 - [x] Each missing support is reported as the right free motion. *3-2-1 supports with each one removed, hinges, guides, screws, parts joined at an edge; directions within 1e-9*
 - [x] Area weights sum to the surface area; the rigid motion fitted to a warped face differs by less
       than 1 % between a uniform and a graded mesh. *Sum within 1e-12; translation 0.05 %, rotation 0.32 %; 31 % and 22 % if all nodes count the same*

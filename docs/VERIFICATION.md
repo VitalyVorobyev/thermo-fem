@@ -45,6 +45,16 @@ CalculiX facts that affect comparisons:
 - `*NODE OUTPUT` and `*ELEMENT OUTPUT` are binary single precision; the `FILE` variants are 6-digit ASCII, and one of
   them switches the whole file.
 - `C3D10` uses the quadratic temperature for thermal strain, as we do. `C3D10T` ignores mid-edge temperatures: do not use it.
+- `*EXPANSION` gives the strain `α(T) (T − ZERO) − α(T0) (T0 − ZERO)` with the initial temperature T0. For a constant α this is `α (T − T0)`, whatever `ZERO`
+  is. Initial temperatures belong to nodes, so bonded parts cannot differ in them. For a stress-free temperature per material, `bonded_board` starts at 100 K with
+  α = 0 there and a constant α from 200 K on; `ZERO` is then the stress-free temperature. All results must stay above 200 K.
+- After a step with displacements, `*FILM`, `*RADIATE` and surface `*DFLUX` are integrated over the displaced faces, also in linear analyses. This was found by
+  experiment: as the second step of one run, the second case of `bonded_board` had temperatures wrong by 6.8e-4 of the range, in proportion to the
+  displacement. Load cases with displacements need separate runs (`@RUN` in `job.inp`).
+- There is no traction on solid faces. `@TRACTION` in `job.inp` writes the equivalent nodal forces: on flat triangles with straight edges, a third of the force on each
+  mid-edge node and none on the corners. A volume force is a `GRAV` load divided by the density; several on one element add up if their directions differ.
+- In `bonded_board`, the 3 points per face of `*FILM` make 1.07e-5 of the temperature range. Displacement agrees to 1.6e-7. Displacement exceeds the tolerance if any
+  modulus or expansion coefficient is wrong by 1 %, but not for ν13 and ν23, whose influence stays just below.
 - `*FILM` on C3D10 is integrated with 3 points per face, exact for the total heat flow but not for the film matrix. An exact
   rule gives slightly different temperatures: 2.2e-5 in the parity norm for `two_material_block`, 0.8e-5 with elements of 4 mm instead of 6 mm.
   With the 3-point rule in our code, 2.0e-7 remains. Stronger films (25 and 80 instead of 12 and 40 W/(m² K)) raise it to 6.5e-5, too close to the

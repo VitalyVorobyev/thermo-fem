@@ -51,6 +51,40 @@
 //! source = { board = [[0.0, 0.0], [30.0, 6e5], [300.0, 6e5], [300.0, 0.0]] }
 //! ```
 //!
+//! With supports, the problem also has a deformation, in a transient problem at every output time:
+//!
+//! ```toml
+//! stress_free = "20 °C"           # before the first section; regions can have their own
+//!
+//! [materials.aluminium]
+//! conductivity = 167.0
+//! young = 70e9                    # Pa
+//! poisson = 0.33
+//! expansion = 23e-6               # 1/K
+//! density = 2700.0                # kg/m³, only needed for gravity
+//!
+//! [materials.board]
+//! conductivity = [20.0, 5.0, 0.4]
+//! young = [22e9, 19e9, 9e9]       # E1, E2, E3
+//! poisson = { 12 = 0.15, 13 = 0.4, 23 = 0.38 } # ν_ij is the contraction along j under stress along i
+//! shear = { 12 = 4e9, 13 = 2.5e9, 23 = 2.2e9 }
+//! expansion = [14e-6, 17e-6, 45e-6]
+//!
+//! [supports]                      # surfaces and node sets, the same for all cases
+//! base = "fixed"
+//! side = [[1.0, 0.0, 0.0]]        # held only along these directions
+//!
+//! [cases.operation]
+//! displacement = { base = [0.0, 0.0, 1e-6] } # m, of supports; others stay at zero
+//! pressure = { cover = 1e5 }      # Pa, pushes on the body
+//! traction = { side = [0.0, 1e4, 0.0] } # Pa
+//! force = { tip = [0.0, 0.0, -1.0] } # N on every node of a node set
+//! body_force = { board = [0.0, 0.0, -1e3] } # N/m³
+//! gravity = [0.0, 0.0, -9.81]     # m/s²
+//! ```
+//!
+//! If no material has a conductivity, there is no temperature, only the deformation by mechanical loads.
+//!
 //! Every case prescribes temperatures for the same names, because all cases share one matrix. Every region,
 //! surface and node set of the mesh is used or listed in `unused`, so that a misspelt name or a forgotten condition
 //! cannot go unnoticed; surfaces without a condition are insulated.
@@ -59,9 +93,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use thermo_fem::elastic::ElasticModel;
 use thermo_fem::material::{Conductivity, Orientation};
 use thermo_fem::mesh::{Facet, Mesh};
 use thermo_fem::thermal::{ConductionModel, ThermalLoads, Value};
+
+use crate::mechanical::{
+    MechanicalLoads, Pairs, PoissonRatios, SupportEntry, elastic_model, mechanical_loads,
+};
 
 /// Content of a problem file.
 #[derive(Debug, Clone)]
@@ -70,8 +109,11 @@ pub struct Problem {
     pub mesh: PathBuf,
     /// Names in the mesh that are deliberately not used.
     pub unused: Vec<String>,
-    /// Conductivities, film coefficients, emissivities, conductances and prescribed names.
+    /// Conductivities, film coefficients, emissivities, conductances and prescribed names. Empty if the problem is purely
+    /// [mechanical](Self::has_temperature).
     pub model: ConductionModel,
+    /// Elasticities, expansions, stress-free temperatures, densities and supports, None for a purely thermal problem.
+    pub elastic: Option<ElasticModel>,
     /// Load cases by name, in alphabetical order. There is at least one.
     pub cases: Vec<(String, LoadCase)>,
     /// Time axis and heat capacities of a transient problem, None for a steady one.
@@ -91,6 +133,8 @@ pub struct LoadCase {
     pub fluxes: BTreeMap<String, Course>,
     /// Heat sources in W/m³.
     pub sources: BTreeMap<String, Course>,
+    /// Mechanical loads.
+    pub mechanical: MechanicalLoads,
 }
 
 /// Course of a load in time.
@@ -201,14 +245,16 @@ struct Version {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct File {
+pub(crate) struct File {
     #[serde(rename = "format")]
     _format: i64,
     mesh: PathBuf,
     #[serde(default)]
     unused: Vec<String>,
-    materials: BTreeMap<String, Material>,
-    regions: BTreeMap<String, RegionEntry>,
+    pub stress_free: Option<Temperature>,
+    pub materials: BTreeMap<String, Material>,
+    pub regions: BTreeMap<String, RegionEntry>,
+    pub supports: Option<BTreeMap<String, SupportEntry>>,
     #[serde(default)]
     convection: BTreeMap<String, f64>,
     #[serde(default)]
@@ -229,30 +275,35 @@ struct TransientEntry {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Material {
-    conductivity: PrincipalValues,
-    density: Option<f64>,
+pub(crate) struct Material {
+    conductivity: Option<PrincipalValues>,
+    pub density: Option<f64>,
     specific_heat: Option<f64>,
+    pub young: Option<PrincipalValues>,
+    pub poisson: Option<PoissonRatios>,
+    pub shear: Option<Pairs>,
+    pub expansion: Option<PrincipalValues>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged, expecting = "expected a number or a list of three numbers")]
-enum PrincipalValues {
+pub(crate) enum PrincipalValues {
     Isotropic(f64),
     Orthotropic([f64; 3]),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RegionEntry {
-    material: String,
+pub(crate) struct RegionEntry {
+    pub material: String,
     /// Not an array, because the TOML reader would drop surplus entries without an error.
     axes: Option<Vec<Vec<f64>>>,
+    pub stress_free: Option<Temperature>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Case {
+pub(crate) struct Case {
     #[serde(default)]
     temperature: BTreeMap<String, TemperatureCourse>,
     #[serde(default)]
@@ -263,11 +314,22 @@ struct Case {
     flux: BTreeMap<String, NumberCourse>,
     #[serde(default)]
     source: BTreeMap<String, NumberCourse>,
+    #[serde(default)]
+    pub displacement: BTreeMap<String, Vec<f64>>,
+    #[serde(default)]
+    pub pressure: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub traction: BTreeMap<String, Vec<f64>>,
+    #[serde(default)]
+    pub force: BTreeMap<String, Vec<f64>>,
+    #[serde(default)]
+    pub body_force: BTreeMap<String, Vec<f64>>,
+    pub gravity: Option<Vec<f64>>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged, expecting = "expected a number in K or a text such as \"20 °C\"")]
-enum Temperature {
+pub(crate) enum Temperature {
     Kelvin(f64),
     WithUnit(String),
 }
@@ -313,13 +375,16 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
     }
     let file: File = toml::from_str(text).map_err(syntax)?;
 
+    let has_temperature = has_temperature(&file)?;
     let mut model = ConductionModel::default();
     for (name, region) in &file.regions {
         let Some(material) = file.materials.get(&region.material) else {
             let problem = format!("there is no material `{}`", region.material);
             return Err(invalid(format!("regions.{name}.material"), problem));
         };
-        model.conductivities.insert(name.clone(), conductivity(name, region, material)?);
+        if let Some(conductivity) = conductivity(name, region, material)? {
+            model.conductivities.insert(name.clone(), conductivity);
+        }
     }
     if let Some(name) = file.materials.keys().find(|name| file.regions.values().all(|r| r.material != **name))
     {
@@ -360,6 +425,7 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
         }
     }
     model.conductances = file.conductance.clone();
+    let elastic = elastic_model(&file, has_temperature)?;
 
     let Some((first_name, first)) = file.cases.first_key_value() else {
         return Err(invalid("cases", "there is no load case"));
@@ -414,45 +480,82 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
             surroundings: courses(&format!("{at}.surroundings"), &case.surroundings, is_steady)?,
             fluxes: courses(&format!("{at}.flux"), &case.flux, is_steady)?,
             sources: courses(&format!("{at}.source"), &case.source, is_steady)?,
+            mechanical: mechanical_loads(&at, case, &file, elastic.as_ref())?,
         };
         cases.push((name.clone(), case));
     }
     let transient = file.transient.as_ref().map(|entry| transient(entry, &file)).transpose()?;
 
-    let problem = Problem { mesh: file.mesh, unused: file.unused, model, cases, transient };
-    let used = problem.used_groups();
-    if let Some(name) = problem.unused.iter().find(|name| used.contains_key(name.as_str())) {
-        return Err(invalid("unused", format!("`{name}` is used in {}", used[name.as_str()])));
+    let problem = Problem { mesh: file.mesh, unused: file.unused, model, elastic, cases, transient };
+    if let Some(used) = problem.uses().iter().find(|used| problem.unused.iter().any(|name| name == used.name))
+    {
+        return Err(invalid("unused", format!("`{}` is used in {}", used.name, used.at)));
     }
     Ok(problem)
 }
 
+/// Role of a surface or node set.
+struct Use<'a> {
+    name: &'a str,
+    /// Keys in the file that give the role.
+    at: String,
+    kind: Kind,
+}
+
+/// Groups that can have a role.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Surface,
+    NodeSet,
+    Any,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Surface => "surface",
+            Self::NodeSet => "node set",
+            Self::Any => "surface or node set",
+        }
+    }
+}
+
 impl Problem {
+    /// Whether heat conduction is part of the problem. If not, it is purely mechanical.
+    pub fn has_temperature(&self) -> bool {
+        !self.model.conductivities.is_empty()
+    }
+
     /// Checks that the names in the problem and in the mesh are the same, except for those in
     /// [`unused`](Self::unused).
     pub fn check_names(&self, mesh: &Mesh) -> Result<(), ProblemError> {
-        let unknown =
-            |at: &str, kind, name: &str| ProblemError::UnknownName { at: at.into(), kind, name: name.into() };
-        if let Some(name) = self.model.conductivities.keys().find(|name| mesh.region(name).is_none()) {
-            return Err(unknown("regions", "region", name));
+        let elastic = self.elastic.iter().flat_map(|model| model.elasticities.keys());
+        let regions: BTreeSet<&String> = self.model.conductivities.keys().chain(elastic).collect();
+        if let Some(name) = regions.iter().find(|name| mesh.region(name).is_none()) {
+            let name = (*name).clone();
+            return Err(ProblemError::UnknownName { at: "regions".into(), kind: "region", name });
         }
-        if let Some(region) =
-            mesh.regions().iter().find(|r| !self.model.conductivities.contains_key(r.name()))
-        {
+        if let Some(region) = mesh.regions().iter().find(|r| !regions.iter().any(|name| *name == r.name())) {
             let problem = format!("the region `{}` of the mesh has no material", region.name());
             return Err(invalid("regions", problem));
         }
-        let used = self.used_groups();
-        let unused = self.unused.iter().map(|name| (name.as_str(), "unused".to_owned()));
-        for (name, at) in used.clone().into_iter().chain(unused) {
-            // Only temperatures can be prescribed on a node set.
-            let surface_only = !(at == "unused" || at.ends_with(".temperature"));
-            if mesh.surface(name).is_none() && (surface_only || mesh.node_set(name).is_none()) {
-                let kind = if surface_only { "surface" } else { "surface or node set" };
-                return Err(unknown(&at, kind, name));
+        let uses = self.uses();
+        let unused = |name| Use { name, at: "unused".into(), kind: Kind::Any };
+        for Use { name, at, kind } in
+            uses.iter().chain(&self.unused.iter().map(|n| unused(n)).collect::<Vec<_>>())
+        {
+            let (is_surface, is_node_set) = (mesh.surface(name).is_some(), mesh.node_set(name).is_some());
+            let is_known = match kind {
+                Kind::Surface => is_surface,
+                Kind::NodeSet => is_node_set,
+                Kind::Any => is_surface || is_node_set,
+            };
+            if !is_known {
+                let (at, name) = (at.clone(), (*name).to_owned());
+                return Err(ProblemError::UnknownName { at, kind: kind.name(), name });
             }
-            if at != "unused" && mesh.surface(name).is_some() && mesh.node_set(name).is_some() {
-                return Err(ProblemError::AmbiguousName { at, name: name.into() });
+            if at != "unused" && is_surface && is_node_set {
+                return Err(ProblemError::AmbiguousName { at: at.clone(), name: (*name).to_owned() });
             }
         }
         let regions = mesh.element_regions();
@@ -466,8 +569,9 @@ impl Problem {
                 return Err(invalid(format!("conductance.{name}"), problem));
             }
         }
-        let is_free =
-            |name: &str| !used.contains_key(name) && !self.unused.iter().any(|unused| unused == name);
+        let is_free = |name: &str| {
+            !uses.iter().any(|used| used.name == name) && !self.unused.iter().any(|unused| unused == name)
+        };
         let surfaces = mesh.surfaces().iter().map(|surface| ("surface", surface.name()));
         let node_sets = mesh.node_sets().iter().map(|set| ("node set", set.name()));
         match surfaces.chain(node_sets).find(|(_, name)| is_free(name)) {
@@ -476,55 +580,96 @@ impl Problem {
         }
     }
 
-    /// Names of surfaces and node sets with a role, and one place in the file that uses them. If there are several,
-    /// it is the one that allows the fewest kinds of groups.
-    fn used_groups(&self) -> BTreeMap<&str, String> {
-        let mut used = BTreeMap::new();
+    /// All roles of surfaces and node sets, those that all cases share first.
+    fn uses(&self) -> Vec<Use<'_>> {
+        fn add<'a, T>(uses: &mut Vec<Use<'a>>, at: &str, kind: Kind, names: &'a BTreeMap<String, T>) {
+            uses.extend(names.keys().map(|name| Use { name, at: at.into(), kind }));
+        }
+        let mut uses = Vec::new();
+        add(&mut uses, "conductance", Kind::Surface, &self.model.conductances);
+        add(&mut uses, "radiation", Kind::Surface, &self.model.emissivities);
+        add(&mut uses, "convection", Kind::Surface, &self.model.film_coefficients);
         for (case, loads) in &self.cases {
-            for name in loads.temperatures.keys() {
-                used.insert(name.as_str(), format!("cases.{case}.temperature"));
-            }
+            let at = |key: &str| format!("cases.{case}.{key}");
+            add(&mut uses, &at("flux"), Kind::Surface, &loads.fluxes);
+            add(&mut uses, &at("pressure"), Kind::Surface, &loads.mechanical.pressures);
+            add(&mut uses, &at("traction"), Kind::Surface, &loads.mechanical.tractions);
+            add(&mut uses, &at("force"), Kind::NodeSet, &loads.mechanical.forces);
+            add(&mut uses, &at("temperature"), Kind::Any, &loads.temperatures);
         }
-        for (case, loads) in &self.cases {
-            for name in loads.fluxes.keys() {
-                used.insert(name.as_str(), format!("cases.{case}.flux"));
-            }
+        if let Some(model) = &self.elastic {
+            add(&mut uses, "supports", Kind::Any, &model.supports);
         }
-        for name in self.model.film_coefficients.keys() {
-            used.insert(name.as_str(), "convection".into());
-        }
-        for name in self.model.emissivities.keys() {
-            used.insert(name.as_str(), "radiation".into());
-        }
-        for name in self.model.conductances.keys() {
-            used.insert(name.as_str(), "conductance".into());
-        }
-        used
+        uses
     }
 }
 
-fn invalid(at: impl Into<String>, problem: impl Into<String>) -> ProblemError {
+pub(crate) fn invalid(at: impl Into<String>, problem: impl Into<String>) -> ProblemError {
     ProblemError::Invalid { at: at.into(), problem: problem.into() }
 }
 
-fn conductivity(name: &str, region: &RegionEntry, material: &Material) -> Result<Conductivity, ProblemError> {
-    let orientation = match &region.axes {
-        None => Orientation::GLOBAL,
-        Some(axes) => {
-            let error = |problem| invalid(format!("regions.{name}.axes"), problem);
-            let axes: Vec<[f64; 3]> =
-                axes.iter().filter_map(|axis| axis.as_slice().try_into().ok()).collect();
-            let axes: [[f64; 3]; 3] =
-                axes.try_into().map_err(|_| error("expected three axes with three components each"))?;
-            // The file lists the axes one after another; they are the columns of the matrix.
-            Orientation::from_matrix([0, 1, 2].map(|i| axes.map(|axis| axis[i])))
-                .map_err(|_| error("the axes must be perpendicular unit vectors, right-handed"))?
-        }
-    };
-    match material.conductivity {
-        PrincipalValues::Isotropic(value) => Conductivity::isotropic(value),
-        PrincipalValues::Orthotropic(values) => Conductivity::orthotropic(values, &orientation),
+/// Whether the materials conduct heat. Then all must, and if not, nothing else may describe heat.
+fn has_temperature(file: &File) -> Result<bool, ProblemError> {
+    let is_given = file.materials.values().any(|material| material.conductivity.is_some());
+    if is_given || file.supports.is_none() {
+        return match file.materials.iter().find(|(_, material)| material.conductivity.is_none()) {
+            Some((name, _)) => Err(invalid(format!("materials.{name}.conductivity"), "missing")),
+            None => Ok(true),
+        };
     }
+    let mut given = vec![
+        ("convection".to_owned(), !file.convection.is_empty()),
+        ("radiation".to_owned(), !file.radiation.is_empty()),
+        ("conductance".to_owned(), !file.conductance.is_empty()),
+        ("transient".to_owned(), file.transient.is_some()),
+        ("stress_free".to_owned(), file.stress_free.is_some()),
+    ];
+    for (name, region) in &file.regions {
+        given.push((format!("regions.{name}.stress_free"), region.stress_free.is_some()));
+    }
+    for (name, case) in &file.cases {
+        for (key, is_given) in [
+            ("temperature", !case.temperature.is_empty()),
+            ("ambient", !case.ambient.is_empty()),
+            ("surroundings", !case.surroundings.is_empty()),
+            ("flux", !case.flux.is_empty()),
+            ("source", !case.source.is_empty()),
+        ] {
+            given.push((format!("cases.{name}.{key}"), is_given));
+        }
+    }
+    match given.into_iter().find(|(_, is_given)| *is_given) {
+        Some((at, _)) => {
+            Err(invalid(at, "only used for temperatures, which need the conductivity of the materials"))
+        }
+        None => Ok(false),
+    }
+}
+
+/// Material axes of a region.
+pub(crate) fn orientation(name: &str, region: &RegionEntry) -> Result<Orientation, ProblemError> {
+    let Some(axes) = &region.axes else { return Ok(Orientation::GLOBAL) };
+    let error = |problem| invalid(format!("regions.{name}.axes"), problem);
+    let axes: Vec<[f64; 3]> = axes.iter().filter_map(|axis| axis.as_slice().try_into().ok()).collect();
+    let axes: [[f64; 3]; 3] =
+        axes.try_into().map_err(|_| error("expected three axes with three components each"))?;
+    // The file lists the axes one after another; they are the columns of the matrix.
+    Orientation::from_matrix([0, 1, 2].map(|i| axes.map(|axis| axis[i])))
+        .map_err(|_| error("the axes must be perpendicular unit vectors, right-handed"))
+}
+
+fn conductivity(
+    name: &str,
+    region: &RegionEntry,
+    material: &Material,
+) -> Result<Option<Conductivity>, ProblemError> {
+    let orientation = orientation(name, region)?;
+    match &material.conductivity {
+        None => return Ok(None),
+        Some(PrincipalValues::Isotropic(value)) => Conductivity::isotropic(*value),
+        Some(PrincipalValues::Orthotropic(values)) => Conductivity::orthotropic(*values, &orientation),
+    }
+    .map(Some)
     .map_err(|error| invalid(format!("materials.{}.conductivity", region.material), error.to_string()))
 }
 
@@ -556,7 +701,7 @@ fn transient(entry: &TransientEntry, file: &File) -> Result<Transient, ProblemEr
 
 impl Temperature {
     /// Absolute temperature in K, or what is wrong.
-    fn kelvin(&self) -> Result<f64, String> {
+    pub fn kelvin(&self) -> Result<f64, String> {
         let kelvin = match self {
             Temperature::Kelvin(value) => Some(*value),
             Temperature::WithUnit(text) => parse_temperature(text),

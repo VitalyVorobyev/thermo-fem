@@ -1,0 +1,66 @@
+# The problem of job.inp. Its output time 1 is the case "operation", and 2 is "handling".
+format = 1
+mesh = "../../reference/bonded_board/mesh.msh"
+stress_free = "20 °C"
+
+[materials.aluminium]
+conductivity = 167.0
+density = 2700.0
+young = 69e9
+poisson = 0.33
+expansion = 23.6e-6
+
+[materials.epoxy]
+conductivity = 1.0
+density = 1200.0
+young = 2.5e9
+poisson = 0.38
+expansion = 60e-6
+
+[materials.laminate]
+conductivity = [20.0, 5.0, 0.4]
+density = 1850.0
+young = [22e9, 19e9, 9e9]
+poisson = { 12 = 0.15, 13 = 0.4, 23 = 0.38 }
+shear = { 12 = 4e9, 13 = 2.5e9, 23 = 2.2e9 }
+expansion = [14e-6, 17e-6, 45e-6]
+
+[materials.ceramic]
+conductivity = 25.0
+density = 3900.0
+young = 300e9
+poisson = 0.22
+expansion = 7e-6
+
+[regions]
+housing = { material = "aluminium" }
+adhesive = { material = "epoxy", stress_free = "80 °C" }
+board = { material = "laminate", axes = [[0.8, 0.6, 0.0], [-0.6, 0.8, 0.0], [0.0, 0.0, 1.0]], stress_free = "120 °C" }
+chip = { material = "ceramic" }
+
+[convection]
+underside = 60.0
+upper = 15.0
+lid = 15.0
+
+# Six conditions that prevent all rigid-body motions and nothing else.
+[supports]
+p_fixed = "fixed"
+p_guide = [[-0.6, 0.8, 0.0], [0.0, 0.0, 1.0]]
+p_rest = [[0.0, 0.0, 1.0]]
+
+[cases.operation]
+temperature = { cold = "20 °C" }
+ambient = { underside = "25 °C", upper = "35 °C", lid = "35 °C" }
+source = { chip = 4e6 }
+
+[cases.handling]
+temperature = { cold = "10 °C" }
+ambient = { underside = "15 °C", upper = "30 °C", lid = "20 °C" }
+source = { chip = 1e6 }
+displacement = { p_rest = [0.0, 0.0, 5e-6] }
+pressure = { lid = 1e5 }
+traction = { edge = [2e4, 1e5, -5e4] }
+force = { tip = [1.0, -2.0, -3.0] }
+body_force = { chip = [1e7, 0.0, 0.0] }
+gravity = [0.0, -300.0, -400.0]

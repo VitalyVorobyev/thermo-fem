@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Serialize;
+use thermo_fem::elastic::{Displacement, ForceBalance};
 use thermo_fem::mesh::{Elements, Mesh};
 use thermo_fem::thermal::{HeatBalance, SteadyTemperature, StepStatistics, TransientTemperature};
 
 /// Summary of all load cases, for `report.json`: size of the mesh, name of the linear solver and, for each case, the range of
-/// temperatures in K, the heat into the body by surface and region under the keys of the problem file, and the accuracy of
-/// the solution. Heat is in W for a steady state, and in J since time 0 for each output time of a transient problem.
+/// temperatures in K, the heat into the body by surface and region under the keys of the problem file, the largest displacement in m
+/// with the forces in N in the same way, and the accuracy of the solution. Heat is in W for a steady state, and in J since time 0 for each output time of a transient problem.
 #[derive(Debug, Serialize)]
 pub struct Report {
     /// Version of this file format.
@@ -37,14 +38,12 @@ struct MeshSize {
 #[serde(untagged)]
 enum CaseReport {
     Steady {
-        /// In K.
-        temperature: Range,
-        /// Net heat into the body in W.
-        heat: HeatReport,
-        backward_error: f64,
-        /// Largest change of a temperature in K in each step of Newton's method. Only with radiation.
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        corrections: Vec<f64>,
+        #[serde(flatten)]
+        temperature: Option<Box<SteadyReport>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        deformation: Option<Box<DeformationReport>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Transient {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,9 +52,40 @@ enum CaseReport {
         error: Option<String>,
         outputs: Vec<OutputReport>,
     },
-    Failed {
-        error: String,
-    },
+}
+
+#[derive(Debug, Serialize)]
+struct SteadyReport {
+    /// In K.
+    temperature: Range,
+    /// Net heat into the body in W.
+    heat: HeatReport,
+    backward_error: f64,
+    /// Largest change of a temperature in K in each step of Newton's method. Only with radiation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    corrections: Vec<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeformationReport {
+    /// Largest length of a displacement in m.
+    maximum: f64,
+    force: ForceReport,
+    backward_error: f64,
+}
+
+/// Forces on the body in N.
+#[derive(Debug, Serialize)]
+struct ForceReport {
+    /// Of every support in the problem.
+    supports: BTreeMap<String, [f64; 3]>,
+    pressure: BTreeMap<String, [f64; 3]>,
+    traction: BTreeMap<String, [f64; 3]>,
+    force: BTreeMap<String, [f64; 3]>,
+    body_force: BTreeMap<String, [f64; 3]>,
+    gravity: BTreeMap<String, [f64; 3]>,
+    /// Sum of all.
+    imbalance: [f64; 3],
 }
 
 #[derive(Debug, Serialize)]
@@ -76,6 +106,8 @@ pub struct OutputReport {
     heat: HeatReport,
     /// Increase of the heat in the body since time 0 in J, from the temperatures.
     stored: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deformation: Option<DeformationReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -111,6 +143,31 @@ impl HeatReport {
     }
 }
 
+impl DeformationReport {
+    fn new(result: &Displacement) -> Self {
+        let lengths = result.values.iter().map(|u| u.iter().map(|v| v * v).sum::<f64>().sqrt());
+        Self {
+            maximum: lengths.fold(0.0, f64::max),
+            force: ForceReport::new(&result.forces),
+            backward_error: result.backward_error,
+        }
+    }
+}
+
+impl ForceReport {
+    fn new(forces: &ForceBalance) -> Self {
+        Self {
+            supports: forces.supports.clone(),
+            pressure: forces.pressures.clone(),
+            traction: forces.tractions.clone(),
+            force: forces.forces.clone(),
+            body_force: forces.body_forces.clone(),
+            gravity: forces.gravity.clone(),
+            imbalance: forces.imbalance(),
+        }
+    }
+}
+
 impl Range {
     fn new(values: &[f64]) -> Self {
         let values = values.iter().copied();
@@ -122,13 +179,14 @@ impl Range {
 }
 
 impl OutputReport {
-    /// Summary of the state at one output time.
-    pub fn new(state: &TransientTemperature) -> Self {
+    /// Summary of the state at one output time, with the deformation if it was calculated.
+    pub fn new(state: &TransientTemperature, deformation: Option<&Displacement>) -> Self {
         Self {
             time: state.time,
             temperature: Range::new(&state.values),
             heat: HeatReport::new(&state.heat, state.stored),
             stored: state.stored,
+            deformation: deformation.map(DeformationReport::new),
         }
     }
 }
@@ -152,33 +210,39 @@ impl Report {
         }
     }
 
-    /// Adds a steady load case, or the reason why it has no result.
-    pub fn add_steady(&mut self, case: &str, result: Result<&SteadyTemperature, String>) {
-        let report = match result {
-            Ok(result) => CaseReport::Steady {
+    /// Adds a steady load case: the results that exist, and the reason if one is missing.
+    pub fn add_steady(
+        &mut self,
+        case: &str,
+        temperature: Option<&SteadyTemperature>,
+        deformation: Option<&Displacement>,
+        error: Option<String>,
+    ) {
+        let temperature = temperature.map(|result| {
+            Box::new(SteadyReport {
                 temperature: Range::new(&result.values),
                 heat: HeatReport::new(&result.heat, 0.0),
                 backward_error: result.backward_error,
                 corrections: result.corrections.clone(),
-            },
-            Err(error) => CaseReport::Failed { error },
-        };
-        self.cases.insert(case.into(), report);
+            })
+        });
+        let deformation = deformation.map(|result| Box::new(DeformationReport::new(result)));
+        self.cases.insert(case.into(), CaseReport::Steady { temperature, deformation, error });
     }
 
-    /// Adds a transient load case: the outputs that were reached, and the effort or the reason why it stopped.
+    /// Adds a transient load case: the outputs that were reached, the effort if it reached the last one, and the reason if a result is missing.
     pub fn add_transient(
         &mut self,
         case: &str,
         outputs: Vec<OutputReport>,
-        result: Result<StepStatistics, String>,
+        statistics: Option<StepStatistics>,
+        error: Option<String>,
     ) {
-        let (steps, error) = match result {
-            Ok(StepStatistics { accepted, rejected, factorizations }) => {
-                (Some(Steps { accepted, rejected, factorizations }), None)
-            }
-            Err(error) => (None, Some(error)),
-        };
+        let steps = statistics.map(|StepStatistics { accepted, rejected, factorizations }| Steps {
+            accepted,
+            rejected,
+            factorizations,
+        });
         self.cases.insert(case.into(), CaseReport::Transient { steps, error, outputs });
     }
 

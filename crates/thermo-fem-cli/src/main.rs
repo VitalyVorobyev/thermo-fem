@@ -7,21 +7,23 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use thermo_fem::elastic::{Displacement, Elastostatics};
 use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::mesh::Mesh;
 use thermo_fem::thermal::{SteadyConduction, ThermalError, TransientConduction, Value};
 use thermo_fem_io::{
-    Field, FieldValues, MshError, NodalRecord, NodalWriter, OutputReport, Problem, ProblemError, Report,
-    nodal_rows, read_msh, read_problem, write_collection, write_vtu,
+    Field, FieldValues, LoadCase, MshError, NodalRecord, NodalWriter, OutputReport, Problem, ProblemError,
+    Report, nodal_rows, read_msh, read_problem, write_collection, write_vtu,
 };
 
 const USAGE: &str = "\
 usage: thermo-fem solve <problem.toml> [--output <directory>] [--csv]
 
-Solves steady or transient heat conduction for every load case of a problem file.
+Solves steady or transient heat conduction for every load case of a problem file, and the deformation by
+temperature and mechanical loads if the problem has supports.
 
   --output <directory>  where to write the results (default: results)
-  --csv                 also write nodal.csv with the temperature of every node
+  --csv                 also write nodal.csv with temperature and displacement of every node
   --help, --version
 
 Results: report.json and, for each load case, <case>.vtu if the problem is steady. If it is transient,
@@ -104,14 +106,14 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
 /// Why a load case ended early.
 enum Failure {
     /// It cannot be solved. This does not affect other cases.
-    Solver(ThermalError),
+    Solver(Box<dyn Error>),
     /// Its results cannot be written, and so nor can those of other cases.
     Output(Box<dyn Error>),
 }
 
 impl From<ThermalError> for Failure {
     fn from(error: ThermalError) -> Self {
-        Self::Solver(error)
+        Self::Solver(error.into())
     }
 }
 
@@ -124,7 +126,17 @@ impl Display for Failure {
     }
 }
 
-/// Solves all load cases and writes temperatures as soon as they are known. A case that fails keeps the results it has, and does
+/// Deformation in a load case with the temperature in K at every node, or `None` if the problem has no supports.
+fn deform(
+    elastic: Option<&Elastostatics<'_>>,
+    case: &LoadCase,
+    temperature: Option<&[f64]>,
+) -> Result<Option<Displacement>, Failure> {
+    let solve = |elastic: &Elastostatics<'_>| elastic.solve(&case.mechanical.loads(temperature));
+    elastic.map(solve).transpose().map_err(|error| Failure::Solver(error.into()))
+}
+
+/// Solves all load cases and writes results as soon as they are known. A case that fails keeps the results it has, and does
 /// not stop the others.
 ///
 /// With `rows`, also writes `nodal.csv`.
@@ -147,19 +159,38 @@ fn calculate(
             Ok(())
         }
     };
+    let elastic = problem.elastic.as_ref();
+    let elastic = elastic.map(|model| Elastostatics::new(mesh, model, &SparseCholesky)).transpose()?;
+    let elastic = elastic.as_ref();
     let mut results;
     match &problem.transient {
         None => {
-            let conduction = SteadyConduction::new(mesh, &problem.model, &SparseCholesky)?;
+            let conduction = problem
+                .has_temperature()
+                .then(|| SteadyConduction::new(mesh, &problem.model, &SparseCholesky))
+                .transpose()?;
             results = open()?;
             for (name, case) in &problem.cases {
-                let result = conduction.solve(&case.loads()).map_err(Failure::Solver).and_then(|state| {
-                    results.write(name, None, &state.values).map_err(Failure::Output)?;
-                    Ok(state)
-                });
-                results.report.add_steady(name, result.as_ref().map_err(Failure::to_string));
+                let (mut state, mut deformation) = (None, None);
+                let mut solve = || {
+                    if let Some(conduction) = &conduction {
+                        state = Some(conduction.solve(&case.loads())?);
+                    }
+                    let temperature = state.as_ref().map(|state| &state.values[..]);
+                    let deformed = deform(elastic, case, temperature);
+                    deformation = deformed.as_ref().ok().cloned().flatten();
+                    // The temperature also if there is no deformation to go with it.
+                    if temperature.is_some() || deformation.is_some() {
+                        let written = results.write(name, None, temperature, deformation.as_ref());
+                        written.map_err(Failure::Output)?;
+                    }
+                    deformed.map(|_| ())
+                };
+                let failure = solve().err();
+                let error = failure.as_ref().map(Failure::to_string);
+                results.report.add_steady(name, state.as_ref(), deformation.as_ref(), error);
                 let reported = results.write_report();
-                check(name, result.err())?;
+                check(name, failure)?;
                 reported.map_err(no_access)?;
             }
         }
@@ -172,24 +203,37 @@ fn calculate(
                 let loads = case.loads();
                 let ends = loads.interval_ends(&transient.output_times);
                 let (mut files, mut outputs) = (Vec::new(), Vec::new());
+                // The first one. The temperatures do not depend on the deformation, and so go on.
+                let mut not_deformed = None;
                 let result: Result<_, Failure> =
                     conduction.try_solve_adaptive(initial, &loads, &ends, transient.tolerance, |state| {
                         // The ends of intervals are met exactly.
                         if transient.output_times.contains(&state.time) {
                             let number = files.len() + 1;
-                            let file = results.write(name, Some((number, state.time)), &state.values);
+                            let deformed = deform(elastic, case, Some(&state.values));
+                            let deformation = deformed.as_ref().ok().and_then(Option::as_ref);
+                            let at = Some((number, state.time));
+                            let file = results.write(name, at, Some(&state.values), deformation);
                             files.push((state.time, file.map_err(Failure::Output)?));
-                            outputs.push(OutputReport::new(state));
+                            outputs.push(OutputReport::new(state, deformation));
+                            if let Err(error) = deformed {
+                                let at = state.time;
+                                not_deformed.get_or_insert_with(|| format!("deformation at {at} s: {error}"));
+                            }
                         }
                         Ok(())
                     });
                 // Both also after an error, for the outputs that exist.
                 let listed = write_collection(output.join(format!("{name}.pvd")), &files);
-                let (statistics, failure) = match result {
-                    Ok(statistics) => (Ok(statistics), None),
-                    Err(failure) => (Err(failure.to_string()), Some(failure)),
+                let (statistics, failure) = match (result, not_deformed) {
+                    (Ok(statistics), error) => (Some(statistics), error.map(|e| Failure::Solver(e.into()))),
+                    (Err(Failure::Solver(error)), Some(first)) => {
+                        (None, Some(Failure::Solver(format!("{first}; {error}").into())))
+                    }
+                    (Err(failure), _) => (None, Some(failure)),
                 };
-                results.report.add_transient(name, outputs, statistics);
+                let error = failure.as_ref().map(Failure::to_string);
+                results.report.add_transient(name, outputs, statistics, error);
                 let reported = results.write_report();
                 check(name, failure)?;
                 listed.map_err(|error| no_access(error.into()))?;
@@ -268,33 +312,47 @@ impl<'a> Results<'a> {
         Ok(Self { directory, mesh, nodal, report, messages: Vec::new() })
     }
 
-    /// Writes temperatures in K. `output` is the number and the time in s of an output, and `None` for a steady state, which has
+    /// Writes temperatures in K and displacements. `output` is the number and the time in s of an output, and `None` for a steady state, which has
     /// the time 0 in `nodal.csv`. Returns the name of the VTU file.
     fn write(
         &mut self,
         case: &str,
         output: Option<(usize, f64)>,
-        values: &[f64],
+        temperature: Option<&[f64]>,
+        deformation: Option<&Displacement>,
     ) -> Result<String, Box<dyn Error>> {
         let (file, time, at) = match output {
             None => (vtu_name(case, None), 0.0, String::new()),
             Some((number, time)) => (vtu_name(case, Some(number)), time, format!(" at {time} s")),
         };
-        let temperature = Field { name: "T", values: FieldValues::Scalar(values) };
-        write_vtu(self.directory.join(&file), self.mesh, &[temperature], &[])?;
+        let displacement = deformation.map(|deformation| &deformation.values[..]);
+        let fields = [
+            temperature.map(|values| Field { name: "T", values: FieldValues::Scalar(values) }),
+            displacement.map(|values| Field { name: "u", values: FieldValues::Vector(values) }),
+        ];
+        let fields: Vec<_> = fields.into_iter().flatten().collect();
+        write_vtu(self.directory.join(&file), self.mesh, &fields, &[])?;
         if let Some(Nodal { file, rows }) = &mut self.nodal {
             file.write(rows.iter().map(|&(node, region)| NodalRecord {
                 time,
                 node: self.mesh.node_tags()[node],
                 position: self.mesh.nodes()[node],
-                temperature: Some(values[node]),
-                displacement: None,
+                temperature: temperature.map(|values| values[node]),
+                displacement: displacement.map(|values| values[node]),
                 case: Some(case.to_owned()),
                 region: region.map(str::to_owned),
             }))?;
         }
-        let [low, high] = [f64::min, f64::max].map(|f| values.iter().copied().reduce(f).unwrap_or(f64::NAN));
-        self.messages.push(format!("{case}{at}: {low:.3} to {high:.3} K"));
+        let mut parts = Vec::new();
+        if let Some(values) = temperature {
+            let extreme = |f: fn(f64, f64) -> f64| values.iter().copied().reduce(f).unwrap_or(f64::NAN);
+            parts.push(format!("{:.3} to {:.3} K", extreme(f64::min), extreme(f64::max)));
+        }
+        if let Some(values) = displacement {
+            let square = values.iter().map(|u| u.iter().map(|v| v * v).sum()).fold(0.0, f64::max);
+            parts.push(format!("displacement up to {:.3e} m", square.sqrt()));
+        }
+        self.messages.push(format!("{case}{at}: {}", parts.join(", ")));
         Ok(file)
     }
 

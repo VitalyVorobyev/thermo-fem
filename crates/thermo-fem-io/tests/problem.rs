@@ -81,11 +81,14 @@ fn the_example_in_the_book_is_valid() {
         book.split("```toml\n").nth(1).and_then(|rest| rest.split("```").next()).expect("an example");
     let problem = parse_problem(example).expect("valid");
     assert_eq!((problem.model.conductivities.len(), problem.cases.len()), (2, 1));
-    let transient = book.split("```toml\n").nth(2).and_then(|rest| rest.split("```").next()).expect("a part");
+    let part = |n| book.split("```toml\n").nth(n).and_then(|rest| rest.split("```").next()).expect("a part");
+    let transient = part(2);
     // The second part shows only what a transient problem has in addition.
     let materials = "\nformat = 1\nmesh = \"block.msh\"\nregions = { board = { material = \"board\" } }\n";
     let problem = parse_problem(&format!("{materials}{transient}")).expect("valid");
     assert!(problem.transient.is_some());
+    let problem = parse_problem(&format!("format = 1\nmesh = \"block.msh\"\n{}", part(3))).expect("valid");
+    assert_eq!(problem.elastic.expect("supports").supports.len(), 2);
 }
 
 #[test]

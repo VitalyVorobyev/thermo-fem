@@ -1,0 +1,25 @@
+# Block with a linear temperature along x on 3-2-1 supports, which expands without stress. Exact, with the gradient
+# g = 200 K/m and α = 23e-6/K: ux = α g (x² - y² - z²)/2, uy = α g x y, uz = α g x z.
+format = 1
+mesh = "../../reference/free_gradient_block/mesh.msh"
+stress_free = 293.15
+
+[materials.aluminium]
+conductivity = 167.0
+young = 70e9
+poisson = 0.33
+expansion = 23e-6
+
+[regions]
+body = { material = "aluminium" }
+
+[supports]
+p_origin = "fixed"
+p_y = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+p_z = [[1.0, 0.0, 0.0]]
+
+[cases.gradient]
+temperature = { cold = 293.15 }
+flux = { hot = 33400.0 }
+# The ends of the supported edges move in the exact solution.
+displacement = { p_y = [-9.2e-7, 0.0, 0.0], p_z = [-9.2e-7, 0.0, 0.0] }

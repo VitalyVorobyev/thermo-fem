@@ -47,7 +47,7 @@ source = { board = 6e5 }        # W/m³
 | Entry | Meaning |
 |---|---|
 | `format` | Version of the file format, always 1 |
-| `materials` | Conductivity: one number, or three along the material axes |
+| `materials` | Conductivity: one number, or three along the material axes. Further properties are described with the [deformation](#deformation) and [transient problems](#transient-problems) |
 | `regions` | Material of every region of the mesh. `axes` lists the material axes 1, 2 and 3 as unit vectors in global coordinates; without it, they are the global axes |
 | `convection` | Film coefficient of surfaces that exchange heat with the surroundings, the same in all cases |
 | `radiation` | Emissivity, above 0 and at most 1, of surfaces that [radiate to their surroundings](heat-conduction.md#radiation-to-the-surroundings), the same in all cases. A surface can have convection and radiation |
@@ -93,22 +93,85 @@ source = { board = [[0.0, 0.0], [30.0, 6e5], [900.0, 6e5], [900.0, 2e5]] }
 Prescribed and ambient temperatures, those of the surroundings, fluxes and sources can be a list of pairs of time and value. Between the pairs the value is linear, before the first and after the last pair it is constant.
 Two pairs with the same time make a jump. In the example, the power rises for 30 s, and drops to a third at 900 s.
 
+### Deformation
+
+With the section `[supports]`, the program also calculates how the body deforms by its temperature and by mechanical loads. In a transient problem, it does so at every output time. This shows only what is added:
+
+```toml
+stress_free = "20 °C"           # before the first section
+
+[materials.aluminium]
+conductivity = 167.0
+young = 70e9                    # Pa
+poisson = 0.33
+expansion = 23e-6               # 1/K
+density = 2700.0                # kg/m³, needed for gravity
+
+[materials.board]
+conductivity = [20.0, 5.0, 0.4]
+young = [22e9, 19e9, 9e9]       # E1, E2, E3
+poisson = { 12 = 0.15, 13 = 0.4, 23 = 0.38 }
+shear = { 12 = 4e9, 13 = 2.5e9, 23 = 2.2e9 }
+expansion = [14e-6, 17e-6, 45e-6]
+density = 1850.0
+
+[regions]
+housing = { material = "aluminium" }
+board = { material = "board", stress_free = "150 °C" }
+
+[supports]
+base = "fixed"
+guide = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+
+[cases.operation]
+temperature = { base = 293.15 }
+displacement = { guide = [1e-6, 0.0, 0.0] } # m
+pressure = { cover = 1e5 }                  # Pa
+traction = { side = [0.0, 1e4, 0.0] }       # Pa
+force = { tip = [0.0, 0.0, -1.0] }          # N
+body_force = { board = [0.0, -1e3, 0.0] }   # N/m³
+gravity = [0.0, 0.0, -9.81]                 # m/s²
+```
+
+| Entry | Meaning |
+|---|---|
+| `young`, `poisson` | Young's modulus and Poisson's ratio: one number each, or the moduli along the three material axes and the ratios for the three pairs of axes |
+| `poisson` by pairs | `12` is the contraction along axis 2 under stress along axis 1, so that $\nu_{12} / E_1 = \nu_{21} / E_2$. Data sheets may use the opposite order |
+| `shear` | Shear moduli, for the same pairs, only for materials with values by axis |
+| `expansion` | Coefficient of thermal expansion: one number, or three along the material axes |
+| `stress_free` | Temperature at which there is no thermal stress. A region can have its own |
+| `supports` | Surfaces and node sets that are held, the same in all cases: `"fixed"`, or a list of one to three directions along which they cannot move. They must [prevent every rigid motion](thermo-elasticity.md#supports) |
+| `displacement` | Displacement of supports as a vector in global coordinates, which must lie along the directions held. Supports not listed stay at zero |
+| `pressure` | Pressure on surfaces. Positive values push on the body |
+| `traction` | Force per area on surfaces, in global coordinates |
+| `force` | Force on **every single node** of a node set |
+| `body_force` | Force per volume of a region |
+| `gravity` | Acceleration, which acts on all regions |
+
+Mechanical loads do not depend on time. Axes of a region apply to all properties of its material.
+
+If no material has a conductivity, the problem has no temperature, and the deformation comes from mechanical loads alone.
+
 ## Results
 
 | File | Content |
 |---|---|
-| `<case>.vtu` | Steady: mesh and temperature `T` in K, for ParaView |
+| `<case>.vtu` | Steady: mesh, temperature `T` in K and displacement `u` in m, for ParaView |
 | `<case>-0001.vtu`, … | Transient: the same for each output time |
 | `<case>.pvd` | Transient: list of these files with their times. Open it in ParaView to see all of them as an animation |
-| `report.json` | Per case: lowest and highest temperature, heat into the body through each surface and from each region, heat through each joint, and how well the solution satisfies the equations. Steady with radiation: also the largest change of a temperature in each [iteration](heat-conduction.md#radiation-to-the-surroundings), under `corrections`. Transient: these values for each output time, and the number of steps |
-| `nodal.csv` | Temperature at every node, all cases and output times in one file. The time of a steady solution is 0. A node of a joint has one row for each region it belongs to, with the name in `region` |
+| `report.json` | Per case: lowest and highest temperature, heat into the body through each surface and from each region, heat through each joint, and how well the solution satisfies the equations. Steady with radiation: also the largest change of a temperature in each [iteration](heat-conduction.md#radiation-to-the-surroundings), under `corrections`. Transient: these values for each output time, and the number of steps. With supports: under `deformation`, the largest displacement and the forces in N on the body |
+| `nodal.csv` | Temperature and displacement at every node, all cases and output times in one file. The time of a steady solution is 0. A node of a joint has one row for each region it belongs to, with the name in `region` |
 
 Heat through a joint, under `conductance`, is positive if it leaves the part whose region comes first in the mesh file. It stays in the body and does not count in the balance.
 Heat is in W for a steady problem. For a transient one it is the heat in J since time 0, and `stored` is the part that remained in the body.
 
+Under `deformation`, `force` lists the force of every support and the resultant of every load, each as a vector. Their sum `imbalance` is zero up to rounding.
+Stress is not written.
+
 If anything goes wrong, the program prints the reason and ends with exit code 1.
 
 - Existing files of the same name are replaced; they are removed at the start, also `<case>.vtu` and `<case>.pvd` if the problem was steady before and is transient now, or the reverse. If an earlier run had more output times, its files with higher numbers remain. `<case>.pvd` lists those of the last run.
-- Temperatures are written as soon as they are known, `report.json` and `<case>.pvd` at the end of each load case.
+- Temperatures and displacements are written as soon as they are known, `report.json` and `<case>.pvd` at the end of each load case.
 - A load case that fails keeps the output times it has reached, `report.json` gives the reason under `error`, and the other cases are still solved.
+- If the deformation of a load case cannot be calculated, its temperature is still written, in a transient case for all output times.
 - If results cannot be written, the calculation ends.
