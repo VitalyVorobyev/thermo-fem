@@ -138,8 +138,10 @@ gravity = [0.0, 0.0, -9.81]                 # m/s²
 | `young`, `poisson` | Young's modulus and Poisson's ratio: one number each, or the moduli along the three material axes and the ratios for the three pairs of axes |
 | `poisson` by pairs | `12` is the contraction along axis 2 under stress along axis 1, so that $\nu_{12} / E_1 = \nu_{21} / E_2$. Data sheets may use the opposite order |
 | `shear` | Shear moduli, for the same pairs, only for materials with values by axis |
+| `bulk` | Bulk modulus in Pa of an isotropic material, instead of `poisson` |
 | `expansion` | Coefficient of thermal expansion: one number, or three along the material axes |
 | `stress_free` | Temperature at which there is no thermal stress. A region can have its own |
+| `formulation` | Element of a region: `"nearly_incompressible"` for [silicone and similar materials](#nearly-incompressible-materials), otherwise `"standard"` |
 | `supports` | Surfaces and node sets that are held, the same in all cases: `"fixed"`, or a list of one to three directions along which they cannot move. They must [prevent every rigid motion](thermo-elasticity.md#supports) |
 | `displacement` | Displacement of supports as a vector in global coordinates, which must lie along the directions held. Supports not listed stay at zero |
 | `pressure` | Pressure on surfaces. Positive values push on the body |
@@ -151,6 +153,25 @@ gravity = [0.0, 0.0, -9.81]                 # m/s²
 Mechanical loads do not depend on time. Axes of a region apply to all properties of its material.
 
 If no material has a conductivity, the problem has no temperature, and the deformation comes from mechanical loads alone.
+
+#### Nearly incompressible materials
+
+Standard elements are [far too stiff](incompressibility.md) for rubber or silicone. Regions of such materials should use an element of their own. It needs a mesh of quadratic elements, as do all regions then:
+
+```toml
+[materials.silicone]
+conductivity = 0.2
+young = 2e6                     # Pa
+bulk = 1e9                      # Pa
+expansion = 250e-6              # 1/K
+
+[regions]
+bond = { material = "silicone", formulation = "nearly_incompressible" }
+```
+
+With a Poisson's ratio of 0.49 or more, also if it follows from `bulk`, an isotropic region must have a `formulation`, so that the choice is not forgotten.
+
+Support faces of such regions by surfaces. A set of nodes, from a curve or point of the mesh, [does not hold the faces](incompressibility.md#using-it) between its nodes.
 
 ## Results
 

@@ -83,6 +83,22 @@
 //! gravity = [0.0, 0.0, -9.81]     # m/s²
 //! ```
 //!
+//! Rubber, silicone and similar materials hardly change their volume. They have an element of their own, for meshes of quadratic
+//! elements, and can be given by their bulk modulus:
+//!
+//! ```toml
+//! [materials.silicone]
+//! conductivity = 0.2
+//! young = 2e6                     # Pa
+//! bulk = 1e9                      # Pa, instead of `poisson`
+//! expansion = 250e-6
+//!
+//! [regions]
+//! bond = { material = "silicone", formulation = "nearly_incompressible" }
+//! ```
+//!
+//! Regions with a Poisson's ratio of 0.49 or more must have a `formulation`, which can also be `"standard"`.
+//!
 //! If no material has a conductivity, there is no temperature, only the deformation by mechanical loads.
 //!
 //! Every case prescribes temperatures for the same names, because all cases share one matrix. Every region,
@@ -282,6 +298,7 @@ pub(crate) struct Material {
     pub young: Option<PrincipalValues>,
     pub poisson: Option<PoissonRatios>,
     pub shear: Option<Pairs>,
+    pub bulk: Option<f64>,
     pub expansion: Option<PrincipalValues>,
 }
 
@@ -299,6 +316,7 @@ pub(crate) struct RegionEntry {
     /// Not an array, because the TOML reader would drop surplus entries without an error.
     axes: Option<Vec<Vec<f64>>>,
     pub stress_free: Option<Temperature>,
+    pub formulation: Option<String>,
 }
 
 #[derive(Deserialize)]

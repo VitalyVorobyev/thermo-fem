@@ -34,7 +34,7 @@ External tools must be able to swap CalculiX and `thermo-fem` without changing d
 `docs/CONVENTIONS.md`.
 
 **Problem** = mesh with named regions, surfaces and node sets, plus:
-- material per region: k (isotropic or orthotropic), ρ, c_p (needed for transient analysis), elasticity (isotropic E, ν or orthotropic), α (same),
+- material per region: k (isotropic or orthotropic), ρ, c_p (needed for transient analysis), elasticity (isotropic E with ν or bulk modulus, or orthotropic), α (same),
   optional orientation, optional stress-free temperature (default: one global value), element formulation (standard or nearly incompressible);
 - thermal (constant or tabulated in time): prescribed T, flux, volumetric source, convection, radiation to ambient, interface conductance;
 - mechanical: prescribed components of u, pressure, traction, nodal force, gravity, 3-2-1 supports;
