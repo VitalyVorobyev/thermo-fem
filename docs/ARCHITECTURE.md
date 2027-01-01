@@ -145,10 +145,11 @@ no line numbers.
 
 ## Releases
 
-Pushing a tag `v<version>` publishes `thermo-fem`, `thermo-fem-io` and `thermo-fem-cli` to crates.io (`.github/workflows/release.yml`), which cannot be undone. Only the owner decides on that.
+Pushing a tag `v<version>` publishes `thermo-fem`, `thermo-fem-io` and `thermo-fem-cli` to crates.io (`.github/workflows/release.yml`), which cannot be undone. Release when a significant batch has gathered, not after each PR.
 
-1. In a PR, raise `version` in the root `Cargo.toml` at `[workspace.package]`, and for `thermo-fem` and `thermo-fem-io` at `[workspace.dependencies]`. Run `just package`.
+1. Review the public interface (`rust-api-revision`). In a PR, give "Unreleased" in `CHANGELOG.md` the version and date, and raise `version` in the root `Cargo.toml` at `[workspace.package]`, and for `thermo-fem` and `thermo-fem-io` at `[workspace.dependencies]`. Run `just package`.
 2. After the merge, wait for CI on `main`, then tag that commit and push the tag. The job fails if the tag differs from the version or if CI has not passed for the commit.
+3. Install the published program and solve an example with it.
 
 There is no stored token: crates.io trusts this repository, workflow file and the environment `release`. It accepts only packages that exist already, so the first version of a new one is published by hand, and its name
 then added to the workflow.

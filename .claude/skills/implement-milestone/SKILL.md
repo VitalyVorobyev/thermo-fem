@@ -46,6 +46,7 @@ Resolve every Critical and Major finding. Re-review after substantial fixes.
 ## 6. Document
 
 - Book: update the chapter to match what was built, and `capabilities.md`. No planning references.
+- `CHANGELOG.md`: add what users notice to "Unreleased".
 - Dev docs: change only what is now different. Check off roadmap items and record measured gate values there.
 
 ## 7. Ship
@@ -60,6 +61,6 @@ Resolve every Critical and Major finding. Re-review after substantial fixes.
 
 - A gate cannot be met after two genuinely different attempts. Report the evidence; do not adjust the gate.
 - A choice changes the public data contract, scope or licence in a way the docs do not cover.
-- A step needs publishing to crates.io, credentials, or spending money.
+- A step needs credentials, spending money, or publishing in a way that `docs/ARCHITECTURE.md` ("Releases") does not describe.
 
 Otherwise decide, write the reason in the PR, and continue.

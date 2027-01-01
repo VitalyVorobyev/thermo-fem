@@ -128,7 +128,68 @@ linear elements.
 - [x] Chosen automatically for large elastic models, and available from the command line. *From a predicted factor of 2 GB, or 8 GB with
       nearly incompressible regions*
 
-## Later candidates
+## 9. Temperature-dependent properties
 
-Temperature-dependent properties, enclosure radiation with view factors, inertia relief, Python bindings, WASM demo,
-non-matching interfaces.
+Conductivity, heat capacity, elasticity and expansion as tables over temperature, linear in between; an error outside a table. Conduction becomes
+nonlinear with a symmetric iteration matrix, heat is stored as enthalpy. Elasticity has one matrix per temperature field. An expansion table
+needs its reference temperature.
+
+- [ ] Steady slab and cylinder with linear conductivity against Kirchhoff's transformation: within 1e-10 where the elements contain the
+      solution, otherwise order 3.
+- [ ] Transient: energy balance within 1e-10; manufactured solution with order 2 in time and 3 in space.
+- [ ] Held and free bar with temperature-dependent expansion and modulus: closed form within 1e-10.
+- [ ] Assembly with all properties as tables: CalculiX parity 1e-4 for T and u.
+- [ ] Constant tables give the results of constant properties; models without tables take no longer than before.
+
+## 10. Meshes that do not match
+
+Two named surfaces are tied, bonded or with a conductance, so that parts can be meshed one by one. Mortar coupling with the dependent side eliminated;
+matrices stay symmetric positive definite. Ties are declared, never guessed.
+
+- [ ] Patch tests across a tilted interface that does not match, constant strain and constant heat flux: within 1e-10.
+- [ ] Manufactured solution: order 3 in T and u with cells 1:3 and 3:1.
+- [ ] The six rigid motions give no force, also across curved faces.
+- [ ] Lens bonded into a cell by a thin, nearly incompressible layer: within 1 % of the matching mesh.
+- [ ] Conductance across a joint that does not match: temperature jump within 1e-10 in one dimension.
+- [ ] Multigrid needs at most 1.5 times the iterations of the matching mesh.
+
+## 11. Radiation between surfaces
+
+Grey, diffuse surfaces in closed or open enclosures, with shadowing. View factors between faces; exchange is handled by an outer iteration, so that the
+matrix stays sparse and symmetric. Steady, transient, and response at an operating point.
+
+- [ ] View factors of parallel and perpendicular plates, discs and concentric spheres: closed forms within 1e-3.
+- [ ] The same with a blocking plate: within 1e-2 of a closed form or separate ray casting.
+- [ ] Sums of a closed enclosure within 1e-3, reciprocity within 1e-12.
+- [ ] Heat flow between concentric spheres and through a radiation shield: closed form within 0.5 %.
+- [ ] Closed cavity against CalculiX, with a tolerance derived from its approximate view factors before comparing.
+- [ ] 10 000 faces in under 30 s and 4 GB on an Apple M4 Pro.
+
+## 12. Inertia relief
+
+Parts without supports: inertia balances the loads, and the displacement is relative to the mean motion of the mass. A mode of its own, never a silent
+reaction to missing supports.
+
+- [ ] Accelerated rod and disc spinning up: closed form within 1e-10, or with the expected order.
+- [ ] The choice of temporary conditions changes nothing beyond 1e-10.
+- [ ] Free heated part: same stress as with 3-2-1 supports.
+- [ ] Unsymmetric part: parity 1e-4 with CalculiX, which gets the inertia forces from a separate program.
+
+## 13. Python package
+
+Pure-Python front with a thin native module (PyO3, maturin), NumPy arrays, one description of a problem shared with the problem file, complete type annotations.
+The PyPI project needs the owner.
+
+- [ ] Same results as Rust for all CalculiX cases, within rounding.
+- [ ] No finding from `ruff`, strict `mypy`, strict `pyright` and `stubtest`, also in a small project that uses the package.
+- [ ] The installed wheel works on Linux, macOS and Windows with the oldest and newest supported Python.
+- [ ] At most 5 % more time than Rust with 200k unknowns.
+- [ ] Three tasks solved from the documentation alone by someone who has not seen the code.
+
+## 14. Demo in the browser
+
+A page in the book with the glued circuit board in 3D and sliders for loads and materials. Everything is calculated in the browser.
+
+- [ ] Same temperature and displacement as the native library, within 1e-9.
+- [ ] New result within 1 s after a slider moves; download below 3 MB.
+- [ ] Usable on a phone, with the keyboard, and in light and dark mode.
