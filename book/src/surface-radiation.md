@@ -36,7 +36,7 @@ Far apart, at more than twice the sum of their radii, the integral over the area
 
 All outer faces of the mesh can block the view, whether they exchange radiation or not. A tree of boxes finds those that reach into the space between two triangles. If there are none, nothing is hidden.
 
-Area that is covered by another part sees nothing. It is cut out first: where other faces lie in the plane of a triangle, and along the lines where they pass through it, the triangle is divided, so that every piece is covered completely or not at all. A triangle with more than 32 uncovered pieces keeps the points of the whole triangle, and those on covered area count as seeing nothing. Where faces of two parts lie in the same plane and look the same way, as those of an insert that is flush with a plate, the common area counts for only one of them.
+Area that is covered by another part sees nothing. It is cut out first: where other faces lie in the plane of a triangle, and along the lines where they pass through it, the triangle is divided, so that every piece is covered completely or not at all. A triangle with more than 32 uncovered pieces keeps the points of the whole triangle, and those on covered area count as seeing nothing. Where faces of two parts lie in the same plane and look the same way, as those of an insert that is flush with a plate, the common area counts for only one of them: the one whose surface is listed first in `ViewFactors::new`, and in an enclosure the one whose name comes first in the alphabet. If their emissivities or temperatures differ, make the plate with an opening for the insert instead, so that the choice does not matter.
 
 If something is between two triangles, the library determines how much of one triangle can be seen from some points of the other one. From a point, a blocking triangle hides what is behind it, within the three planes through the point and its edges. It does so from both sides. These shadows are cut out of the triangle one after the other, which leaves
 convex polygons. The share of the radiation that arrives at such a polygon from a small area with the normal $\mathbf{n}$ has a closed form, with the angle $\beta_k$ at which edge $k$ is seen and the normal $\mathbf{e}_k$ of the plane through the edge and the point:
@@ -53,7 +53,7 @@ arrangement is its own mirror image, both directions have the same error. As lon
 From a large triangle next to a tiny one, the few places that matter are hard to find. This shows too, because the points then also miss the known value without shadows. So after a few divisions, the result from one triangle is enough if the other one is known to be
 inaccurate. A mean of both can be wrong by a factor of two: this was the case for a chip of 1 % of the size of a coarse floor.
 
-If all 7 points see everything or nothing, six more next to the corners and edges of the triangle look for a shadow or a gap that they missed, and the triangle is divided if they find one. This is done for pairs with a factor above 0.1 %.
+If the 7 points see almost everything or almost nothing, six more next to the corners and edges of the triangle look for a shadow or a gap that they missed. The triangle is divided if one of these points sees ten times the small share, or misses it. This is done for pairs with a factor above 0.1 %.
 
 Dividing stops at 400 parts. Thin fins between large faces can need more. What then remains uncertain is added up for every face and available as `largest_uncertainty`.
 
@@ -136,7 +136,7 @@ Emissivities below 1 add another dense matrix, twice as large as the factors.
 - Curved faces exchange radiation as flat triangles between their nodes, with their smaller area. For spheres of 128, 512 and 2048 such triangles, the heat flow was 4.9 %, 1.3 % and 0.3 % too small.
 - The surfaces must be at the outside of the parts. Faces between two parts, for example at a joint, have no empty space in front of them.
 - The covered area is exact for the flat triangles, also where parts cut into each other, as those of a shaft in a bore do.
-- Parts only cover each other if they touch. Gaps of less than about $10^{-10}$ of the size of the enclosure count as contact, because they can come from rounding. If a wider gap remains, the faces on both sides must belong to the surfaces. Otherwise, the radiation into the gap counts as leaving the enclosure.
+- Parts only cover each other if they touch. Wherever two faces are less than about $10^{-10}$ of the size of the enclosure apart, they count as in contact, because such gaps can come from rounding. With coordinates of fewer digits, faces that should touch can have real gaps in places, and their radiation is calculated as for any other gap. If a wider gap remains, the faces on both sides must belong to the surfaces. Otherwise, the radiation into the gap counts as leaving the enclosure.
 - Radiation that arrives at a face outside of the given surfaces counts as leaving the enclosure, just like radiation through an opening.
 
 The [benchmarks](benchmarks.md#view-factors) compare the factors and the exchange with exact values.
