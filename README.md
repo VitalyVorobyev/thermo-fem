@@ -6,8 +6,10 @@ optical assemblies: compute the temperature field, then the deformation it cause
 It solves steady and transient heat conduction and the thermo-elastic deformation from Rust or on the command line.
 [Capabilities](https://vitalyvorobyev.github.io/thermo-fem/capabilities.html) lists what works. Before version 1.0, a new minor version can change the interface.
 
+A steady problem from a file, and what it does to a mirror:
+
 ```rust,no_run
-use thermo_fem::elastic::{ElasticLoads, Elastostatics};
+use thermo_fem::elastic::Elastostatics;
 use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::surface::SurfaceView;
 use thermo_fem::thermal::SteadyConduction;
@@ -17,16 +19,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let problem = read_problem("housing.toml")?; // or describe the models in Rust
     let mesh = problem.prepare_mesh(read_msh(&problem.mesh)?)?;
     let (_, case) = &problem.cases[0];
+    assert!(problem.transient.is_none(), "needs `TransientConduction`");
 
     let conduction = SteadyConduction::new(&mesh, &problem.model, &SparseCholesky)?;
     let temperature = conduction.solve(&case.loads())?;
 
     let model = problem.elastic.as_ref().ok_or("the problem has no supports")?;
     let elastic = Elastostatics::new(&mesh, model, &SparseCholesky)?;
-    let displacement = elastic.solve(&ElasticLoads {
-        temperature: Some(&temperature.values),
-        ..Default::default()
-    })?;
+    let displacement = elastic.solve(&case.mechanical.loads(Some(&temperature.values)))?;
 
     let motion = SurfaceView::new(&mesh, "mirror")?.rigid_fit(&displacement.values)?;
     println!("the mirror turns by {:?} rad", motion.rotation);
