@@ -595,6 +595,22 @@ fn sides(name: &str) -> impl Iterator<Item = String> {
     ["x0", "x1", "y0", "y1", "z0", "z1"].into_iter().map(move |side| format!("{name}_{side}"))
 }
 
+/// Three flush faces with steps between them. The first and the last one can be too far apart for contact, although both are in contact with the one between them.
+#[test]
+fn stacked_flush_faces() {
+    let steps = [0.0, 4e-11, 8e-11, 1.6e-10, 2.4e-10, -8e-11, -1.6e-10];
+    for (first, second) in steps.iter().flat_map(|&first| steps.map(|second| (first, second))) {
+        let case = format!("steps {first:e} and {second:e}");
+        let inserts = [[[0.3, 0.3, -0.1], [0.6, 0.7, first]], [[0.35, 0.25, -0.1], [0.7, 0.6, second]]];
+        let factors = furnished(&inserts, 1, &case);
+        // Of the three faces, as much is covered as lies in others: 0.12 and 0.1225 m² of the plate and the 0.075 m² that the inserts have in common, which two of the three lose.
+        let common = covered(&factors, "room_z0")
+            + 0.12 * covered(&factors, "box0_z1")
+            + 0.1225 * covered(&factors, "box1_z1");
+        check(&case, common, 0.12 + 0.1225, 1e-8);
+    }
+}
+
 /// View factors of all sides of a unit room and of the cuboids `boxes` in it, given by two corners. What the room should lose is lost nowhere: every face sends everything to the enclosure.
 fn furnished(boxes: &[[Vector; 2]], cells: usize, case: &str) -> ViewFactors {
     let factors = furnished_with_noise(boxes, cells, 0.0, 0, case);
@@ -641,12 +657,14 @@ fn rounded_coordinates_in_many_cases() {
 
 fn check_rounded(noises: &[f64], seeds: u64) {
     let on_the_floor = [[0.3, 0.3, 0.0], [0.6, 0.7, 0.3]];
-    let arrangements: [(&str, &[[Vector; 2]]); 5] = [
+    let arrangements: [(&str, &[[Vector; 2]]); 7] = [
         ("box", &[on_the_floor]),
         ("column", &[[[0.3, 0.3, 0.0], [0.6, 0.7, 1.0]]]),
         ("stack", &[on_the_floor, [[0.35, 0.4, 0.3], [0.7, 0.65, 0.5]]]),
         ("insert", &[[[0.3, 0.3, -0.1], [0.6, 0.7, 0.0]]]),
         ("overlapping", &[[[0.2, 0.2, 0.0], [0.6, 0.6, 0.3]], [[0.5, 0.3, 0.1], [0.8, 0.5, 0.3]]]),
+        ("three in a plane", &[[[0.3, 0.3, -0.1], [0.6, 0.7, 0.0]], [[0.35, 0.25, -0.1], [0.7, 0.6, 0.0]]]),
+        ("at a wall", &[[[0.8, 0.6, 0.1], [1.0, 1.1, 0.6]], [[0.9, 0.4, 0.5], [1.0, 0.9, 1.0]]]),
     ];
     let mut failed = Vec::new();
     for (name, boxes) in arrangements {

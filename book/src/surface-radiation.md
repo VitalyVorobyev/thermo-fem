@@ -127,12 +127,12 @@ let error = factors.largest_deficit(); // without an opening
 let uncertain = factors.largest_uncertainty();
 ```
 
-Time and memory grow with the square of the number of faces. A box in a room, 10 000 faces together, takes 15 to 20 s on an Apple M4 Pro, and the factors need 0.4 GB. Curved faces take up to 16 times as long, because each one counts as four. Many shadows take longer as well: eight thin fins in a room with 780 faces need about as long as the 10 000 faces above. More than 30 000 faces are refused.
+Time and memory grow with the square of the number of faces. A box in a room, 10 000 faces together, takes 15 to 20 s on an Apple M4 Pro, and the factors need 0.4 GB. Curved faces take up to 16 times as long, because each one counts as four. Many shadows take longer as well: eight thin fins in a room with 780 faces need as long as the 10 000 faces above, or longer. More than 30 000 faces are refused.
 
 Emissivities below 1 add another dense matrix, twice as large as the factors.
 
 - Emissivities do not depend on temperature, wavelength or direction. Mirrors and windows cannot be described.
-- The irradiation is constant on each face. Small hot parts close to a wall need faces there that are smaller than their distance.
+- The irradiation is constant on each face. Small hot parts close to a wall need faces there that are smaller than their distance. Below a part with a narrow gap to a wall, the faces of the wall should end at the edge of the part: on a plate with an emissivity of 0.3 under such a box, faces of half the plate's width gave 8 % too much heat loss, those of an eighth 3 %, and faces that end at the edge 0.8 %. Parts in contact do not have this error.
 - Curved faces exchange radiation as flat triangles between their nodes, with their smaller area. For spheres of 128, 512 and 2048 such triangles, the heat flow was 4.9 %, 1.3 % and 0.3 % too small.
 - The surfaces must be at the outside of the parts. Faces between two parts, for example at a joint, have no empty space in front of them.
 - The covered area is exact for the flat triangles, also where parts cut into each other, as those of a shaft in a bore do.

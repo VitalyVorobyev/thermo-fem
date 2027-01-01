@@ -47,121 +47,167 @@ pub(super) const CONTACT: f64 = 10.0;
 /// Sine of the angle between two faces up to which the distance between them decides about contact. For larger angles, the distance reaches [`CONTACT`] so close to the line where they meet that it makes no difference.
 const PARALLEL: f64 = 1e-3;
 
-/// Another face that is nearly parallel to a triangle and in contact with it at least in places.
+/// Largest distance, in contact distances, of faces that can belong to one stack. Every face of a stack is in contact with the next one, but not with all.
+const STACK: f64 = 8.0;
+
+/// Another face that is nearly parallel to a triangle and close to it.
+///
+/// Only the distance between the planes at a place counts for contact. It is the same from both sides, apart from the square of the angle between them, so both decide alike, however the coordinates are
+/// rounded. The distance of corners would not do: the plane of a small triangle can be far off at the corners of a large one.
 struct Neighbour<'t> {
     triangle: &'t Triangle,
+    index: Option<usize>,
     sides: [Plane; 3],
     plane: Plane,
     /// Whether the two look at each other. Otherwise, they look the same way.
     is_facing: bool,
-    /// Whether the other one of two flush faces has the common area.
-    is_first: bool,
+    /// Where the two overlap.
+    common: Polygon,
+    /// Lowest and highest position there.
+    range: [f64; 2],
 }
 
 impl<'t> Neighbour<'t> {
-    /// Finds out whether the face `other` touches the `triangle`, and adds the lines at which this changes. If it touches it wherever they overlap, there are none, and `true` is returned.
-    ///
-    /// Only the distance between the two planes at a place counts. It is the same from both sides, apart from the square of the angle between them. If one face is covered there, so is the other one, however the coordinates
-    /// are rounded. The distance of corners would not do: the plane of a small triangle can be far off at the corners of a large one.
+    /// Nothing if the two do not overlap or are farther apart than `reach`.
     fn new(
         triangle: &Triangle,
-        (other, is_first): (&'t Triangle, bool),
-        [tolerance, contact]: [f64; 2],
-        lines: &mut Vec<[[f64; 3]; 2]>,
-    ) -> Option<(Self, bool)> {
+        other: &'t Triangle,
+        index: Option<usize>,
+        tolerance: f64,
+        reach: f64,
+    ) -> Option<Self> {
         let sides = sides(other);
-        let mut common = Polygon::new(&triangle.corners);
-        for side in &sides {
-            common = common.cut(side, tolerance)[0]?;
-        }
-        let plane = other.front();
+        let common = clipped(Polygon::new(&triangle.corners), &sides, tolerance)?;
         let is_facing = dot(other.normal, triangle.normal) < 0.0;
-        let heights = || common.corners().iter().map(|&x| plane.height(x));
-        let (low, high) =
-            heights().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), h| (a.min(h), b.max(h)));
-        // Behind a facing one is inside its part. Between two flush faces, contact ends on both sides.
-        let is_open = low > contact || !is_facing && high < -contact;
-        if is_open {
-            return None;
-        }
-        let is_whole = high <= contact && (is_facing || low >= -contact);
-        if !is_whole {
-            let [a, b, c] = other.corners;
-            lines.extend([[a, b], [b, c], [c, a]]);
-            lines.extend(level(&common, &plane, contact));
-            if !is_facing {
-                lines.extend(level(&common, &plane, -contact));
-            }
-        }
-        Some((Self { triangle: other, sides, plane, is_facing, is_first }, is_whole))
+        let mut found =
+            Self { triangle: other, index, sides, plane: other.front(), is_facing, common, range: [0.0; 2] };
+        let positions = common.corners().iter().map(|&x| found.position(x));
+        let [low, high] =
+            positions.fold([f64::INFINITY, f64::NEG_INFINITY], |[a, b], p| [a.min(p), b.max(p)]);
+        found.range = [low, high];
+        (low <= reach && high >= -reach).then_some(found)
     }
 
-    /// Distance in m by which the triangle is in front of this face at `x`, if they are in contact there.
-    fn height(&self, x: [f64; 3], contact: f64) -> Option<f64> {
+    /// Distance in m by which this face is in front of the triangle at `x`.
+    fn position(&self, x: [f64; 3]) -> f64 {
         let height = self.plane.height(x);
-        (height.abs() <= contact && is_inside(&self.sides, x)).then_some(height)
+        if self.is_facing { height } else { -height }
     }
 }
 
-/// Where a polygon has the `height` above a plane.
-fn level(polygon: &Polygon, plane: &Plane, height: f64) -> Option<[[f64; 3]; 2]> {
+fn clipped(polygon: Polygon, sides: &[Plane; 3], tolerance: f64) -> Option<Polygon> {
+    sides.iter().try_fold(polygon, |part, side| part.cut(side, tolerance)[0])
+}
+
+/// Where a linear function has the `value` in a polygon.
+fn level(polygon: &Polygon, function: impl Fn([f64; 3]) -> f64, value: f64) -> Option<[[f64; 3]; 2]> {
     let crossing = |[a, b]: [[f64; 3]; 2]| {
-        let [from, to] = [a, b].map(|x| plane.height(x) - height);
+        let [from, to] = [a, b].map(|x| function(x) - value);
         ((from < 0.0) != (to < 0.0)).then(|| between(a, b, from / (from - to)))
     };
     let mut ends = polygon.edges().filter_map(crossing);
     Some([ends.next()?, ends.next()?])
 }
 
+/// Adds the lines on a triangle at which it can change which of its neighbours are in contact with it or with each other.
+fn divide_by_contact(
+    neighbours: &[Neighbour<'_>],
+    contact: f64,
+    tolerance: f64,
+    lines: &mut Vec<[[f64; 3]; 2]>,
+) {
+    // Neighbours that are everywhere behind the triangle, in contact or in front, each facing or flush. Common edges of such a group divide nothing.
+    let mut groups: [[Vec<&Triangle>; 2]; 3] = Default::default();
+    for neighbour in neighbours {
+        let [low, high] = neighbour.range;
+        let group = if high < -contact {
+            0
+        } else if low >= -contact && high <= contact {
+            1
+        } else if low > contact {
+            2
+        } else {
+            let [a, b, c] = neighbour.triangle.corners;
+            lines.extend([[a, b], [b, c], [c, a]]);
+            for value in [-contact, contact] {
+                lines.extend(level(&neighbour.common, |x| neighbour.position(x), value));
+            }
+            continue;
+        };
+        groups[group][usize::from(neighbour.is_facing)].push(neighbour.triangle);
+    }
+    groups.iter().flatten().for_each(|others| lines.extend(outline(others)));
+
+    let low = neighbours.iter().map(|one| one.range[0]).fold(f64::INFINITY, f64::min);
+    let high = neighbours.iter().map(|one| one.range[1]).fold(f64::NEG_INFINITY, f64::max);
+    if high - low <= contact {
+        return;
+    }
+    for (i, one) in neighbours.iter().enumerate() {
+        for other in &neighbours[..i] {
+            let [low, high] = [one.range[0] - other.range[1], one.range[1] - other.range[0]];
+            for value in [-contact, contact].into_iter().filter(|value| low < *value && *value < high) {
+                if let Some(common) = clipped(one.common, &other.sides, tolerance) {
+                    lines.extend(level(&common, |x| one.position(x) - other.position(x), value));
+                }
+            }
+        }
+    }
+}
+
+/// Distance in m from a triangle, at its point `x`, to the outermost face of the stack that it belongs to there. Nothing if the triangle is covered by this stack.
+///
+/// A stack are faces of which each is in contact with the next one. All of them must decide alike, which single pairs would not ensure: the first and the last one may not be in contact. If some look at the
+/// others, all are covered. Otherwise all look the same way, and of those in contact with the outermost one, the first in the enclosure has the area.
+fn exposed(index: usize, neighbours: &[Neighbour<'_>], x: [f64; 3], contact: f64) -> Option<f64> {
+    let here = neighbours.iter().filter(|other| is_inside(&other.sides, x));
+    let mut here: Vec<_> = here.map(|other| (other.position(x), Some(other))).collect();
+    here.push((0.0, None));
+    here.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut stacks = here.chunk_by(|a, b| b.0 - a.0 <= contact);
+    let stack = stacks.find(|stack| stack.iter().any(|(_, other)| other.is_none()))?;
+    let (outermost, _) = *stack.last()?;
+    let has_area = stack.iter().all(|&(position, other)| {
+        other.is_none_or(|other| {
+            let comes_first = outermost - position <= contact && other.index.is_some_and(|i| i < index);
+            !other.is_facing && !comes_first
+        })
+    });
+    (has_area && outermost <= contact).then_some(outermost)
+}
+
 /// Finds the part of triangle `index` of an enclosure that lies on or inside another part. `outer` are all outer faces of the mesh.
 ///
-/// Where faces of two parts lie in the same plane and look the same way, only the first one counts, so that the area does not radiate twice.
+/// Where faces of several parts lie in the same plane and look the same way, only one counts, so that the area does not radiate twice.
 ///
 /// The triangle is divided along the outlines of others that touch it, and along the lines where others pass through it or end in it. So every piece is covered completely or not at all, and one point shows which.
 pub(super) fn covered(index: usize, triangle: &Triangle, outer: &[Blocker], tolerance: f64) -> Covered {
     let front = triangle.front();
     let contact = CONTACT * tolerance;
+    let reach = STACK * contact;
     let (mut neighbours, mut lines) = (Vec::new(), Vec::new());
-    // Those that touch wherever they overlap, facing and flush. Their common edges divide nothing.
-    let mut whole = [Vec::new(), Vec::new()];
     for Blocker { triangle: other, index: of_other } in outer {
         if *of_other == Some(index)
-            || front.height(other.centre).abs() > other.radius + contact
-            || length(minus(other.centre, triangle.centre)) > other.radius + triangle.radius
+            || front.height(other.centre).abs() > other.radius + reach
+            || length(minus(other.centre, triangle.centre)) > other.radius + triangle.radius + reach
         {
             continue;
         }
         if length(cross(other.normal, triangle.normal)) < PARALLEL {
-            let other = (other, of_other.is_some_and(|other| other < index));
-            if let Some((found, is_whole)) = Neighbour::new(triangle, other, [tolerance, contact], &mut lines)
-            {
-                if is_whole {
-                    whole[usize::from(found.is_facing)].push(found.triangle);
-                }
-                neighbours.push(found);
-            }
+            neighbours.extend(Neighbour::new(triangle, other, *of_other, tolerance, reach));
         } else if let Some(line) = line_in_plane(other, other.corners.map(|x| front.height(x)), contact) {
             lines.push(line);
         }
     }
-    whole.iter().for_each(|others| lines.extend(outline(others)));
+    divide_by_contact(&neighbours, contact, tolerance, &mut lines);
     let mut free = vec![Polygon::new(&triangle.corners)];
     for line in joined(lines, contact) {
         free = free.iter().flat_map(|piece| divided(*piece, &line, triangle.normal, tolerance)).collect();
     }
     let is_covered = |x: [f64; 3]| {
-        // How far flush faces are in front of this one. Beyond them, no other part can be taken for theirs.
-        let mut ahead = 0.0_f64;
-        for neighbour in &neighbours {
-            if let Some(height) = neighbour.height(x, contact) {
-                if neighbour.is_facing || neighbour.is_first {
-                    return true;
-                }
-                ahead = ahead.max(-height);
-            }
-        }
-        // Just in front of the face, so that the part it belongs to is not around the point.
-        let x = std::array::from_fn(|i| x[i] + (ahead + tolerance) * triangle.normal[i]);
+        let Some(outermost) = exposed(index, &neighbours, x, contact) else { return true };
+        // Just in front of the stack, so that none of the parts it belongs to is around the point.
+        let x = std::array::from_fn(|i| x[i] + (outermost + tolerance) * triangle.normal[i]);
         outer.iter().map(|face| solid_angle(&face.triangle, x)).sum::<f64>() > 2.0 * PI
     };
     let mut areas = Vec::new();
