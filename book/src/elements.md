@@ -18,8 +18,8 @@ gradients {{#cite ciarlet1972interpolation}}. Re-entrant corners and the edges o
 
 Mid-edge nodes may lie on the true surface, which gives curved elements. The convergence order is kept as long as they move away from the edge
 midpoint only by an amount of order $h^2$ {{#cite ciarlet1972combined}}, and general constructions with optimal order exist
-{{#cite lenoir1986optimal}}. Too much curvature can turn an element inside out, so the determinant of the element mapping must be positive at all
-quadrature points and nodes.
+{{#cite lenoir1986optimal}}. Too much curvature can turn an element inside out, so the determinant of the element mapping must be positive
+everywhere. `thermo-fem` checks this for the whole element, not only at its nodes.
 
 ## Quadrature
 
