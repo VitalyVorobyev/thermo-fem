@@ -124,8 +124,11 @@ const COARSER: [f64; 7] = {
 /// Estimated error, as a share of the smaller area, above which the triangles are divided.
 const ACCURACY: f64 = 1e-5;
 
-/// Number of times that a triangle is divided into four, at most.
-const MAX_DIVISIONS: usize = 3;
+/// Number of parts of a triangle above which it is not divided any more.
+const MAX_PARTS: usize = 400;
+
+/// Number of parts above which the result from one triangle counts if the other one is known to be inaccurate. Before, both must agree, because all points of one may miss a small shadow.
+const ENOUGH_PARTS: usize = 10;
 
 /// Number of blockers above which a few points decide whether anything can be seen at all, if the unobstructed `A F` is below [`SMALL`] times the smaller area. This saves most of the time for fine meshes.
 const MANY: usize = 12;
@@ -148,14 +151,70 @@ pub(super) struct Side<'t> {
     pub part: &'t Polygon,
 }
 
-/// Share of `value`, the unobstructed `A F` in m² of two triangles, that no face blocks. All lengths below `tolerance` in m count as rounding errors.
-pub(super) fn visible_share<'b>(
+/// Part of a triangle with the radiation from there that reaches the other one and that would do so if nothing were between, by the rule and by the coarser one.
+struct Part {
+    triangle: Triangle,
+    sums: [[f64; 2]; 2],
+}
+
+/// Share that can be seen from one side.
+struct Estimate {
+    /// Nothing if the side has no points.
+    share: Option<f64>,
+    /// In m².
+    error: f64,
+}
+
+/// The parts that one side is divided into.
+struct Sampled(Vec<Part>);
+
+impl Sampled {
+    fn share(&self) -> Option<f64> {
+        let [free, all] = self.0.iter().fold([0.0; 2], |sum, part| add(sum, part.sums[0]));
+        (all > 0.0).then(|| (free / all).clamp(0.0, 1.0))
+    }
+
+    /// What the difference between both rules in a part changes in the share, in m². Where everything or nothing is hidden, this is zero, however inaccurate the sums are.
+    fn error_of(part: &Part, share: f64) -> f64 {
+        let [fine, coarse] = part.sums.map(|[free, all]| free - share * all);
+        (fine - coarse).abs()
+    }
+
+    /// `value` is the exact `A F` with nothing between. If points are too far apart to notice where most of the radiation comes from, their sum misses it.
+    fn estimate(&self, value: f64) -> Estimate {
+        let Some(share) = self.share() else { return Estimate { share: None, error: value } };
+        let all: f64 = self.0.iter().map(|part| part.sums[0][1]).sum();
+        let errors: f64 = self.0.iter().map(|part| Self::error_of(part, share)).sum();
+        let is_mixed = self.0.iter().any(|part| part.sums[0][0] != share * part.sums[0][1]);
+        Estimate { share: Some(share), error: errors + if is_mixed { (all - value).abs() } else { 0.0 } }
+    }
+
+    /// Divides the parts with the largest errors. Those of the sum without shadows count too, because shadows could be missed there.
+    fn divide(&mut self, mut sample: impl FnMut(&Triangle) -> [[f64; 2]; 2]) {
+        let share = self.share().unwrap_or(0.0);
+        let error =
+            |part: &Part| Self::error_of(part, share) + 0.1 * (part.sums[0][1] - part.sums[1][1]).abs();
+        let largest = self.0.iter().map(error).fold(0.0, f64::max);
+        let (divided, mut kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.0).into_iter().partition(|part| error(part) >= 0.25 * largest);
+        let quarters = divided.iter().flat_map(|part| part.triangle.quarters());
+        kept.extend(quarters.map(|triangle| Part { sums: sample(&triangle), triangle }));
+        self.0 = kept;
+    }
+}
+
+fn add(sum: [f64; 2], part: [f64; 2]) -> [f64; 2] {
+    [sum[0] + part[0], sum[1] + part[1]]
+}
+
+/// Part of `value`, the unobstructed `A F` in m² of two triangles, that no face blocks, and its error as far as it could not be reduced to [`ACCURACY`]. All lengths below `tolerance` in m count as rounding errors.
+pub(super) fn visible_part<'b>(
     blockers: &'b Blockers,
     sides: [Side<'_>; 2],
     value: f64,
     tolerance: f64,
     work: &mut Work<'b>,
-) -> f64 {
+) -> [f64; 2] {
     let Work { planes, candidates, visible, next } = work;
     planes.clear();
     candidates.clear();
@@ -164,12 +223,12 @@ pub(super) fn visible_share<'b>(
     blockers.inside(planes, tolerance, candidates);
     candidates.retain(|face| !sides.iter().any(|side| face.index == Some(side.index)));
     if candidates.is_empty() {
-        return 1.0;
+        return [value, 0.0];
     }
 
     // Visible and total radiation from parts of a triangle that are in front of the other one.
-    let mut seen = |from: Side<'_>, to: Side<'_>, triangle: &Triangle, points: &[QuadraturePoint<2>]| {
-        // With the rule and with the coarser one.
+    let mut seen = |side: usize, triangle: &Triangle, points: &[QuadraturePoint<2>]| {
+        let (from, to) = (sides[side], sides[1 - side]);
         let mut sums = [[0.0; 2]; 2];
         for (point, coarser) in points.iter().zip(COARSER) {
             let x = triangle.at(point.xi);
@@ -186,45 +245,52 @@ pub(super) fn visible_share<'b>(
                 }
             }
             let free: f64 = visible.iter().map(|part| part.seen_from(x, from.triangle.normal)).sum();
+            // The weights add up to 1/2, the area of the reference triangle.
             for (sums, weight) in sums.iter_mut().zip([point.weight, coarser]) {
-                sums[0] += triangle.area * weight * free;
-                sums[1] += triangle.area * weight * all;
+                *sums = add(*sums, [free, all].map(|seen| 2.0 * triangle.area * weight * seen));
             }
         }
         sums
     };
-    let add = |sum: [f64; 2], part: [f64; 2]| [sum[0] + part[0], sum[1] + part[1]];
-    let mut shares = |parts: &[Vec<Triangle>; 2], points: &[QuadraturePoint<2>]| {
-        [(sides[0], sides[1], &parts[0]), (sides[1], sides[0], &parts[1])].map(|(from, to, parts)| {
-            let sums = parts.iter().map(|part| seen(from, to, part, points));
-            sums.fold([[0.0; 2]; 2], |sum, part| [add(sum[0], part[0]), add(sum[1], part[1])])
-                .map(|[free, all]| (all > 0.0).then(|| (free / all).clamp(0.0, 1.0)))
-        })
-    };
 
-    let mut parts = sides.map(|side| side.part.triangles());
+    let whole = sides.map(|side| side.part.triangles());
     let smaller = f64::min(sides[0].triangle.area, sides[1].triangle.area);
     if candidates.len() > MANY && value < SMALL * smaller {
-        let few = shares(&parts, TRI_3.points);
-        if few.iter().all(|few| few[0] == Some(0.0)) {
-            return 0.0;
+        let mut few = |side: usize| {
+            let parts = whole[side].iter().map(|part| seen(side, part, TRI_3.points)[0]);
+            parts.fold([0.0; 2], add)
+        };
+        if [few(0), few(1)].iter().all(|[free, all]| *free == 0.0 && *all > 0.0) {
+            return [0.0; 2];
         }
     }
-    for division in 0..=MAX_DIVISIONS {
-        let found = shares(&parts, TRI_7.points);
-        // Both sides agree by symmetry if the pair is its own mirror image, whatever the error. A part as thin as the rounding errors has no points.
-        let all = || found.iter().flatten().flatten().copied();
-        let [low, high] = [all().fold(1.0, f64::min), all().fold(0.0, f64::max)];
-        if (high - low) * value <= ACCURACY * smaller || division == MAX_DIVISIONS {
-            return match found.map(|[share, _]| share) {
-                [Some(first), Some(second)] => f64::midpoint(first, second),
-                [Some(share), None] | [None, Some(share)] => share,
-                [None, None] => 1.0,
-            };
+    let mut sampled = [0, 1].map(|side| {
+        let part =
+            |triangle: &Triangle| Part { triangle: *triangle, sums: seen(side, triangle, TRI_7.points) };
+        Sampled(whole[side].iter().map(part).collect())
+    });
+    let accuracy = ACCURACY * smaller;
+    loop {
+        let found = [0, 1].map(|side| sampled[side].estimate(value));
+        // From a large triangle next to a small one, the few places that matter are hard to find. So one side is enough, if the other one agrees within its own error.
+        let (best, other) =
+            if found[0].error <= found[1].error { (&found[0], &found[1]) } else { (&found[1], &found[0]) };
+        // A part as thin as the rounding errors has no points.
+        let Some(share) = best.share else { return [value, 0.0] };
+        let difference = other.share.map_or(0.0, |other| (share - other).abs() * value);
+        let is_divided = sampled.iter().any(|parts| parts.0.len() > ENOUGH_PARTS);
+        let allowed = if is_divided { other.error } else { 0.0 };
+        let error = best.error.max(difference - allowed);
+        if error <= accuracy {
+            return [share * value, 0.0];
         }
-        parts = parts.map(|part| part.iter().flat_map(Triangle::quarters).collect());
+        if sampled.iter().all(|parts| parts.0.is_empty() || parts.0.len() >= MAX_PARTS) {
+            return [share * value, error];
+        }
+        for (side, parts) in sampled.iter_mut().enumerate().filter(|(_, parts)| parts.0.len() < MAX_PARTS) {
+            parts.divide(|triangle| seen(side, triangle, TRI_7.points));
+        }
     }
-    1.0
 }
 
 /// Takes what `blocker` hides from `x` away from the `visible` parts. A face also hides what is behind it if it is seen from inside its body: where a part stands on a surface, its other faces hide everything from the points

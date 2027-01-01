@@ -186,14 +186,15 @@ impl Polygon {
     }
 }
 
-/// Ratio of the distance of the centres to the sum of the radii above which 3 x 3 points give `A F` within 2e-6 of the smaller area, and the one for 7 x 7 points.
+/// Ratio of the distance of the centres to the sum of the radii above which 3 x 3 points give `A F` within about 1e-5 of the smaller area, and the one for 7 x 7 points.
 const FAR: [f64; 2] = [4.0, 2.0];
 
 /// `A F` in m² from `a` to `b` or back, if nothing is between. `parts` are those in front of the other triangle.
 pub(super) fn exchange_area([a, b]: [&Triangle; 2], parts: [&Polygon; 2], is_cut: bool) -> f64 {
     let ratio = length(minus(a.centre, b.centre)) / (a.radius + b.radius);
     let value = if is_cut || ratio <= FAR[1] {
-        contours(parts)
+        // The numerical integral runs along the edges of the smaller triangle, where the other factor is smoother.
+        contours(if a.radius <= b.radius { parts } else { [parts[1], parts[0]] })
     } else if ratio > FAR[0] {
         areas([a, b], TRI_3.points)
     } else {

@@ -52,7 +52,7 @@ fn flat_area(mesh: &Mesh, surface: &str) -> f64 {
 }
 
 /// View factors between `surfaces`, after a check of what holds in every arrangement: all lie between 0 and 1, the share to the surroundings is what
-/// remains, and both directions of each pair belong to the same exchanged heat.
+/// remains without the covered area, and both directions of each pair belong to the same exchanged heat.
 fn view_factors(mesh: &Mesh, surfaces: &[&str], case: &str) -> ViewFactors {
     let factors = ViewFactors::new(mesh, surfaces).unwrap_or_else(|error| panic!("{case}: {error}"));
     let faces: usize =
@@ -63,7 +63,7 @@ fn view_factors(mesh: &Mesh, surfaces: &[&str], case: &str) -> ViewFactors {
         assert!(shares.iter().all(|f| (-ROUNDING..=1.0 + SUM).contains(f)), "{case}: from {from} {shares:?}");
         let rest = factors.to_surroundings(from).expect("given surface");
         assert!(
-            (rest - (1.0 - shares.iter().sum::<f64>())).abs() < ROUNDING,
+            (rest + covered(&factors, from) - (1.0 - shares.iter().sum::<f64>())).abs() < ROUNDING,
             "{case}: {from} to surroundings"
         );
         for (to, share) in surfaces.iter().zip(shares) {
@@ -80,6 +80,10 @@ fn view_factors(mesh: &Mesh, surfaces: &[&str], case: &str) -> ViewFactors {
 
 fn between(factors: &ViewFactors, from: &str, to: &str) -> f64 {
     factors.between(from, to).unwrap_or_else(|| panic!("no view factor from {from} to {to}"))
+}
+
+fn covered(factors: &ViewFactors, surface: &str) -> f64 {
+    factors.covered(surface).unwrap_or_else(|| panic!("no covered share of {surface}"))
 }
 
 fn check(case: &str, value: f64, expected: f64, limit: f64) {
@@ -489,8 +493,91 @@ fn box_on_a_plate() {
             ] {
                 check(&format!("{case}, {from} to {to}"), between(&factors, from, to), expected, limit);
             }
+            assert!((covered(&factors, "lower_z1") - 0.25).abs() < ROUNDING, "{case}: covered plate");
+            assert!(covered(&factors, "box_x0").abs() < ROUNDING, "{case}: free side");
         }
     }
+}
+
+/// The same box, turned and sunk by 0.1 into the plate. Its sides cut through the faces of the plate, and a fifth of each is inside. No limit is known for the covered area from the points, which
+/// are about 1/40 of an edge apart.
+#[test]
+fn box_sunk_into_a_plate() {
+    for degree in DEGREES {
+        let case = format!("sunk box, {degree:?}");
+        let (sin, cos) = 0.3_f64.sin_cos();
+        let turned = |[x, y, z]: Vector| [0.5 + cos * x - sin * y, 0.5 + sin * x + cos * y, z];
+        let standing = cuboid(degree, "box", [-0.25, -0.25, -0.1], [0.25, 0.25, 0.4], [2, 2, 2]);
+        let lower = cuboid(degree, "lower", [0.0, 0.0, -0.2], [1.0, 1.0, 0.0], [3, 3, 1]);
+        let mesh = mesh(join([lower, moved(standing, turned)]));
+        let factors = view_factors(&mesh, &["lower_z1", "box_x0", "box_z0", "box_z1"], &case);
+        check(&case, covered(&factors, "lower_z1"), 0.25, 5e-3);
+        check(&case, covered(&factors, "box_x0"), 0.2, 5e-3);
+        check(&case, covered(&factors, "box_z0"), 1.0, ROUNDING);
+        check(&case, covered(&factors, "box_z1"), 0.0, ROUNDING);
+    }
+}
+
+/// Room of 1 x 1 x `height` with walls of 0.2 and their surfaces `room_x0` to `room_z1`.
+fn room(height: f64, cells: usize) -> MeshData {
+    let size = [1.0, 1.0, height];
+    let planes = size.map(|size| {
+        let inside = (0..=cells).map(|i| size * i as f64 / cells as f64);
+        [-0.2].into_iter().chain(inside).chain([size + 0.2]).collect::<Vec<_>>()
+    });
+    let is_inside = |x: Vector| x.iter().zip(size).all(|(x, size)| (-1e-9..size + 1e-9).contains(x));
+    let mut room = without(&grid(Degree::Linear, [&planes[0], &planes[1], &planes[2]]), is_inside);
+    for (d, axis) in ["x", "y", "z"].into_iter().enumerate() {
+        for (side, at) in [(0, 0.0), (1, size[d])] {
+            let select = |x: Vector| is_inside(x) && (x[d] - at).abs() < 1e-9;
+            add_outer_faces(&mut room, &format!("{axis}{side}"), select);
+        }
+    }
+    part(room, "room")
+}
+
+/// Names of the six sides of a cuboid.
+fn sides(name: &str) -> impl Iterator<Item = String> {
+    ["x0", "x1", "y0", "y1", "z0", "z1"].into_iter().map(move |side| format!("{name}_{side}"))
+}
+
+/// A chip of 0.01 x 0.01 x 0.003 and another part beside it on the floor of a unit room, which is a single cell wide. From the whole floor, hardly any point sees where the exchange takes place. The expected values come
+/// from separate ray casting with 8e7 rays and have a standard error of 4e-5 and 6e-5.
+#[test]
+fn chip_on_a_coarse_floor() {
+    const S: f64 = 0.01;
+    let chip = cuboid(Degree::Linear, "chip", [0.41, 0.43, 0.0], [0.41 + S, 0.43 + S, 0.3 * S], [2, 2, 1]);
+    let beside = ([0.41 + 1.5 * S, 0.43 - 0.5 * S, 0.0], [0.41 + 2.0 * S, 0.43 + 1.5 * S, 2.0 * S]);
+    let beside = cuboid(Degree::Linear, "part", beside.0, beside.1, [1, 2, 2]);
+    for cells in [1, 4] {
+        let case = format!("chip, {cells} cells");
+        let names: Vec<String> = ["room", "chip", "part"].into_iter().flat_map(sides).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mesh = mesh(join([room(1.0, cells), chip.clone(), beside.clone()]));
+        let factors = view_factors(&mesh, &names, &case);
+        check(&case, between(&factors, "chip_x1", "room_z0"), 0.369_66, 2e-4);
+        check(&case, between(&factors, "part_x0", "room_z0"), 0.405_90, 3e-4);
+        assert!((covered(&factors, "chip_z0") - 1.0).abs() < ROUNDING, "{case}: covered chip");
+        check_closed(&factors, &case);
+    }
+}
+
+/// Eight thin fins stand on the floor of a room whose walls are one cell wide. Every wall sees the others between the fins.
+#[test]
+fn fins_in_a_coarse_room() {
+    let names: Vec<String> = (0..8).map(|i| format!("fin{i}")).collect();
+    let fin = |(i, name): (usize, &String)| {
+        let x = 0.06 + 0.115 * i as f64;
+        cuboid(Degree::Linear, name, [x, 0.1, 0.0], [x + 0.01, 0.9, 0.4], [1, 1, 1])
+    };
+    let mesh = mesh(join(names.iter().enumerate().map(fin).chain([room(0.5, 1)])));
+    let all: Vec<String> = names.iter().map(String::as_str).chain(["room"]).flat_map(sides).collect();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let factors = view_factors(&mesh, &all, "fins");
+    let feet = 8.0 * 0.01 * 0.8;
+    assert!((covered(&factors, "room_z0") - feet).abs() < ROUNDING, "feet of the fins");
+    assert!(factors.largest_uncertainty() > 0.0, "the limit for the error is too strict for these faces");
+    check_closed(&factors, "fins");
 }
 
 /// A slit of 0.1 x 1 in a plate halfway between a unit square and a square of 3 x 3, which takes everything that passes. For a thin plate, this is the view

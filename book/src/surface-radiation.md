@@ -13,7 +13,7 @@ $$
 where $r$ is the distance between two points, $\theta$ the angle between their connection and the normal of the face, and $V$ is 1 if the points see each other and 0 otherwise. Two properties follow:
 
 - $A_i F_{ij} = A_j F_{ji}$. The library calculates this product once for each pair, so it is the same from both sides.
-- In an enclosure without an opening, $\sum_j F_{ij} = 1$. Calculated factors satisfy this only approximately. The largest difference is reported and not corrected, because it is the only measure of the error that is always available.
+- In an enclosure without an opening, $\sum_j F_{ij} = 1$, except where another part stands on face $i$. From there, nothing can be seen, so the covered share of the face is missing in the sum. Calculated factors satisfy this only approximately. The largest difference is reported and not corrected, because it is the only measure of the error that is always available.
 
 Small errors of these sums can matter. In an example of a room, sums between 0.97 and 1.01 caused errors of the heat flux between 13 % and 376 % {{#cite taylor1993uncertainty}}.
 
@@ -34,7 +34,7 @@ Far apart, at more than twice the sum of their radii, the integral over the area
 
 ## Shadows
 
-All outer faces of the mesh can block the view, whether they exchange radiation or not. A tree of boxes finds those that reach into the space between two triangles. If there are none, the value above is exact.
+All outer faces of the mesh can block the view, whether they exchange radiation or not. A tree of boxes finds those that reach into the space between two triangles. If there are none, nothing is hidden.
 
 Otherwise, the library determines how much of one triangle can be seen from some points of the other one. From a point, a blocking triangle hides what is behind it, within the three planes through the point and its edges. It does so from both sides, so that where one part stands on another, the covered area sees nothing. These shadows are cut out of the triangle one after the other, which leaves
 convex polygons. The share of the radiation that arrives at such a polygon from a small area with the normal $\mathbf{n}$ has a closed form, with the angle $\beta_k$ at which edge $k$ is seen and the normal $\mathbf{e}_k$ of the plane through the edge and the point:
@@ -43,12 +43,17 @@ $$
 F = \frac{1}{2\pi} \sum_k \beta_k \, \mathbf{n} \cdot \mathbf{e}_k .
 $$
 
-So only the integral over the points is approximate. In a comparison, cutting shadows with 25 points was more accurate than testing 10 000 single rays {{#cite walton2002calculation}}.
+In a comparison, cutting shadows with 25 points was more accurate than testing 10 000 single rays {{#cite walton2002calculation}}.
 
-The visible share is calculated with 7 points on each of the two triangles. Two estimates of the error decide whether both are divided into four, up to three times: the difference between both directions, and the one from a rule with fewer points. The first alone is not enough. If the
-arrangement is its own mirror image, both directions have the same error.
+The visible share is calculated with 7 points on each of the two triangles. Two things show how large its error is: the difference between both directions, and the difference from a rule with fewer points. The first alone is not enough. If the
+arrangement is its own mirror image, both directions have the same error. As long as the error is above $10^{-5}$ of the smaller area, the parts of the triangles with the largest errors are divided into four.
 
-If many faces are between two small triangles, whose factor is below 1 % without them, three points on each are checked first. If these see nothing of the other triangle, the pair counts as hidden. This can miss a narrow gap.
+From a large triangle next to a tiny one, the few places that matter are hard to find. This shows too, because the points then also miss the known value without shadows. So after a few divisions, the result from one triangle is enough if the other one is known to be
+inaccurate. A mean of both can be wrong by a factor of two: this was the case for a chip of 1 % of the size of a coarse floor.
+
+Dividing stops at 400 parts. Thin fins between large faces can need more. What then remains uncertain is added up for every face and available as `largest_uncertainty`.
+
+If many faces are between two small triangles, whose factor is below 1 % without them, three points on each are checked first. If these see nothing of the other triangle, the pair counts as hidden. This can miss a narrow gap. The same holds for a gap that none of the first points sees, for example between two walls that meet at a corner, past a body that almost fills it.
 
 ## Use
 
@@ -57,12 +62,15 @@ use thermo_fem::enclosure::ViewFactors;
 
 let factors = ViewFactors::new(&mesh, &["lid", "chip", "walls"])?;
 let share = factors.between("chip", "lid");
+let covered = factors.covered("lid");
 let error = factors.largest_deficit(); // without an opening
+let uncertain = factors.largest_uncertainty();
 ```
 
-Time and memory grow with the square of the number of faces. A box in a room, 10 000 faces together, takes 13 s on an Apple M4 Pro, and the factors need 0.4 GB. Curved faces take up to 16 times as long, because each one counts as four. More than 30 000 faces are refused.
+Time and memory grow with the square of the number of faces. A box in a room, 10 000 faces together, takes 15 to 20 s on an Apple M4 Pro, and the factors need 0.4 GB. Curved faces take up to 16 times as long, because each one counts as four. Many shadows take longer as well: eight thin fins in a room with 780 faces need about as long as the 10 000 faces above. More than 30 000 faces are refused.
 
 - The surfaces must be at the outside of the parts. Faces between two parts, for example at a joint, have no empty space in front of them.
+- The covered area is exact where flat faces lie on each other. Where the flat triangles of curved faces cut through each other, for example at a shaft in a bore, it is accurate to about 1 % of the face.
 - Radiation that arrives at a face outside of the given surfaces counts as leaving the enclosure, just like radiation through an opening.
 
 The [benchmarks](benchmarks.md#view-factors) compare the factors with exact values.
