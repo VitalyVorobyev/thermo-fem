@@ -156,6 +156,33 @@ impl SymmetricMatrix {
         Self { pattern: Arc::new(Pattern { row_starts, columns }), values }
     }
 
+    /// Matrix from the entries on and above the diagonal of each row, with ascending columns.
+    pub(crate) fn from_upper_rows(rows: &[Vec<(usize, f64)>]) -> Self {
+        let mut row_starts = vec![0; rows.len() + 1];
+        for (row, entries) in rows.iter().enumerate() {
+            row_starts[row + 1] += entries.len();
+            let below = entries.iter().filter(|(column, _)| *column > row);
+            below.for_each(|&(column, _)| row_starts[column + 1] += 1);
+        }
+        (0..rows.len()).for_each(|row| row_starts[row + 1] += row_starts[row]);
+        let count = row_starts[rows.len()];
+        let (mut columns, mut values, mut next) = (vec![0; count], vec![0.0; count], row_starts.clone());
+        let mut write = |row: usize, column: usize, value: f64| {
+            (columns[next[row]], values[next[row]]) = (column, value);
+            next[row] += 1;
+        };
+        // Rows above write first, so the columns of every row ascend.
+        for (row, entries) in rows.iter().enumerate() {
+            for &(column, value) in entries {
+                write(row, column, value);
+                if column > row {
+                    write(column, row, value);
+                }
+            }
+        }
+        Self::from_rows(row_starts, columns, values)
+    }
+
     /// Rows and columns `kept`, which must ascend, renumbered by their positions there.
     pub(crate) fn submatrix(&self, kept: &[usize]) -> Self {
         let mut position = vec![None; self.size()];

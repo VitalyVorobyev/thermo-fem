@@ -6,6 +6,7 @@ pub mod elasticity;
 pub mod exact;
 pub mod meshes;
 pub mod quadrature;
+pub mod ties;
 
 /// The code in the README compiles.
 #[cfg(doctest)]

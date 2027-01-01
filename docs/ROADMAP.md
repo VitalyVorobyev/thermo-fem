@@ -148,11 +148,11 @@ temperature field. An expansion table needs its reference temperature.
 Two named surfaces are tied, bonded or with a conductance, so that parts can be meshed one by one. Mortar coupling with the dependent side eliminated;
 matrices stay symmetric positive definite. Ties are declared, never guessed.
 
-- [ ] Patch tests across a tilted interface that does not match, constant strain and constant heat flux: within 1e-10.
-- [ ] Manufactured solution: order 3 in T and u with cells 1:3 and 3:1.
+- [ ] Patch tests across a tilted interface that does not match, constant strain and constant heat flux: within 1e-10. Measured for T: 1e-13, also for a flux that varies linearly.
+- [ ] Manufactured solution: order 3 in T and u with cells 1:3 and 3:1. Measured for T: 3.00 and 3.01, gradient 1.91 and 1.93, with errors of the field with exact nodal values.
 - [ ] The six rigid motions give no force, also across curved faces.
 - [ ] Lens bonded into a cell by a thin, nearly incompressible layer: within 1 % of the matching mesh.
-- [ ] Conductance across a joint that does not match: temperature jump within 1e-10 in one dimension.
+- [x] Conductance across a joint that does not match: temperature jump within 1e-10 in one dimension (4e-14 of the range).
 - [ ] Multigrid needs at most 1.5 times the iterations of the matching mesh.
 
 ## 11. Radiation between surfaces

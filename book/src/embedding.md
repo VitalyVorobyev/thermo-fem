@@ -64,7 +64,7 @@ of them, steady and transient, with and without deformation:
 ```
 
 `prepare_mesh` is necessary. It finds names that do not match, and separates the parts at joints with a [conductance](heat-conduction.md), where the temperature jumps.
-Without problem files, call `Mesh::split` for such joints.
+Without problem files, call `Mesh::split` for such joints. If the meshes of two parts do not match, `Mesh::with_ties` [ties](ties.md) their surfaces.
 
 In transient problems, the callback receives every accepted step, and the calculation keeps none of them. With an error, the callback can end the calculation, for example when a limit is reached or the user cancels.
 

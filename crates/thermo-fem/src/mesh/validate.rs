@@ -3,11 +3,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    Elements, Face, Facet, GroupKind, Mesh, MeshData, MeshError, NodeSet, Region, Surface, Triangles,
+    Elements, Face, Facet, GroupKind, Mesh, MeshData, MeshError, NodeSet, Region, Surface, TiedSurfaces,
+    Triangles,
 };
 use crate::element::{GeometryError, TET_EDGES, TET4_FACES, Tet4, check_everywhere, map_volume};
 
-pub(super) fn build(data: MeshData) -> Result<Mesh, MeshError> {
+pub(super) fn build(data: MeshData, ties: &[TiedSurfaces]) -> Result<Mesh, MeshError> {
     let MeshData { nodes, node_tags, elements, element_tags, regions, surfaces, node_sets } = data;
     if elements.is_empty() {
         return Err(MeshError::NoElements);
@@ -31,7 +32,7 @@ pub(super) fn build(data: MeshData) -> Result<Mesh, MeshError> {
         Elements::Tet10(all) => match_edges(all, &node_tags, &element_tags)?,
     };
     let faces = match_faces(&elements, &element_regions, &element_tags)?;
-    check_coincidence(&nodes, &elements, &node_tags)?;
+    check_coincidence(&nodes, &elements, &node_tags, &faces, &TiedSides::new(&surfaces, ties)?)?;
 
     check_names(GroupKind::Surface, surfaces.iter().map(|s| s.0.as_str()))?;
     let surfaces = surfaces
@@ -54,7 +55,55 @@ pub(super) fn build(data: MeshData) -> Result<Mesh, MeshError> {
         surfaces,
         node_sets: node_sets.into_iter().map(|(name, nodes)| NodeSet { name, nodes }).collect(),
         split: Vec::new(),
+        ties: Vec::new(),
     })
+}
+
+/// Checks the elements again after nodes have moved.
+pub(super) fn check_moved(mesh: &Mesh) -> Result<(), MeshError> {
+    check_shapes(&mesh.nodes, &mesh.elements)
+        .map_err(|(e, _)| MeshError::TieFoldsElement { element: mesh.element_tags[e] })
+}
+
+/// Faces by the sorted nodes at their corners, with the position of their tie and whether they are on its dependent side, and all nodes of them.
+#[derive(Default)]
+struct TiedSides {
+    faces: HashMap<[usize; 3], (usize, bool)>,
+    nodes: HashSet<usize>,
+}
+
+impl TiedSides {
+    fn new(surfaces: &[(String, Triangles)], ties: &[TiedSurfaces]) -> Result<Self, MeshError> {
+        let mut sides = Self::default();
+        for (i, tie) in ties.iter().enumerate() {
+            if tie.dependent == tie.independent {
+                let (tie, surface) = (tie.name.clone(), tie.dependent.clone());
+                return Err(MeshError::TiedToItself { tie, surface });
+            }
+            for (name, is_dependent) in [(&tie.dependent, true), (&tie.independent, false)] {
+                let Some((_, triangles)) = surfaces.iter().find(|(other, _)| other == name) else {
+                    return Err(MeshError::TieSurface { tie: tie.name.clone(), surface: name.clone() });
+                };
+                let all: Vec<&[usize]> = match triangles {
+                    Triangles::Tri3(all) => all.iter().map(|nodes| &nodes[..]).collect(),
+                    Triangles::Tri6(all) => all.iter().map(|nodes| &nodes[..]).collect(),
+                };
+                for nodes in all {
+                    sides.faces.insert(sorted([nodes[0], nodes[1], nodes[2]]), (i, is_dependent));
+                    sides.nodes.extend(nodes);
+                }
+            }
+        }
+        Ok(sides)
+    }
+
+    /// Whether two faces are on opposite sides of one tie.
+    fn are_tied(&self, a: &[usize; 3], b: &[usize; 3]) -> bool {
+        match (self.faces.get(a), self.faces.get(b)) {
+            (Some(a), Some(b)) => a.0 == b.0 && a.1 != b.1,
+            _ => false,
+        }
+    }
 }
 
 fn check_tags(what: &'static str, count: usize, tags: &[u64]) -> Result<(), MeshError> {
@@ -244,7 +293,15 @@ fn match_faces(
 
 /// Finds nodes at the same place: parts that touch without being connected, or a part that was not cut out
 /// of the one around it.
-fn check_coincidence(nodes: &[[f64; 3]], elements: &Elements, node_tags: &[u64]) -> Result<(), MeshError> {
+/// Nodes of `tied` surfaces may coincide: with those of the other side, and where two parts meet at the edge of a third one. But no two faces may, unless a tie connects them.
+fn check_coincidence(
+    nodes: &[[f64; 3]],
+    elements: &Elements,
+    node_tags: &[u64],
+    faces: &HashMap<[usize; 3], Facet>,
+    tied: &TiedSides,
+) -> Result<(), MeshError> {
+    let is_tied = |a: usize, b: usize| tied.nodes.contains(&a) && tied.nodes.contains(&b);
     let distance = |a: usize, b: usize| {
         let squares = nodes[a].iter().zip(nodes[b]).map(|(a, b)| (a - b).powi(2));
         squares.sum::<f64>().sqrt()
@@ -257,18 +314,46 @@ fn check_coincidence(nodes: &[[f64; 3]], elements: &Elements, node_tags: &[u64])
     // Nodes closer than the tolerance are in the same or in neighbouring cells of this grid.
     let cell = |n: usize| nodes[n].map(|x| (x / tolerance).floor() as i64);
     let mut cells: HashMap<[i64; 3], usize> = HashMap::with_capacity(nodes.len());
+    // Further nodes of a cell, which only ties allow.
+    let mut more: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+    // Nodes at the place of each node.
+    let mut partners: HashMap<usize, Vec<usize>> = HashMap::new();
     for n in 0..nodes.len() {
         let [x, y, z] = cell(n);
         for i in 0..27 {
             let shift = |c: i64, step: i64| c.saturating_add(i / step % 3 - 1);
-            let neighbour = cells.get(&[shift(x, 1), shift(y, 3), shift(z, 9)]);
-            if let Some(&other) = neighbour.filter(|&&other| distance(other, n) <= tolerance) {
-                return Err(MeshError::CoincidentNodes { nodes: [other, n].map(|n| node_tags[n]) });
+            let cell = [shift(x, 1), shift(y, 3), shift(z, 9)];
+            let near = cells.get(&cell).into_iter().chain(more.get(&cell).into_iter().flatten()).copied();
+            for other in near.filter(|&other| distance(other, n) <= tolerance) {
+                if !is_tied(other, n) {
+                    return Err(MeshError::CoincidentNodes { nodes: [other, n].map(|n| node_tags[n]) });
+                }
+                partners.entry(n).or_default().push(other);
+                partners.entry(other).or_default().push(n);
             }
         }
-        cells.insert([x, y, z], n);
+        if let Some(other) = cells.insert([x, y, z], n) {
+            more.entry([x, y, z]).or_default().push(other);
+        }
     }
-    Ok(())
+
+    let none = Vec::new();
+    let of_node = |n: usize| partners.get(&n).unwrap_or(&none);
+    let coincident = faces.keys().flat_map(|face| {
+        let [a, b, c] = face.map(of_node);
+        let others =
+            a.iter().flat_map(move |&a| b.iter().flat_map(move |&b| c.iter().map(move |&c| [a, b, c])));
+        others.map(move |other| (face, other))
+    });
+    let untied = coincident.filter(|(face, other)| {
+        let other = sorted(*other);
+        faces.contains_key(&other) && !tied.are_tied(face, &other)
+    });
+    // The order of the faces is arbitrary.
+    match untied.map(|(face, other)| [face[0], other[0]]).min() {
+        Some(nodes) => Err(MeshError::CoincidentNodes { nodes: nodes.map(|n| node_tags[n]) }),
+        None => Ok(()),
+    }
 }
 
 /// Finds the element faces of all triangles of a surface.

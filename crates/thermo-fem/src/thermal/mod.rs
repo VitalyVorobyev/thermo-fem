@@ -12,13 +12,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub use transient::{Interval, StepStatistics, TimeMethod, TransientConduction, TransientTemperature};
 
 use crate::assembly::SymmetricMatrix;
-use crate::constraint::Elimination;
+use crate::constraint::{Conditions, Elimination, residual};
 use crate::element::quadrature::{QuadratureRule, TET_1, TET_4, TRI_7};
 use crate::element::{ReferenceElement, TET4_FACES, Tet4, Tet10, Tri3, Tri6, map_surface, map_volume};
 use crate::integrate::{self, Point, dot, face_array, length};
 use crate::linsolve::{Analysis, Factorization, LinearSolver, SolveError, Structure, Unknown};
 use crate::material::{Conductivity, HeatCapacity};
-use crate::mesh::{Elements, Face, Facet, LookupError, Mesh, Region, Surface};
+use crate::mesh::{
+    Elements, Face, Facet, LookupError, Mesh, MeshError, Pair, Region, Surface, Tie, TiePoint,
+};
 use crate::table::Table;
 use radiation::Equations;
 use variable::{Before, Derivative, Variable};
@@ -205,6 +207,10 @@ struct System<'a> {
     radiators: BTreeMap<String, (&'a Surface, f64)>,
     /// Surfaces at which the mesh is split and their conductances.
     interfaces: BTreeMap<String, (&'a Surface, f64)>,
+    /// Ties with a conductance.
+    joints: BTreeMap<String, (&'a Tie, f64)>,
+    /// Names of the other ties, in the order of the elimination.
+    bonded: Vec<String>,
     /// Nodes with a prescribed temperature by name; a node can have several names.
     prescribed: BTreeMap<String, Vec<usize>>,
     /// Conductivities that depend on the temperature.
@@ -306,6 +312,7 @@ pub struct HeatBalance {
     /// Through interfaces with a conductance, positive if it flows out of the side whose normal is that of the surface, see
     /// [`Facet::face`](crate::mesh::Facet::face). This heat stays in the body and is not part of the sums.
     /// Where a surface has the same region on both sides, this direction is arbitrary for each facet, and the sum has no meaning.
+    /// Through a [tie](crate::mesh::Tie), bonded or with a conductance, it is positive from the dependent to the independent side.
     pub interfaces: BTreeMap<String, f64>,
 }
 
@@ -324,6 +331,17 @@ pub enum ThermalError {
     /// The mesh has both a surface and a node set of this name.
     #[error("`{0}` is the name of a surface and of a node set")]
     AmbiguousName(String),
+    /// A condition is given on a surface that is tied to another one.
+    #[error("surface `{name}` has a condition, but belongs to the tie `{tie}`; divide it in the mesh")]
+    TiedSurface {
+        /// Name of the surface.
+        name: String,
+        /// Name of the tie.
+        tie: String,
+    },
+    /// Prescribed temperatures leave a tie without enough vertices of its own.
+    #[error(transparent)]
+    Tie(MeshError),
     /// A split surface has no conductance.
     #[error("the mesh is split at `{0}`, which needs a conductance")]
     MissingConductance(String),
@@ -535,6 +553,15 @@ impl HeatBalance {
         self.flows().filter(|&flow| flow > 0.0).sum()
     }
 
+    /// Adds the flows that hold a solution: at nodes with a prescribed temperature under the names in `owners`, and through bonded ties.
+    fn add_reactions(&mut self, owners: &[Option<&str>], system: &System<'_>, residual: &[f64]) {
+        let reactions = system.elimination.reactions(residual);
+        self.add_prescribed(owners, &reactions.prescribed);
+        for (tie, [flow, ..]) in system.bonded.iter().zip(reactions.ties) {
+            *self.interfaces.entry(tie.clone()).or_default() -= flow;
+        }
+    }
+
     /// Adds the flows at nodes with a prescribed temperature under the names in `owners`.
     fn add_prescribed(&mut self, owners: &[Option<&str>], flows: &[f64]) {
         for (owner, flow) in owners.iter().zip(flows) {
@@ -628,7 +655,7 @@ impl<'a> SteadyConduction<'a> {
         let (values, owners) = self.system.prescribed_values(case, Instant::Steady)?;
         let solution = factorization.solve(&elimination.reduce_load(matrix, &load, &values))?;
         let mut temperature = elimination.expand(&solution.values, &values);
-        heat.add_prescribed(&owners, &elimination.reactions(matrix, &load, &temperature));
+        heat.add_reactions(&owners, &self.system, &residual(matrix, &load, &temperature));
         self.system.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         temperature.iter_mut().for_each(|value| *value += case.reference);
         if !case.is_change {
@@ -712,6 +739,7 @@ impl<'a> System<'a> {
             if surface.facets().iter().any(|facet| facet.opposite.is_some()) {
                 return Err(ThermalError::InternalSurface(name.clone()));
             }
+            check_untied(mesh, surface)?;
             films.insert(name.clone(), (surface, value));
         }
         let mut radiators = BTreeMap::new();
@@ -723,16 +751,21 @@ impl<'a> System<'a> {
             if surface.facets().iter().any(|facet| facet.opposite.is_some()) {
                 return Err(ThermalError::InternalRadiation(name.clone()));
             }
+            check_untied(mesh, surface)?;
             radiators.insert(name.clone(), (surface, value));
         }
-        let mut interfaces = BTreeMap::new();
+        let (mut interfaces, mut joints) = (BTreeMap::new(), BTreeMap::new());
         for (name, &value) in &model.conductances {
+            if !(value >= 0.0 && value.is_finite()) {
+                return Err(ThermalError::Conductance { name: name.clone(), value });
+            }
+            if let Some(tie) = mesh.tie(name) {
+                joints.insert(name.clone(), (tie, value));
+                continue;
+            }
             let surface = mesh.find_surface(name)?;
             if !mesh.is_split(surface) {
                 return Err(ThermalError::NotSplit(name.clone()));
-            }
-            if !(value >= 0.0 && value.is_finite()) {
-                return Err(ThermalError::Conductance { name: name.clone(), value });
             }
             interfaces.insert(name.clone(), (surface, value));
         }
@@ -763,16 +796,48 @@ impl<'a> System<'a> {
         let (constant, variable): (Vec<_>, _) =
             (conductivities.iter().map(constant).collect(), Variable::new(mesh, conductivities, capacities));
         let matrix = match mesh.elements() {
-            Elements::Tet4(elements) => {
-                assemble::<Tet4, Tri3, 4, 3, 6>(mesh, elements, &TET_1, &constant, &films, &interfaces)
-            }
-            Elements::Tet10(elements) => {
-                assemble::<Tet10, Tri6, 10, 6, 12>(mesh, elements, &TET_4, &constant, &films, &interfaces)
-            }
+            Elements::Tet4(elements) => assemble::<Tet4, Tri3, 4, 3, 6>(
+                mesh,
+                elements,
+                &TET_1,
+                &constant,
+                &films,
+                &interfaces,
+                &joints,
+            ),
+            Elements::Tet10(elements) => assemble::<Tet10, Tri6, 10, 6, 12>(
+                mesh,
+                elements,
+                &TET_4,
+                &constant,
+                &films,
+                &interfaces,
+                &joints,
+            ),
         };
-        let all: Vec<_> = prescribed.values().flatten().copied().collect();
-        let elimination = Elimination::new(matrix.size(), &all);
-        Ok(Self { mesh, films, radiators, interfaces, prescribed, variable, matrix, elimination })
+        let all: BTreeSet<_> = prescribed.values().flatten().copied().collect();
+        let (mut bonded, mut conditions) = (Vec::new(), Vec::new());
+        for tie in mesh.ties().iter().filter(|tie| !joints.contains_key(tie.name())) {
+            let is_prescribed = |node: usize| all.contains(&node);
+            let weights = tie.weights.without(mesh.nodes(), is_prescribed, is_prescribed);
+            let weights = weights.ok_or_else(|| ThermalError::Tie(tie.too_coarse()))?;
+            bonded.push(tie.name().to_owned());
+            conditions.push(Conditions::of_values(&weights));
+        }
+        let all: Vec<_> = all.into_iter().collect();
+        let elimination = Elimination::with_ties(matrix.size(), &all, conditions);
+        Ok(Self {
+            mesh,
+            films,
+            radiators,
+            interfaces,
+            joints,
+            bonded,
+            prescribed,
+            variable,
+            matrix,
+            elimination,
+        })
     }
 
     /// Whether one matrix serves all temperatures.
@@ -836,7 +901,14 @@ impl<'a> System<'a> {
             radiation: zeros(self.radiators.keys()),
             fluxes: zeros(loads.fluxes.keys()),
             sources: zeros(loads.sources.keys()),
-            interfaces: zeros(self.interfaces.keys()),
+            interfaces: self
+                .mesh
+                .ties()
+                .iter()
+                .map(Tie::name)
+                .chain(self.interfaces.keys().map(String::as_str))
+                .map(|name| (name.to_owned(), 0.0))
+                .collect(),
         }
     }
 
@@ -896,6 +968,7 @@ impl<'a> System<'a> {
             if surface.facets().iter().any(|&facet| self.mesh.is_open(facet)) {
                 return Err(ThermalError::FluxAtInterface(name.clone()));
             }
+            check_untied(self.mesh, surface)?;
             let mut total = 0.0;
             integrate_surface(self.mesh, surface, |point| {
                 let flow = value.at("heat flux", name, point.position, time)? * point.measure;
@@ -948,6 +1021,19 @@ impl<'a> System<'a> {
             }
             *heat.interfaces.entry(name.clone()).or_default() += total;
         }
+        for (name, &(tie, conductance)) in &self.joints {
+            let jump = |pair: &Pair, point: &TiePoint| {
+                let values = [0, 1].map(|side| {
+                    let nodes = self.mesh.face_nodes(pair.faces[side]);
+                    nodes.zip(face_shape(self.mesh, point.xi[side])).map(|(node, n)| n * temperature[node])
+                });
+                let [dependent, independent] = values.map(Iterator::sum::<f64>);
+                (dependent - independent) * point.measure
+            };
+            let total: f64 =
+                tie.pairs.iter().flat_map(|pair| pair.points.iter().map(|p| jump(pair, p))).sum();
+            *heat.interfaces.entry(name.clone()).or_default() += conductance * total;
+        }
         Ok(())
     }
 
@@ -961,6 +1047,11 @@ impl<'a> System<'a> {
         if !temperature.iter().copied().chain(heat.flows()).all(f64::is_finite) {
             return Err(SolveError::NotFinite("the solution").into());
         }
+        self.check_temperatures(temperature, reference)
+    }
+
+    /// Checks that all temperatures, given relative to `reference`, are above absolute zero and inside the tables of the properties.
+    fn check_temperatures(&self, temperature: &[f64], reference: f64) -> Result<(), ThermalError> {
         let lowest = temperature.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1));
         match lowest {
             Some((node, &lowest)) if lowest + reference <= 0.0 => Err(ThermalError::BelowAbsoluteZero {
@@ -1153,7 +1244,7 @@ fn check_names<'n>(
 /// temperature it would give depends on the mesh. For the same reason, a surface holds only the parts that have a
 /// face on it, while a node set is an explicit choice and holds every part at its nodes.
 fn check_connected(
-    System { mesh, films, radiators, interfaces, .. }: &System<'_>,
+    System { mesh, films, radiators, interfaces, joints, .. }: &System<'_>,
     prescribed: &BTreeSet<String>,
 ) -> Result<(), ThermalError> {
     let elements = mesh.elements();
@@ -1190,6 +1281,11 @@ fn check_connected(
         let [a, b] = [facet.face, opposite].map(|face| representative(&mut parent, face.element));
         parent[a] = b;
     }
+    let insulates = |tie: &&Tie| joints.get(tie.name()).is_some_and(|(_, conductance)| *conductance == 0.0);
+    for pair in mesh.ties().iter().filter(|tie| !insulates(tie)).flat_map(|tie| &tie.pairs) {
+        let [a, b] = pair.faces.map(|face| representative(&mut parent, face.element));
+        parent[a] = b;
+    }
     let mut is_held = vec![false; elements.len()];
     let prescribed_surfaces = prescribed.iter().filter_map(|name| mesh.surface(name));
     let exchanging = films.values().chain(radiators.values()).map(|(surface, _)| *surface);
@@ -1216,8 +1312,32 @@ fn check_connected(
     }
 }
 
+/// Shape functions of the faces of the mesh, as many as they have nodes.
+fn face_shape(mesh: &Mesh, xi: [f64; 2]) -> impl Iterator<Item = f64> {
+    let mut shape = [0.0; 6];
+    let count = match mesh.elements() {
+        Elements::Tet4(_) => {
+            shape[..3].copy_from_slice(&Tri3::values(xi));
+            3
+        }
+        Elements::Tet10(_) => {
+            shape = Tri6::values(xi);
+            6
+        }
+    };
+    shape.into_iter().take(count)
+}
+
+/// A condition on a surface would also act on the part of it that the other side of a tie covers.
+fn check_untied(mesh: &Mesh, surface: &Surface) -> Result<(), ThermalError> {
+    match mesh.tie_at(surface) {
+        Some(tie) => Err(ThermalError::TiedSurface { name: surface.name().into(), tie: tie.name().into() }),
+        None => Ok(()),
+    }
+}
+
 /// Assembles `∫ ∇N·k∇N dV + ∫ h N N dA` for volume elements `V` with faces `S`, and for interfaces `∫ h_c ΔN ΔN dA` with
-/// the jump `ΔN`, which is `N` on the first side and `-N` on the other one. `NI` is twice `NS`.
+/// the jump `ΔN`, which is `N` on the first side and `-N` on the other one. `NI` is twice `NS`. `joints` are interfaces between faces that do not match.
 fn assemble<V, S, const NV: usize, const NS: usize, const NI: usize>(
     mesh: &Mesh,
     elements: &[[usize; NV]],
@@ -1225,6 +1345,7 @@ fn assemble<V, S, const NV: usize, const NS: usize, const NI: usize>(
     conductivities: &[[[f64; 3]; 3]],
     films: &BTreeMap<String, (&Surface, f64)>,
     interfaces: &BTreeMap<String, (&Surface, f64)>,
+    joints: &BTreeMap<String, (&Tie, f64)>,
 ) -> SymmetricMatrix
 where
     V: ReferenceElement<3, NV>,
@@ -1236,9 +1357,19 @@ where
             (surface.facets().iter().map(|&f| both_sides(mesh, f)).collect(), conductance)
         })
         .collect();
+    let joints: Vec<(Vec<[usize; NI]>, &Tie, f64)> = joints
+        .values()
+        .map(|&(tie, conductance)| {
+            let nodes = |pair: &Pair| {
+                let sides = pair.faces.map(|face| face_array::<NS>(mesh, face));
+                std::array::from_fn(|a| sides[a / NS][a % NS])
+            };
+            (tie.pairs.iter().map(nodes).collect(), tie, conductance)
+        })
+        .collect();
     let groups = elements.iter().map(|nodes| &nodes[..]);
-    let groups =
-        groups.chain(interfaces.iter().flat_map(|(facets, _)| facets.iter().map(|nodes| &nodes[..])));
+    let pairs = interfaces.iter().map(|(facets, _)| facets).chain(joints.iter().map(|(pairs, ..)| pairs));
+    let groups = groups.chain(pairs.flatten().map(|nodes| &nodes[..]));
     let mut matrix = SymmetricMatrix::with_pattern(mesh.nodes().len(), groups);
     let conduction = |element: usize| {
         let x = elements[element].map(|node| mesh.nodes()[node]);
@@ -1294,6 +1425,23 @@ where
             Ok::<_, std::convert::Infallible>(local)
         };
         let Ok(()) = matrix.add(facets, exchange);
+    }
+    for (pairs, tie, conductance) in &joints {
+        let exchange = |pair: usize| {
+            let mut local = [[0.0; NI]; NI];
+            for point in &tie.pairs[pair].points {
+                let shapes = point.xi.map(S::values);
+                let jump: [f64; NI] =
+                    std::array::from_fn(|a| if a < NS { shapes[0][a] } else { -shapes[1][a - NS] });
+                for b in 0..NI {
+                    for a in 0..=b {
+                        local[a][b] += conductance * point.measure * jump[a] * jump[b];
+                    }
+                }
+            }
+            Ok::<_, std::convert::Infallible>(local)
+        };
+        let Ok(()) = matrix.add(pairs, exchange);
     }
     matrix
 }

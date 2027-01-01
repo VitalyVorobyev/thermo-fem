@@ -7,15 +7,18 @@
 //!
 //! Parts are connected by the nodes of common faces. Coincident nodes that are not shared are an error; parts
 //! that are meant to be separate need a real gap. Parts that touch or overlap without any coincident
-//! nodes are not recognized and stay unconnected.
+//! nodes are not recognized and stay unconnected, unless their surfaces are [tied](Mesh::with_ties).
 
 mod error;
 mod split;
+mod tie;
 mod validate;
 
 use std::collections::{BTreeSet, HashSet};
 
 pub use error::{GroupKind, MeshError};
+pub(crate) use tie::{Edge, Multiplier, Pair, TiePoint, Weights};
+pub use tie::{Tie, TiedSurfaces};
 
 use crate::element::{
     ReferenceElement, TET4_FACES, TET10_FACES, Tet4, Tet10, Tri3, Tri6, map_surface, map_volume, quadrature,
@@ -188,6 +191,7 @@ pub struct Mesh {
     node_sets: Vec<NodeSet>,
     /// Names of the surfaces at which the mesh is split.
     split: Vec<String>,
+    ties: Vec<Tie>,
 }
 
 impl Mesh {
@@ -196,7 +200,48 @@ impl Mesh {
     /// # Errors
     /// The first check that fails.
     pub fn new(data: MeshData) -> Result<Self, MeshError> {
-        validate::build(data)
+        validate::build(data, &[])
+    }
+
+    /// Like [`new`](Self::new), and ties pairs of surfaces whose triangles do not match, for parts that were meshed one by one. Each part of the dependent surface follows the face of the other
+    /// one that lies opposite, so a surface can be larger than the other. Faces belong to the tie if they are close, see [`TiedSurfaces::max_gap`], and their normals point at each other. Others are left out without an error, so check [`Tie::covered_area`].
+    ///
+    /// Nodes of both surfaces may coincide, but must not be shared. If the surfaces do not fit exactly, as with curved ones, the nodes of the dependent
+    /// surface move so that gaps and overlaps vanish on average, as they have to for a rotation of the whole body to fit.
+    ///
+    /// Ties are for heat conduction. [`ElasticError::Tied`](crate::elastic::ElasticError::Tied) refuses them.
+    ///
+    /// Choose the surface that lies entirely on the other one as the dependent one, and then the one with the smaller elements. A dependent surface with much larger elements makes the equations dense, which takes a lot of memory.
+    ///
+    /// # Errors
+    /// The first check that fails. A surface of a tie must lie on the boundary and may belong to one tie only.
+    pub fn with_ties(data: MeshData, ties: &[TiedSurfaces]) -> Result<Self, MeshError> {
+        let mut mesh = validate::build(data, ties)?;
+        if !ties.is_empty() {
+            tie::tie(&mut mesh, ties)?;
+            validate::check_moved(&mesh)?;
+        }
+        Ok(mesh)
+    }
+
+    /// Ties between surfaces, in the given order.
+    pub fn ties(&self) -> &[Tie] {
+        &self.ties
+    }
+
+    /// The tie called `name`.
+    pub fn tie(&self, name: &str) -> Option<&Tie> {
+        self.ties.iter().find(|tie| tie.name() == name)
+    }
+
+    /// The first tie that contains a face of the surface.
+    pub(crate) fn tie_at(&self, surface: &Surface) -> Option<&Tie> {
+        let key = |face: Face| (face.element, face.local);
+        let faces: HashSet<_> = surface.facets().iter().map(|facet| key(facet.face)).collect();
+        self.ties.iter().find(|tie| {
+            let sides = [tie.dependent(), tie.independent()].map(|name| self.surface(name));
+            sides.into_iter().flatten().flat_map(Surface::facets).any(|f| faces.contains(&key(f.face)))
+        })
     }
 
     /// Splits the mesh at internal surfaces, so that each side has its own nodes there. This makes room for a jump of the
@@ -211,9 +256,11 @@ impl Mesh {
     /// open without its neighbour is refused.
     ///
     /// # Errors
-    /// If a surface is unknown or not inside the body, or its sides stay connected everywhere.
+    /// If a surface is unknown or not inside the body, or its sides stay connected everywhere. Also if it cuts a tied surface so that a part of it is too small for the tie.
     pub fn split(&self, surfaces: &[&str]) -> Result<Self, MeshError> {
-        split::split(self, surfaces)
+        let mut mesh = split::split(self, surfaces)?;
+        tie::update(&mut mesh)?;
+        Ok(mesh)
     }
 
     /// Whether the mesh is [split](Self::split) at a surface.

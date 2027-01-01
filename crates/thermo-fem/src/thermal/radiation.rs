@@ -11,6 +11,7 @@ use super::{
     TemperatureChange, ThermalError, ThermalLoads, face_array, integrate_surface,
 };
 use crate::assembly::SymmetricMatrix;
+use crate::constraint::residual;
 use crate::element::quadrature::TRI_7;
 use crate::element::{ReferenceElement, Tri3, Tri6, map_surface};
 use crate::linsolve::{Analysis, Factorization, MAX_BACKWARD_ERROR, SolveError};
@@ -184,7 +185,6 @@ impl System<'_> {
 
     /// Newton's method from a given temperature.
     fn iterate<'l>(&self, begin: Begin<'l>, analysis: &dyn Analysis) -> Result<Solved<'l>, ThermalError> {
-        let free = self.elimination.free();
         let Begin { case: given, temperature, mut warmer } = begin;
         // A uniform start says nothing about the gradients that the exact derivative needs.
         let mut is_uniform = warmer.is_some();
@@ -199,7 +199,7 @@ impl System<'_> {
             let frozen = self.with_conduction(&self.matrix, 1.0, temperature, case.reference);
             let symmetric = self.tangent(&frozen, 1.0, temperature, case.reference);
             let tangent = self.elimination.reduce_matrix(&symmetric);
-            let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
+            let reduced = self.elimination.reduce(net);
             // An iterative solver finds out only while it solves.
             let solved = analysis.factorize(tangent).and_then(|factorization| {
                 let direction = factorization.solve_correction(&reduced)?;
@@ -319,9 +319,9 @@ impl System<'_> {
         let given = Case { loads, reference: low.midpoint(high), is_change: false };
         let (_, heat) = self.load(given, Instant::Steady)?;
         let free = self.elimination.free();
-        let [start, high_start] = self.starts(given, high, &heat).map(|start| {
-            self.elimination.expand(&vec![start; free.len()], &vec![0.0; self.mesh.nodes().len()])
-        });
+        let [start, high_start] = self
+            .starts(given, high, &heat)
+            .map(|start| self.elimination.with_uniform(start, &vec![0.0; self.mesh.nodes().len()]));
         let begin = Begin { case: given, temperature: start, warmer: Some(high_start) };
         let solved = match self.iterate(begin.clone(), analysis) {
             Err(ThermalError::NoConvergence { .. }) if !self.variable.is_empty() => {
@@ -334,12 +334,13 @@ impl System<'_> {
         // The last step was relative to the iterate before it. If this was far away, rounding errors remain that one more correction
         // removes. The last tangent is accurate enough for it. If it cannot be calculated or is not small, it consists of rounding errors itself. The result is checked either way.
         let Iterate { case, load, mut temperature, net } = iterate;
-        let rest: Vec<_> = free.iter().map(|&i| net[i]).collect();
+        let rest = self.elimination.reduce(&net);
         // Only a complete solution checks whether rounding could change it. With radiation, the residual decides.
         if self.radiators.is_empty() {
             // Relative to the given temperatures. From the middle of the solution, a weakly held uniform change would be invisible.
             let shift = case.reference - given.reference;
-            let solution: Vec<_> = free.iter().map(|&node| temperature[node] + shift).collect();
+            let solution: Vec<_> = temperature.iter().map(|value| value + shift).collect();
+            let solution = self.elimination.restrict(&solution);
             factorization.solve(&factorization.matrix().multiply(&solution))?;
         }
         if let Ok(correction) = factorization.solve_correction(&rest) {
@@ -354,7 +355,8 @@ impl System<'_> {
             }
             let size = correction.iter().fold(0.0, |largest: f64, step| largest.max(step.abs()));
             if corrections.last().is_some_and(|&last| size <= last) {
-                free.iter().zip(&correction).for_each(|(&node, change)| temperature[node] += change);
+                let change = self.elimination.expand(&correction, &vec![0.0; temperature.len()]);
+                temperature = moved(&temperature, 1.0, &change);
             }
         }
 
@@ -365,15 +367,17 @@ impl System<'_> {
         let given_load = load.clone();
         let mut total = load;
         self.add_radiation(case, Instant::Steady, &temperature, &mut total, &mut heat.radiation)?;
-        heat.add_prescribed(&owners, &self.elimination.reactions(&frozen, &total, &temperature));
+        heat.add_reactions(&owners, self, &residual(&frozen, &total, &temperature));
         self.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         temperature.iter_mut().for_each(|value| *value += case.reference);
         self.check_result(&temperature, 0.0, &heat)?;
-        let largest = |values: &[f64]| free.iter().fold(0.0, |max: f64, &node| max.max(values[node].abs()));
-        let backward_error = match largest(&net) {
+        let largest = |values: &[f64]| values.iter().fold(0.0, |max: f64, value| max.max(value.abs()));
+        let backward_error = match largest(&self.elimination.reduce(&net)) {
             0.0 => 0.0,
             missing => {
-                missing / (factorization.matrix().norm() * largest(&temperature) + largest(&given_load))
+                let [temperature, load] = [&temperature, &given_load]
+                    .map(|all| largest(&free.iter().map(|&node| all[node]).collect::<Vec<_>>()));
+                missing / (factorization.matrix().norm() * temperature + load)
             }
         };
         if backward_error > MAX_BACKWARD_ERROR {
@@ -391,13 +395,16 @@ impl System<'_> {
         temperature: &[f64],
         net: &[f64],
     ) -> bool {
-        self.elimination.free().iter().all(|&node| {
+        let bound = |node: usize| {
             let (count, size) =
                 matrix.row(node).fold((1.0, load[node].abs()), |(count, size), (column, value)| {
                     (count + 1.0, size + (value * temperature[column]).abs())
                 });
-            net[node].abs() <= count * f64::EPSILON * size
-        })
+            count * f64::EPSILON * size
+        };
+        let bounds: Vec<_> = (0..net.len()).map(bound).collect();
+        let (net, bounds) = (self.elimination.reduce(net), self.elimination.reduce_bounds(&bounds));
+        net.iter().zip(bounds).all(|(net, bound)| net.abs() <= bound)
     }
 
     /// The same temperatures relative to their own middle, with everything that follows from this reference.
@@ -406,13 +413,12 @@ impl System<'_> {
     /// follow the distance from the reference. Where only weak radiation fixes the temperature of a part, they could be larger
     /// than the steps of the iteration and keep it from ending.
     fn centred<'l>(&self, mut case: Case<'l>, temperature: Vec<f64>) -> Result<Iterate<'l>, ThermalError> {
-        let free = self.elimination.free();
         let shift = self.middle(&temperature);
         case.reference += shift;
         let (load, _) = self.load(case, Instant::Steady)?;
         let (values, _) = self.prescribed_values(case, Instant::Steady)?;
-        let shifted: Vec<_> = free.iter().map(|&node| temperature[node] - shift).collect();
-        let temperature = self.elimination.expand(&shifted, &values);
+        let shifted: Vec<_> = temperature.iter().map(|value| value - shift).collect();
+        let temperature = self.elimination.expand(&self.elimination.restrict(&shifted), &values);
         let net = self.net(&self.steady_equations(case, &load), &temperature)?;
         Ok(Iterate { case, load, temperature, net })
     }
@@ -446,7 +452,6 @@ impl System<'_> {
         factorization: &mut Option<Box<dyn Factorization>>,
         analysis: &dyn Analysis,
     ) -> Result<usize, ThermalError> {
-        let free = self.elimination.free();
         let zero = vec![0.0; temperature.len()];
         let mut factorizations = 0;
         // Relative changes by the last step with the present factorization, and by the last step with a tangent at its own temperature.
@@ -467,7 +472,7 @@ impl System<'_> {
                     analysis.factorize(self.elimination.reduce_matrix(&tangent))
                 }
             };
-            let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
+            let reduced = self.elimination.reduce(&net);
             let solved = current.and_then(|current| {
                 let direction = current.solve_correction(&reduced)?;
                 Ok((current, direction))
@@ -477,7 +482,7 @@ impl System<'_> {
                     // In a very long step, only radiation holds the temperature, and hardly does so at a few kelvin.
                     is_second_attempt = true;
                     let warm = self.warm_start(stage.case, stage.time, temperature)?;
-                    free.iter().for_each(|&node| temperature[node] = warm);
+                    *temperature = self.elimination.with_uniform(warm, temperature);
                     last_new = None;
                     continue;
                 }
@@ -605,8 +610,10 @@ impl System<'_> {
         // `project` is minus the slope of the convex function along the step. It decreases from a positive value. Where it is
         // clearly negative, the step is far beyond the minimum on its line. A step that passes this test decreases the
         // function (book chapter "Heat conduction").
-        let project =
-            |net: &[f64]| self.elimination.free().iter().map(|&i| net[i] * direction[i]).sum::<f64>();
+        let unknowns = self.elimination.restrict(direction);
+        let project = |net: &[f64]| {
+            self.elimination.reduce(net).iter().zip(&unknowns).map(|(net, step)| net * step).sum::<f64>()
+        };
         let slope = project(net);
         let mut factor = 1.0;
         while project(&self.net(equations, &moved(temperature, factor, direction))?) < -0.5 * slope
@@ -680,9 +687,10 @@ impl System<'_> {
                 temperature: state,
                 reference: 0.0,
             };
-            let free = self.elimination.free();
-            let held = derivative.apply(&values);
-            let reduced: Vec<_> = free.iter().zip(held).map(|(&node, held)| load[node] - held).collect();
+            let prescribed = self.elimination.expand(&vec![0.0; self.elimination.free().len()], &values);
+            let held = derivative.apply(&prescribed);
+            let reduced = self.elimination.reduce(&load);
+            let reduced: Vec<_> = reduced.iter().zip(held).map(|(load, held)| load - held).collect();
             let (solution, backward_error) = derivative.solve(factorization.as_ref(), &reduced)?;
             let response = self.elimination.expand(&solution, &values);
             // With the change of the conductivity as a load, the symmetric matrix gives the heat flows.
@@ -706,7 +714,7 @@ impl System<'_> {
             })?;
             heat.radiation.insert(name.clone(), total);
         }
-        heat.add_prescribed(&owners, &self.elimination.reactions(&tangent, &load, &response));
+        heat.add_reactions(&owners, self, &residual(&tangent, &load, &response));
         self.add_exchange(case, Instant::Steady, &response, &mut heat)?;
         Ok(TemperatureChange { values: response, heat, backward_error })
     }
