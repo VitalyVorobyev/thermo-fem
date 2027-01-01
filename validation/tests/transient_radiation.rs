@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use thermo_fem::linsolve::SparseCholesky;
+use thermo_fem::linsolve::{ConjugateGradients, LinearSolver, SparseCholesky};
 use thermo_fem::material::{Conductivity, Orientation};
 use thermo_fem::mesh::Mesh;
 use thermo_fem::thermal::{
@@ -832,10 +832,11 @@ fn a_very_long_step_from_a_few_kelvin() {
     const K: f64 = 237.0;
     const EMISSIVITY: f64 = 0.02;
     const START: f64 = 4.0;
-    for (degree, ratio, end) in DEGREES
-        .into_iter()
-        .flat_map(|degree| [(degree, 100.0, "x0"), (degree, 100.0, "x1"), (degree, 1e4, "x0")])
-    {
+    let solvers: [&dyn LinearSolver; 2] = [&SparseCholesky, &ConjugateGradients::default()];
+    for (solver, (degree, ratio, end)) in solvers.into_iter().flat_map(|solver| {
+        let of = |degree| [(degree, 100.0, "x0"), (degree, 100.0, "x1"), (degree, 1e4, "x0")];
+        DEGREES.into_iter().flat_map(of).map(move |case| (solver, case))
+    }) {
         let mesh = thin_layers(degree, ratio);
         let model = ConductionModel {
             conductivities: named([("body", isotropic(K))]),
@@ -843,8 +844,7 @@ fn a_very_long_step_from_a_few_kelvin() {
             ..Default::default()
         };
         let capacities = named([("body", CAPACITY)]);
-        let problem =
-            TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+        let problem = TransientConduction::new(&mesh, &model, &capacities, solver).expect("valid model");
         let other = if end == "x0" { "x1" } else { "x0" };
         for (around, flux, step) in [
             (30.0, 0.0, 1e12),

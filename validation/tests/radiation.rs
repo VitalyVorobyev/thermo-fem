@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use thermo_fem::linsolve::SparseCholesky;
+use thermo_fem::linsolve::{ConjugateGradients, SparseCholesky};
 use thermo_fem::material::{Conductivity, Orientation};
 use thermo_fem::mesh::{Mesh, MeshData};
 use thermo_fem::thermal::{
@@ -1165,4 +1165,43 @@ fn load_cases_are_independent() {
             scope.spawn(move || compare(&order));
         }
     });
+}
+
+/// A foil at 4 K that conducts heat so well that rounding errors of its conductances hold its temperature as strongly as radiation does. Each step of the iteration then covers only a part of the distance.
+/// Steps that are small and similar must not be taken for the solution: the calculation has to end with the right temperature or with an error.
+///
+/// The foil is uniform and emits the heat on both sides: `2 T⁴ = T_0⁴ + T_1⁴ + q d / (ε σ)`.
+#[test]
+fn rounding_never_passes_for_a_solution() {
+    const LEVEL: f64 = 4.0;
+    const THICKNESS: f64 = 4e-6;
+    const EMISSIVITY: f64 = 0.02;
+    let mesh = Mesh::new(block(Degree::Linear, [0.1, 0.1, THICKNESS], [4, 4, 1], 0.0)).expect("valid");
+    let (warm, cold) = (1.1 * LEVEL, 0.5 * LEVEL);
+    let source = -(radiation(EMISSIVITY, warm, LEVEL) + radiation(EMISSIVITY, cold, LEVEL)) / THICKNESS;
+    let loads = ThermalLoads {
+        surroundings: named([("z0", Value::Uniform(warm)), ("z1", Value::Uniform(cold))]),
+        sources: named([("body", Value::Uniform(source))]),
+        ..Default::default()
+    };
+    let solver = ConjugateGradients { max_iterations: 20_000 };
+    for conductivity in [1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9] {
+        let model = ConductionModel {
+            conductivities: named([("body", isotropic(conductivity))]),
+            emissivities: named([("z0", EMISSIVITY), ("z1", EMISSIVITY)]),
+            ..Default::default()
+        };
+        let problem = SteadyConduction::new(&mesh, &model, &solver).expect("valid model");
+        match problem.solve(&loads) {
+            Ok(found) => {
+                let error = largest_error(&mesh, &found.values, |_, _| LEVEL) / LEVEL;
+                println!("{conductivity:e} W/(m K): {error:.1e}");
+                assert!(error <= 1e-6, "{conductivity:e} W/(m K): {error:e}");
+            }
+            Err(error) => {
+                println!("{conductivity:e} W/(m K): {error}");
+                assert!(conductivity > 1e3, "{conductivity:e} W/(m K): {error}");
+            }
+        }
+    }
 }

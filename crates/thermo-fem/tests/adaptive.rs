@@ -558,6 +558,10 @@ impl LinearSolver for Counting {
 }
 
 impl Analysis for CountingAnalysis {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
     fn factor_bytes(&self) -> usize {
         self.inner.factor_bytes()
     }

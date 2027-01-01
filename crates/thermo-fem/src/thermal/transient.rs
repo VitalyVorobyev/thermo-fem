@@ -202,6 +202,11 @@ impl<'a> TransientConduction<'a> {
         Ok(Self { system, capacity, nodal_capacity, nodal_convection, analysis })
     }
 
+    /// [Name](Analysis::name) of the linear solver, which may have been chosen for this problem.
+    pub fn solver_name(&self) -> &'static str {
+        self.analysis.name()
+    }
+
     /// Integrates one load case from the temperature `initial` in K, and calls `output` at time 0 and at the end
     /// of every step. A value of `initial` that depends on time is taken at time 0.
     ///
@@ -631,7 +636,9 @@ impl<'a> TransientConduction<'a> {
         let difference = attempt.weighted_residuals(weights, matrix.step);
         // Prescribed temperatures have no error.
         let free: Vec<f64> = self.system.elimination.free().iter().map(|&node| difference[node]).collect();
-        let error = matrix.factorized(&self.system.elimination, self.analysis.as_ref())?.solve(&free)?;
+        // An estimate needs no more than its first digit.
+        let error =
+            matrix.factorized(&self.system.elimination, self.analysis.as_ref())?.solve_correction(&free)?;
         Ok(error.values.iter().fold(0.0, |largest, error| error.abs().max(largest)))
     }
 

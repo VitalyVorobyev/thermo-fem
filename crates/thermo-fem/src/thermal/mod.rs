@@ -172,6 +172,7 @@ fn move_to_ends(pairs: &[(f64, f64)], ends: &[f64]) -> Vec<(f64, f64)> {
 pub struct SteadyConduction<'a> {
     system: System<'a>,
     solver: SteadySolver,
+    solver_name: &'static str,
 }
 
 /// Prepared solution of steady problems.
@@ -534,11 +535,17 @@ impl<'a> SteadyConduction<'a> {
         check_connected(&system, &model.prescribed)?;
         let reduced = system.elimination.reduce_matrix(&system.matrix);
         let analysis = system.analyse(&reduced, solver)?;
+        let solver_name = analysis.name();
         let solver = match system.radiators.is_empty() {
             true => SteadySolver::Linear(analysis.factorize(reduced)?),
             false => SteadySolver::Newton(analysis),
         };
-        Ok(Self { system, solver })
+        Ok(Self { system, solver, solver_name })
+    }
+
+    /// [Name](Analysis::name) of the linear solver, which may have been chosen for this problem.
+    pub fn solver_name(&self) -> &'static str {
+        self.solver_name
     }
 
     /// Solves one load case. With radiation, this takes a few steps of Newton's method, each with a factorization of its own.

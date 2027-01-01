@@ -47,6 +47,11 @@ impl Pattern {
         });
         Self { row_starts, columns }
     }
+
+    /// Number of rows.
+    pub(crate) fn size(&self) -> usize {
+        self.row_starts.len() - 1
+    }
 }
 
 /// Number of rows in each block of a matrix.

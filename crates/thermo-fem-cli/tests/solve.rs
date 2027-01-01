@@ -57,6 +57,35 @@ fn a_problem_is_solved_and_written() {
     assert!(number(&case["backward_error"]) < 1e-14);
 }
 
+/// All choices give the same temperatures and deformation, and the report names what was used. The automatic choice is direct for these small models.
+#[test]
+fn the_solver_can_be_chosen() {
+    let solve = |case: &str, name: &str| {
+        let output = directory(&format!("solver-{case}-{name}"));
+        let problem = format!("{VALIDATION}/cases/{case}/problem.toml");
+        let output_text = output.to_str().expect("UTF-8");
+        let result = run(&["solve", &problem, "--output", output_text, "--csv", "--solver", name]);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let rows = thermo_fem_io::read_nodal(output.join("nodal.csv")).expect("nodal values");
+        (rows, report(&output)["solver"].as_str().expect("a name").to_owned())
+    };
+    for (case, iterative) in [
+        ("two_material_block", "conjugate gradients"),
+        ("bonded_board", "conjugate gradients for temperature, sparse Cholesky for deformation"),
+    ] {
+        let (expected, name) = solve(case, "direct");
+        assert_eq!(name, "sparse Cholesky");
+        assert_eq!(solve(case, "automatic"), (expected.clone(), name));
+        let (found, name) = solve(case, "iterative");
+        assert_eq!(name, iterative);
+        assert_eq!(found.len(), expected.len());
+        for (found, expected) in found.iter().zip(&expected) {
+            let [a, b] = [found, expected].map(|row| row.temperature.expect("a temperature"));
+            assert!((a - b).abs() <= 1e-9, "{case}: {a} instead of {b} K");
+        }
+    }
+}
+
 /// The warm-up of an assembly from its problem file, against CalculiX on the same mesh. Limits as in the parity test in
 /// `validation`: fractions of the temperature range at each time.
 #[test]
@@ -469,6 +498,8 @@ fn errors_are_reported_without_a_result() {
         (&["solve", &valid, "--fast"], "--fast"),
         (&["solve", &valid, "--output"], "--output needs a directory"),
         (&["solve", &valid, "--output", "--csv"], "--output needs a directory"),
+        (&["solve", &valid, "--solver"], "--solver needs one of automatic, direct and iterative"),
+        (&["solve", &valid, "--solver", "fast"], "--solver needs one of automatic, direct and iterative"),
         (&["solve", &missing, "--output", output_text], "missing.toml"),
     ] {
         let result = run(arguments);
