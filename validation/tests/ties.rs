@@ -2207,45 +2207,76 @@ fn surfaces_curved_in_two_directions_are_covered_once() {
     }
 }
 
-/// A step whose foot touches a base and whose shelf lies 1.5 mm above it, with a slit between both. The gap is real, however large the faces of the flat base are, and also if it ends in a chamfer.
+/// A step whose foot touches a base and whose shelf lies 1.5 mm above it, with a slit between both. The gap is real, however large the faces of the flat base are, and also if the base, the foot or the shelf ends in a chamfer.
 #[test]
 fn large_flat_faces_do_not_close_a_real_gap() {
+    let planes = |low: f64, high: f64, cells: usize, chamfer: f64| -> Vec<f64> {
+        let even = (0..=cells).map(|i| low + (high - low) * i as f64 / cells as f64);
+        even.chain((chamfer > 0.0).then_some(high + chamfer)).collect()
+    };
     for degree in DEGREES {
-        for (cells, chamfer) in [(1, 0.0), (2, 0.0), (8, 0.0), (1, 0.003), (2, 0.003)] {
-            let mut x: Vec<f64> = (0..=cells).map(|i| 0.04 * i as f64 / cells as f64).collect();
-            x.extend((chamfer > 0.0).then_some(0.04 + chamfer));
-            let y: Vec<f64> = (0..=cells).map(|i| 0.04 * i as f64 / cells as f64).collect();
-            // At 45°, next to the large flat faces.
-            let base = moved(grid(degree, [&x, &y, &[-0.01, 0.0]]), |[x, y, z]| {
-                [x, y, z - (x - 0.04).max(0.0) * (1.0 + z / 0.01)]
-            });
-            let base = part(base, "base");
-            let foot = cuboid(degree, "foot", [0.0, 0.0, 0.0], [0.02, 0.04, 0.01], [8, 16, 4]);
-            let shelf = cuboid(degree, "shelf", [0.0201, 0.0, 0.0015], [0.04, 0.04, 0.01], [8, 16, 4]);
-            let mut data = join([base, foot, shelf]);
-            add_union(&mut data, "step", &["foot_z0", "shelf_z0"]);
-            for ties in both_ways("step", "base_z1") {
-                let mesh = match Mesh::with_ties(data.clone(), std::slice::from_ref(&ties)) {
-                    Ok(mesh) => mesh,
-                    Err(error) => {
-                        // A base this coarse cannot depend on the foot.
-                        let is_expected = ties.dependent == "base_z1" && cells < 8;
-                        assert!(
-                            is_expected,
-                            "{degree:?}, {cells} cells, {} depends: {error}",
-                            ties.dependent
-                        );
-                        continue;
-                    }
-                };
-                let tie = &mesh.ties()[0];
-                assert!(
-                    (tie.covered_area() / 0.0008 - 1.0).abs() < 1e-9,
-                    "{degree:?}: {} m²",
-                    tie.covered_area()
-                );
-                assert!(tie.largest_gap() < 1e-15, "{degree:?}: {} m", tie.largest_gap());
+        for cells in [1, 2, 4, 8] {
+            for [of_base, of_foot, of_shelf] in
+                [[0.0; 3], [0.003, 0.0, 0.0], [0.0, 0.001, 0.0], [0.0, 0.0, 0.0004], [0.0, 0.0, 0.001]]
+            {
+                // At 45°, beyond the flat faces.
+                let y = planes(0.0, 0.04, cells, 0.0);
+                let base = grid(degree, [&planes(0.0, 0.04, cells, of_base), &y, &[-0.01, 0.0]]);
+                let base = moved(base, |[x, y, z]| [x, y, z - (x - 0.04).max(0.0) * (1.0 + z / 0.01)]);
+                let fine = planes(0.0, 0.04, 16, 0.0);
+                let foot = grid(degree, [&planes(0.0, 0.02, 8, of_foot), &fine, &[0.0, 0.005, 0.01]]);
+                let foot = moved(foot, |[x, y, z]| [x, y, z + (x - 0.02).max(0.0) * (1.0 - z / 0.01)]);
+                let shelf = grid(degree, [&planes(0.022, 0.038, 7, of_shelf), &fine, &[0.0, 0.005, 0.01]]);
+                let shelf =
+                    moved(shelf, |[x, y, z]| [x, y, z + 0.0015 + (x - 0.038).max(0.0) * (1.0 - z / 0.01)]);
+                let mut data = join([part(base, "base"), part(foot, "foot"), part(shelf, "shelf")]);
+                add_union(&mut data, "step", &["foot_z0", "shelf_z0"]);
+                for ties in both_ways("step", "base_z1") {
+                    let case = format!(
+                        "{degree:?}, {cells} cells, chamfers {of_base}, {of_foot}, {of_shelf}, {} depends",
+                        ties.dependent
+                    );
+                    let mesh = match Mesh::with_ties(data.clone(), std::slice::from_ref(&ties)) {
+                        Ok(mesh) => mesh,
+                        Err(error) => {
+                            // A base this coarse cannot depend on the foot.
+                            assert!(ties.dependent == "base_z1" && cells < 8, "{case}: {error}");
+                            continue;
+                        }
+                    };
+                    let tie = &mesh.ties()[0];
+                    let covered = tie.covered_area() / 0.0008;
+                    println!("{case}: covered {covered:.4}, gap {:.1e} m", tie.largest_gap());
+                    assert!((covered - 1.0).abs() < 1e-9 && tie.largest_gap() < 1e-15, "{case}: {covered}");
+                }
             }
+        }
+    }
+}
+
+/// A chip that covers half a plate, and beside it a heated pin far smaller than the faces of the plate. However small, the pin is a contact of its own, and the chip says nothing about its temperature.
+#[test]
+fn a_tiny_pin_is_a_contact() {
+    for degree in DEGREES {
+        for width in [0.0001, 0.0002, 0.0004] {
+            let plate = cuboid(degree, "plate", [0.0, 0.0, -0.01], [0.04, 0.04, 0.0], [4, 4, 2]);
+            let chip = cuboid(degree, "chip", [0.0, 0.0, 0.0], [0.0202, 0.04, 0.004], [5, 9, 1]);
+            let pin = cuboid(
+                degree,
+                "pin",
+                [0.0261, 0.0173, 0.0],
+                [0.0261 + width, 0.0173 + width, 0.0005],
+                [1, 1, 2],
+            );
+            let mut data = join([plate, chip, pin]);
+            add_union(&mut data, "above", &["chip_z0", "pin_z0"]);
+            let error = Mesh::with_ties(data.clone(), &[tie("glue", "plate_z1", "above")]);
+            assert_eq!(
+                error.expect_err("too coarse"),
+                MeshError::TieTooCoarse("glue".into()),
+                "{degree:?}, {width}"
+            );
+            tied(data, &[tie("glue", "above", "plate_z1")]);
         }
     }
 }

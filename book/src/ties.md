@@ -40,7 +40,7 @@ The integrands have kinks along the edges of both meshes. Ignoring this fails fo
 common part of both triangles is divided into triangles, and a rule of degree 5 is used on each. Both sides use the same points. On curved faces, the points are found on the real faces. Edges that are curved within
 the surface, as at the rim of a disc, are replaced by up to ten chords each. For a uniform flux between two rings with four and six elements per quarter, single chords would cause an error of 1.4 % of the temperature range. With up to ten it is 0.03 %, and falls quickly with the element size.
 
-Two faces belong together if they are closer than a tenth of the edges of the smaller one and the angle between their normals is above 120°. Where the faces opposite are tilted against a face, the surface is curved, and the distance may be larger by what this angle explains, up to a tenth of the edges of the larger face. So fine faces stay tied to a coarse polygon, but a real gap between a large flat face and another flat one stays open. Farther faces are left out without an error, because a surface may leave the other one. So compare the covered area that the library reports with the expected one. A face that lies opposite several layers is an error.
+Two faces belong together if they are closer than a tenth of the edges of the smaller one and the angle between their normals is above 120°. Where faces opposite are tilted against a larger one, touch it somewhere, and are connected with each other, they follow a curve. Then the distance may be larger by what the angle explains, up to a tenth of the edges of the larger face. So fine faces stay tied to a coarse polygon, but a real gap above a large flat face stays open. Farther faces are left out without an error, because a surface may leave the other one. So compare the covered area that the library reports with the expected one. A face that lies opposite several layers is an error.
 
 ## Edges of the tie
 
@@ -54,7 +54,7 @@ such as one of many small tiles on a coarse plate: otherwise only the mean tempe
 **Check the result.** No rule for meshes can tell where heat will enter. Next to a contact edge, in an area not larger than the faces of the dependent surface, the two sides can differ by much more than the mesh suggests.
 
 - `Tie::mean_difference` gives the root mean square of the difference between both sides. For a rib of 4 × 20 mm on dependent faces of 10 mm, with its heat at the far end, it is 8 % of the whole temperature range, and 0.02 % if the rib depends on the plate.
-  Above a few percent, use smaller elements at the contact. A small value alone does not show that the mesh is fine enough. With a conductance, the value is the temperature jump at the joint.
+  Above a few percent, use smaller elements at the contact. A small value alone does not show that the mesh is fine enough, and a small contact beside a large one hardly changes it. With a conductance, the value is the temperature jump at the joint.
 - Temperatures below all prescribed ones, without any cooling, show the same problem.
 - A second calculation with the surfaces exchanged shows how much the result depends on the mesh.
 

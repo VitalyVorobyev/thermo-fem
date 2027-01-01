@@ -21,6 +21,8 @@ pub(crate) use weights::{Edge, Multiplier, Weights};
 const MAX_GAP: f64 = 0.1;
 /// Distance between a face and a curved surface through its corners, relative to its longest edge and the largest angle in rad between both: 1/4 for a cylinder, and `1/√12` for an equilateral face on a sphere.
 const BEND: f64 = 0.3;
+/// Largest angle in rad between a face and a curved surface through its corners. Chords reach [`MAX_GAP`] at 0.4. A chamfer of 45° is not part of a curve.
+const MAX_TILT: f64 = 0.6;
 /// Largest cosine between the outward normals of two faces that are tied, so at least 120° apart. Faces around a corner do not see each other.
 const MAX_COSINE: f64 = -0.5;
 /// Curved edges are divided until chords are closer to them than this, relative to the length of the edge. Points between an edge and its chord would belong to the wrong face, or to none at the end of the surface.
@@ -272,8 +274,9 @@ struct Overlap {
     shares: [f64; 2],
     faces: [usize; 2],
     points: Vec<TiePoint>,
-    /// Largest distance between the faces.
+    /// Largest and smallest distance between the faces.
     gap: f64,
+    closest: f64,
 }
 
 struct TiedFace<const N: usize> {
@@ -422,23 +425,70 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
         Ok(self.without_gaps(found.into_iter().flatten().collect()))
     }
 
-    /// Leaves out faces with a gap that the curvature of the surfaces does not explain. A surface is curved where the faces opposite a face are tilted against it.
+    /// Leaves out faces with a gap that the curvature of the surfaces does not explain.
+    ///
+    /// A surface is curved where the faces opposite a large face are tilted against it. As both pass through the same surface, they also have to touch the large face somewhere, or be connected with others that do.
     fn without_gaps(&self, mut overlaps: Vec<Overlap>) -> Vec<Overlap> {
-        let mut bends = self.sides.each_ref().map(|side| vec![0.0_f64; side.len()]);
-        for Overlap { faces, .. } in &overlaps {
-            let [a, b] = [0, 1].map(|side| &self.sides[side][faces[side]]);
-            let tilt = 2.0 * (0.5 * length(add(a.normal, 1.0, b.normal))).min(1.0).asin();
-            for (side, face) in [a, b].into_iter().enumerate() {
-                let bend = &mut bends[side][faces[side]];
-                *bend = bend.max(BEND * tilt * face.longest_edge);
+        let edge = |side: usize, overlap: &Overlap| self.sides[side][overlap.faces[side]].longest_edge;
+        let small = |overlap: &Overlap| MAX_GAP * edge(0, overlap).min(edge(1, overlap));
+        let mut is_explained = vec![false; overlaps.len()];
+        for side in [0, 1] {
+            // Faces of the other side that could belong to a curve, for every face that is the larger one.
+            let mut opposite: BTreeMap<usize, Vec<(usize, f64)>> = BTreeMap::new();
+            for (i, overlap) in overlaps.iter().enumerate() {
+                let [a, b] = [0, 1].map(|side| self.sides[side][overlap.faces[side]].normal);
+                let tilt = 2.0 * (0.5 * length(add(a, 1.0, b))).min(1.0).asin();
+                if edge(side, overlap) >= edge(1 - side, overlap) && tilt <= MAX_TILT {
+                    opposite.entry(overlap.faces[side]).or_default().push((i, tilt));
+                }
+            }
+            for (face, others) in opposite {
+                let length = self.sides[side][face].longest_edge;
+                for patch in self.connected(1 - side, &others, &overlaps) {
+                    if patch.iter().any(|&(i, _)| overlaps[i].closest <= small(&overlaps[i])) {
+                        let bend = BEND * length * patch.iter().map(|(_, tilt)| *tilt).fold(0.0, f64::max);
+                        for (i, _) in patch {
+                            let most = (small(&overlaps[i]) + bend).min(MAX_GAP * length);
+                            is_explained[i] |= overlaps[i].gap <= most;
+                        }
+                    }
+                }
             }
         }
-        overlaps.retain(|Overlap { faces, gap, .. }| {
-            let [a, b] = [0, 1].map(|side| self.sides[side][faces[side]].longest_edge);
-            let bend = bends[0][faces[0]].max(bends[1][faces[1]]);
-            *gap <= (MAX_GAP * a.min(b) + bend).min(MAX_GAP * a.max(b))
-        });
+        let mut is_explained = is_explained.into_iter();
+        overlaps.retain(|overlap| is_explained.next() == Some(true) || overlap.gap <= small(overlap));
         overlaps
+    }
+
+    /// Divides overlaps into groups whose faces on `side` are connected by common edges.
+    fn connected(&self, side: usize, all: &[(usize, f64)], overlaps: &[Overlap]) -> Vec<Vec<(usize, f64)>> {
+        let mut at_edge: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        let edges = |place: usize| {
+            let nodes = &self.sides[side][overlaps[all[place].0].faces[side]].nodes;
+            EDGES.map(|[a, b]| [nodes[a].min(nodes[b]), nodes[a].max(nodes[b])])
+        };
+        for place in 0..all.len() {
+            edges(place).into_iter().for_each(|edge| at_edge.entry(edge).or_default().push(place));
+        }
+        let mut is_found = vec![false; all.len()];
+        let mut groups = Vec::new();
+        for first in 0..all.len() {
+            if std::mem::replace(&mut is_found[first], true) {
+                continue;
+            }
+            let mut group = vec![first];
+            let mut next = 0;
+            while let Some(&place) = group.get(next) {
+                next += 1;
+                for &other in edges(place).iter().flat_map(|edge| &at_edge[edge]) {
+                    if !std::mem::replace(&mut is_found[other], true) {
+                        group.push(other);
+                    }
+                }
+            }
+            groups.push(group.into_iter().map(|place| all[place]).collect());
+        }
+        groups
     }
 
     /// Common part of two faces, seen along the normal of the dependent one. None if there is none or they are too far apart.
@@ -454,7 +504,7 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
         let size = |triangles: &[[[f64; 2]; 3]]| triangles.iter().map(signed_area).sum::<f64>();
         let sizes = [size(&own), size(&others)];
         let most = MAX_GAP * face.longest_edge.max(other.longest_edge);
-        let (mut points, mut largest, mut common) = (Vec::new(), 0.0_f64, 0.0);
+        let (mut points, mut largest, mut closest, mut common) = (Vec::new(), 0.0_f64, f64::INFINITY, 0.0);
         for (own, others) in own.iter().flat_map(|own| others.iter().map(move |others| (own, others))) {
             // A piece that lies beyond a strongly curved edge runs the other way around, and another one covers the same place once too often.
             let sign = signed_area(own).signum() * signed_area(others).signum();
@@ -484,6 +534,7 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
                         return Ok(None);
                     }
                     largest = largest.max(gap);
+                    closest = closest.min(gap);
                     let normal = map_surface::<S, N>(&face.x, xi[0]).area_vector;
                     // Area on the curved face for an area in the plane.
                     let slope = length(normal) / dot(normal, face.normal).abs();
@@ -492,7 +543,7 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
             }
         }
         let shares = sizes.map(|size| common / size);
-        Ok((!points.is_empty()).then_some(Overlap { shares, faces, points, gap: largest }))
+        Ok((!points.is_empty()).then_some(Overlap { shares, faces, points, gap: largest, closest }))
     }
 }
 

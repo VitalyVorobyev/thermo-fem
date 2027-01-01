@@ -8,7 +8,7 @@ use crate::integrate::face_array;
 
 /// Share of a face below which its common part with the other side is ignored, because rounding errors in biorthogonal functions grow as it shrinks.
 const MIN_SHARE: f64 = 1e-6;
-/// Share of a face below which a contact does not count beside a larger one. Coordinates of parts side by side can overlap by rounding.
+/// Share of the faces on both sides below which a contact does not count beside a larger one. Coordinates of parts side by side can overlap by rounding. A real contact covers all of its own faces, however small it is.
 const MIN_CONTACT: f64 = 1e-3;
 /// Smallest pivot of a multiplier relative to its value on faces that are covered entirely.
 const MIN_PIVOT: f64 = 0.3;
@@ -132,14 +132,22 @@ impl Weights {
                 continue;
             }
             let corners = [0, 1, 2].map(|corner| position(face.nodes[corner]));
-            let mut touched: BTreeMap<usize, f64> = BTreeMap::new();
+            // Common area with each contact, and the area of its faces here.
+            let mut touched: BTreeMap<usize, [f64; 2]> = BTreeMap::new();
             for pair in pairs {
-                let patch = mesh.face_nodes(pair.faces[1]).next().and_then(|node| patches.get(&node));
-                let area: f64 = pair.points.iter().map(|point| point.measure).sum();
-                patch.into_iter().for_each(|&patch| *touched.entry(patch).or_default() += area);
+                let mut nodes = mesh.face_nodes(pair.faces[1]).take(3).map(|node| (node, mesh.nodes[node]));
+                let (Some((node, a)), Some((_, b)), Some((_, c))) =
+                    (nodes.next(), nodes.next(), nodes.next())
+                else {
+                    continue;
+                };
+                let Some(&patch) = patches.get(&node) else { continue };
+                let [common, whole] = touched.entry(patch).or_default();
+                *common += pair.points.iter().map(|point| point.measure).sum::<f64>();
+                *whole += 0.5 * length(cross(sub(b, a), sub(c, a)));
             }
-            let largest = touched.values().copied().fold(0.0, f64::max);
-            touched.retain(|_, area| *area >= largest.min(MIN_CONTACT * face.area));
+            let largest = touched.values().map(|[common, _]| *common).fold(0.0, f64::max);
+            touched.retain(|_, [common, whole]| *common >= largest.min(MIN_CONTACT * whole.min(face.area)));
             let touched: Vec<_> = touched.into_keys().collect();
             for i in 0..3 {
                 neighbours[corners[i]].extend([corners[(i + 1) % 3], corners[(i + 2) % 3]]);
