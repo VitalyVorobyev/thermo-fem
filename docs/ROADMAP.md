@@ -98,7 +98,8 @@ the answer. Nodal stress recovery per material region.
 - [x] Global matrix stays symmetric positive definite. *Cholesky succeeds up to K/G = 1e8, also next to steel*
 - [x] Thin bonded layer (width 10 x thickness, one element layer): apparent stiffness within 7 % of the converged value at
       ν = 0.499; standard Tet10 is 3.4 times too stiff there. *5.9 %; standard 3.41 times*
-- [ ] Recovered stress converges faster than raw stress on a smooth manufactured solution
+- [x] Recovered stress converges faster than raw stress on a smooth manufactured solution. *Order 2.84 to 2.90 against 1.95 to
+      2.01 from 3 to 6 cells, 2.65 to 2.70 against 1.94 from 5 to 10, for ν = 0.3 and 0.4999; error 3 to 8 times smaller*
 
 ## 7. Performance and release 0.1
 

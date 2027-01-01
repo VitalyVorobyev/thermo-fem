@@ -2,18 +2,24 @@
 
 #![allow(clippy::print_stdout, reason = "measured errors, shown with --nocapture")]
 
+use std::f64::consts::PI;
+
 use thermo_fem::elastic::{
     Displacement, ElasticLoads, ElasticModel, Elastostatics, ForceBalance, Formulation, Support, VectorValue,
 };
+use thermo_fem::element::{ReferenceElement, Tet4, Tet10, map_volume};
 use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::mesh::{Elements, Mesh};
+use thermo_fem::recover::RegionStress;
 use thermo_fem::thermal::Value;
 
 use crate::elasticity::{
     IDENTITY, Material, SIZE, Tensor, TensorField, Vector, VectorField, along, apply, assert_balanced_within,
     assert_force_within, corner_supports, corner_values, cross, difference, displacement_error, dot, largest,
-    length, named, scaled, stress_error, stress_points, sum, symmetric, tensor, transposed, turned, voigt,
+    length, manufactured, named, scaled, stress_error, stress_points, sum, symmetric, tensor, transposed,
+    turned, voigt,
 };
+use crate::meshes::{Degree, divide, mapped};
 use crate::quadrature::tetrahedron;
 
 /// Names of the regions of a mesh and their elements.
@@ -469,4 +475,243 @@ pub fn cylinder(poisson: f64, x: Vector) -> Cylinder {
         stress: turned(axes, [[radial, 0.0, 0.0], [0.0, hoop, 0.0], [0.0, 0.0, axial]]),
         hoop,
     }
+}
+
+// Smooth solutions for any Poisson's ratio.
+
+/// Smooth field that hardly changes the volume: `u = v + (1 - 2 ν) w`. In the component v_k of the isochoric part, a product of sines, the factor that depends
+/// on x_k is missing, so that `div v = 0`. The other part w is the product of three sines. The pressure
+/// `p = -K div u = -E/3 div w` is then the same for every ν.
+///
+/// All derivatives are those of the [manufactured] fields, and stress and volume force follow from Hooke's law of the material.
+#[derive(Debug, Clone, Copy)]
+pub struct Flow(pub Material);
+
+impl Flow {
+    /// Derivative of the component k along each axis in `derivatives`, at most two.
+    pub fn derivative(&self, x: Vector, k: usize, derivatives: &[usize]) -> f64 {
+        let share = 1.0 - 2.0 * self.0.constants.poisson[0];
+        manufactured::isochoric(x, k, derivatives) + share * manufactured::derivative(x, k, derivatives)
+    }
+
+    /// In m.
+    pub fn displacement(&self, x: Vector) -> Vector {
+        std::array::from_fn(|k| self.derivative(x, k, &[]))
+    }
+
+    /// In Pa.
+    pub fn stress(&self, x: Vector) -> Tensor {
+        self.0.stress(symmetric(tensor(|k, l| self.derivative(x, k, &[l]))))
+    }
+
+    /// Volume force in N/m³.
+    pub fn body_force(&self, x: Vector) -> Vector {
+        self.0.body_force(std::array::from_fn(|k| tensor(|l, j| self.derivative(x, k, &[l, j]))))
+    }
+}
+
+/// Observed orders of convergence between meshes with these numbers of cells per direction.
+pub fn orders(errors: &[f64], cells: &[usize]) -> Vec<f64> {
+    (1..errors.len())
+        .map(|i| (errors[i - 1] / errors[i]).ln() / (cells[i] as f64 / cells[i - 1] as f64).ln())
+        .collect()
+}
+
+/// Numbers with three digits for output.
+pub fn short(values: &[f64]) -> String {
+    values.iter().map(|v| format!("{v:.2e}")).collect::<Vec<_>>().join(", ")
+}
+
+// Hollow cylinders under pressure.
+
+/// Part of a hollow cylinder with the constants A in Pa and B in N of its solution.
+#[derive(Debug, Clone, Copy)]
+pub struct Ring {
+    /// Inner and outer radius in m.
+    pub radii: [f64; 2],
+    /// Young's modulus in Pa.
+    pub young: f64,
+    /// Poisson's ratio.
+    pub poisson: f64,
+    /// Constant A in Pa.
+    pub a: f64,
+    /// Constant B in N.
+    pub b: f64,
+}
+
+impl Ring {
+    /// Without stress.
+    pub fn new(radii: [f64; 2], young: f64, poisson: f64) -> Self {
+        Self { radii, young, poisson, a: 0.0, b: 0.0 }
+    }
+
+    fn compliance(&self) -> f64 {
+        (1.0 + self.poisson) / self.young
+    }
+
+    /// Radial displacement in m and radial stress in Pa.
+    pub fn radial(&self, r: f64) -> [f64; 2] {
+        let u = self.compliance() * ((1.0 - 2.0 * self.poisson) * self.a * r + self.b / r);
+        [u, self.a - self.b / (r * r)]
+    }
+
+    /// In m.
+    pub fn displacement(&self, x: Vector) -> Vector {
+        let r = x[0].hypot(x[1]);
+        let [u, _] = self.radial(r);
+        [u * x[0] / r, u * x[1] / r, 0.0]
+    }
+
+    /// In Pa.
+    pub fn stress(&self, x: Vector) -> Tensor {
+        let r = x[0].hypot(x[1]);
+        let axes = [[x[0] / r, -x[1] / r, 0.0], [x[1] / r, x[0] / r, 0.0], [0.0, 0.0, 1.0]];
+        let normal = [self.radial(r)[1], self.a + self.b / (r * r), 2.0 * self.poisson * self.a];
+        turned(axes, tensor(|i, j| if i == j { normal[i] } else { 0.0 }))
+    }
+}
+
+/// Concentric rings with the inner pressure `p` and nothing outside, without axial strain. In each ring (Lamé)
+///
+/// ```text
+/// u_r = (1 + ν)/E ((1 - 2 ν) A r + B / r),   σ_r = A - B / r²,   σ_θ = A + B / r²,   σ_z = ν (σ_r + σ_θ) = 2 ν A ,
+/// ```
+///
+/// which is in equilibrium, `σ_r' + (σ_r - σ_θ) / r = 0`. The pressure `-2 (1 + ν) A / 3` is uniform in each ring. From u_r and σ_r at the inner radius r of a ring follow
+/// `A = (E u_r / ((1 + ν) r) + σ_r) / (2 - 2 ν)` and `B = r² (A - σ_r)`, and from them the values at the next ring. The displacement
+/// of the inner surface follows from `σ_r = 0` at the last radius.
+pub fn under_pressure(mut rings: Vec<Ring>, p: f64) -> Vec<Ring> {
+    let through = |rings: &mut Vec<Ring>, mut u: f64, mut stress: f64| {
+        for ring in rings {
+            let [r, outer] = ring.radii;
+            ring.a = (u / (ring.compliance() * r) + stress) / (2.0 - 2.0 * ring.poisson);
+            ring.b = r * r * (ring.a - stress);
+            [u, stress] = ring.radial(outer);
+        }
+        stress
+    };
+    let unit = rings[0].radii[0] * 1e-3;
+    let by_pressure = through(&mut rings, 0.0, -p);
+    let by_displacement = through(&mut rings, unit, 0.0);
+    through(&mut rings, -by_pressure / by_displacement * unit, -p);
+    rings
+}
+
+/// Index of the ring that contains a point.
+pub fn ring_at(rings: &[Ring], x: Vector) -> usize {
+    let r = x[0].hypot(x[1]);
+    rings.iter().rposition(|ring| r > ring.radii[0]).unwrap_or(0)
+}
+
+/// Solves a sector of 22.5 degrees of the rings under the inner pressure `p` in Pa, with `cells` along the radius of each ring, `around` the axis and one along it. An oblique support holds
+/// one of its sides. Ring i belongs to the region `steel` or, if it is odd, to `rubber`, and the last of these has elements of the given `formulation`. With `split`, the rings
+/// are separate parts of the mesh. Returns the mesh, the displacement and the stress at the points of the elements.
+///
+/// # Panics
+/// If the problem cannot be solved.
+pub fn solve_rings(
+    rings: &[Ring],
+    cells: &[usize],
+    around: usize,
+    formulation: Formulation,
+    split: bool,
+    p: f64,
+) -> (Mesh, Displacement, Vec<[[f64; 6]; 4]>) {
+    const ANGLE: f64 = PI / 8.0;
+    let [_, y, z] = IDENTITY;
+    let mut planes = vec![rings[0].radii[0]];
+    for (ring, &n) in rings.iter().zip(cells) {
+        let [a, b] = ring.radii;
+        planes.extend((1..=n).map(|i| if i == n { b } else { a + (b - a) * i as f64 / n as f64 }));
+    }
+    let angles: Vec<_> = (0..=around).map(|i| ANGLE * i as f64 / around as f64).collect();
+    let height = ANGLE * rings[0].radii[0] / around as f64;
+    let names = ["inner", "outer", "start", "end", "bottom", "top"];
+    let mut mesh = mapped(Degree::Quadratic, [&planes, &angles, &[0.0, height]], names, |[r, angle, z]| {
+        [r * angle.cos(), r * angle.sin(), z]
+    });
+    let mut parts = vec![("steel", 0)];
+    if rings.len() == 1 {
+        mesh.regions[0].0 = "steel".into();
+    } else {
+        mesh = divide(mesh, ["steel", "rubber"], "bond", |x| ring_at(rings, x) % 2 == 1);
+        parts.push(("rubber", 1));
+    }
+    let mut mesh = Mesh::new(mesh).expect("valid mesh");
+    if split {
+        mesh = mesh.split(&["bond"]).expect("internal surface");
+    }
+    let last = parts.len() - 1;
+    let model =
+        ElasticModel {
+            elasticities: named(parts.iter().map(|&(name, i)| {
+                (name, Material::isotropic(rings[i].young, rings[i].poisson).elasticity())
+            })),
+            formulations: named([(parts[last].0, formulation)]),
+            supports: named(
+                [("start", y), ("end", [-ANGLE.sin(), ANGLE.cos(), 0.0]), ("bottom", z), ("top", z)]
+                    .map(|(name, d)| (name, along(&[d]))),
+            ),
+            ..Default::default()
+        };
+    let loads = ElasticLoads { pressures: named([("inner", Value::Uniform(p))]), ..Default::default() };
+    let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
+    let found = problem.solve(&loads).expect("valid loads");
+    let stresses = problem.stresses(&found, None).expect("a value per node");
+    drop(problem);
+    assert_balanced_within(1e-9, &found, p * height * rings[0].radii[0], "rings");
+    (mesh, found, stresses)
+}
+
+// Stress at the nodes.
+
+/// Relative L2 errors `(∫ |σ_h - σ|² dV / ∫ |σ|² dV)^½`, with all nine components, of the stress given at the points of the elements and of the stress at the nodes of each region. The former is linear in
+/// the reference coordinates of each element, and the latter is interpolated with its shape functions. `exact` takes the index of an element and a position, because the stress may jump between regions.
+///
+/// The rule is exact for the square of a cubic error in straight elements, and is the same for both, so that the errors can be compared.
+///
+/// # Panics
+/// If a region has no value at one of its nodes.
+pub fn stress_errors_with_nodes(
+    mesh: &Mesh,
+    stresses: &[[[f64; 6]; 4]],
+    nodal: &[RegionStress],
+    exact: &(dyn Fn(usize, Vector) -> Tensor + Sync),
+) -> [f64; 2] {
+    let rule = tetrahedron(7);
+    let (mut errors, mut scale) = ([0.0; 2], 0.0);
+    for (e, stress) in stresses.iter().enumerate() {
+        let nodes = mesh.elements().nodes(e);
+        let x: Vec<Vector> = nodes.iter().map(|&n| mesh.nodes()[n]).collect();
+        let region = &nodal[mesh.element_regions()[e]];
+        let at_nodes: Vec<_> = nodes.iter().map(|&n| region.at(n).expect("a node of the region")).collect();
+        let at_corners = corner_values(stress);
+        for point in &rule {
+            let (shape, determinant) = match <&[Vector; 10]>::try_from(&x[..]) {
+                Ok(x) => {
+                    let map = map_volume::<Tet10, 10>(x, point.xi).expect("valid element");
+                    (Tet10::values(point.xi).to_vec(), map.determinant)
+                }
+                Err(_) => {
+                    let corners = std::array::from_fn(|c| x[c]);
+                    let map = map_volume::<Tet4, 4>(&corners, point.xi).expect("valid element");
+                    (Tet4::values(point.xi).to_vec(), map.determinant)
+                }
+            };
+            let position = sum(shape.iter().zip(&x).map(|(&share, &x)| scaled(share, x)));
+            let exact = voigt(exact(e, position));
+            let interpolate = |shares: &[f64], values: &[[f64; 6]], c: usize| -> f64 {
+                shares.iter().zip(values).map(|(share, value)| share * value[c]).sum()
+            };
+            let linear = Tet4::values(point.xi);
+            for (c, exact) in exact.into_iter().enumerate() {
+                // Shear components occur twice in the tensor.
+                let weight = point.weight * determinant * if c < 3 { 1.0 } else { 2.0 };
+                errors[0] += weight * (interpolate(&linear, &at_corners, c) - exact).powi(2);
+                errors[1] += weight * (interpolate(&shape, &at_nodes, c) - exact).powi(2);
+                scale += weight * exact.powi(2);
+            }
+        }
+    }
+    errors.map(|error| (error / scale).sqrt())
 }

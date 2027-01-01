@@ -82,8 +82,50 @@ If the solver still reports that the matrix is not positive definite, rounding e
 
 Finite element stress is discontinuous between elements and most accurate at certain interior points. Extrapolating from these and averaging at nodes gives
 a smooth field. Zienkiewicz and Zhu fit a polynomial to the stress samples of all elements around a node, and found up to two additional orders of accuracy for
-quadratic elements in one and two dimensions {{#cite zienkiewicz1992superconvergent}}.
+quadratic elements in one and two dimensions {{#cite zienkiewicz1992superconvergent}}. For quadratic tetrahedra, we know a proof of a higher order only on uniform meshes {{#cite brandts2005superconvergence}}. The method is used on
+other meshes too {{#cite khoei2008three}}.
+
+`thermo-fem` recovers the stress in these steps:
+
+1. For each corner node of an element, take the elements around it. At the surface of a body these are few and lie on one side, where fits converge more slowly {{#cite bouillard1996superconvergent}}. Add whole layers of neighbours until there are at least 16 elements.
+   The added elements have a weight of one fifth, so that the result stays local.
+2. Fit a polynomial to the stress at the four points of each of these elements by least squares, quadratic in the three coordinates. Linear elements (Tet4) have one value each and get a linear polynomial.
+3. Evaluate it at the node, and in the middle of each edge that starts there. A mid-edge node gets the mean of both ends of its edge.
+
+Coordinates are scaled by the extent of the elements in all directions, so that stretched elements in thin layers do not matter. Stress that is a polynomial of this degree is recovered exactly.
+
+A value at a node is a weighted sum of the stress at the points of the patch. The sum of the absolute weights is the factor by which errors can grow, about 2 inside a body, 3 to 4 at its surface and up to 13 in bars and distorted thin layers. If it exceeds 15, the points hardly determine the polynomial, and the patch is extended, up to about 200 elements. If that does not help, as in regions of a few elements, the polynomial is
+linear (Tet10) or the mean is taken (Tet4).
+
+The table compares this with the mean of the values that the elements around a node extrapolate to it. The smooth solutions are manufactured ones in blocks and plates with displaced nodes, and Lamé's solution for a cylinder under inner pressure, all with a Poisson's ratio of 0.3. Errors are root mean squares over the body, relative to that of the stress in the elements. The last column compares the largest errors at the
+surface, of cylinders at the inner one.
+
+| Body | Cells | Recovered | Mean | Largest at the surface, recovered / mean |
+|---|---|---|---|---|
+| Block 100 × 80 × 60 mm | 4 × 4 × 4 | 26 % | 71 % | 0.39 |
+| | 8 × 8 × 8 | 15 % | 70 % | 0.31 |
+| Plate 100 × 80 × 10 mm | 6 × 6 × 1 | 51 % | 72 % | 0.45 |
+| Plate 100 × 80 × 1 mm | 16 × 16 × 1 | 28 % | 55 % | 1.20 |
+| Bar 100 × 5 × 5 mm | 40 × 1 × 1 | 98 % | 92 % | 0.85 |
+| Cylinder, outer radius twice the inner one | 8 through the wall, 1 along the axis | 78 % | 99 % | 1.12 |
+| | 16 through the wall, 1 along the axis | 51 % | 97 % | 0.98 |
+| Block 100 × 80 × 60 mm, Tet4 | 6 × 6 × 6 | 37 % | 50 % | 0.69 |
+| | 12 × 12 × 12 | 25 % | 36 % | 0.99 |
+
+Recovery gains most inside solid bodies. Bars with one cell in their section gain nothing. At surfaces, where stress is often largest, neither method is always better: refine the mesh there and compare the results.
+
+**Edges with infinite stress.** At the rim of a bond and at re-entrant corners, the exact stress of linear elasticity is infinite. No polynomial follows it, and the fits near such an edge give peaks that do not exist. We cooled a strip of steel and aluminium with a 0.2 mm layer of epoxy between them by 50 K. This is the peel stress in the epoxy at the steel, in MPa, with elements of 0.25 mm:
+
+| Distance from the edge | Recovered | Mean | Much finer mesh |
+|---|---|---|---|
+| 0.25 mm (1 element) | 28.9 | 12.5 | 11.0 |
+| 0.5 mm | 12.2 | 9.7 | 9.8 |
+| 0.75 mm | 7.9 | 7.6 | 7.8 |
+| 1 mm | 5.8 | 5.8 | 6.0 |
+
+With elements of 0.125 mm, the value one element from the edge was four times too large, and the one at four elements still 10 %. Do not rely on recovered stress within about four elements of such edges. The stress at the points of the elements is the better guide there. At the edge itself and at point supports, any stress is a finite number without a meaning, which grows with every refinement of the mesh.
 
 At the interface of two bonded materials, displacement and traction are continuous, but the in-plane stress jumps. Averaging across the interface gives a
 value that belongs to neither side. Recovery for interface problems therefore treats each side separately {{#cite guo2018gradient}}, or keeps only the
-continuous normal component {{#cite cai2009recovery}}. The design follows the first approach: an interface node has one stress value per material.
+continuous normal component {{#cite cai2009recovery}}. `thermo-fem` follows the first approach: every region is recovered from its own elements only, and an interface node has one stress value per region.
+
