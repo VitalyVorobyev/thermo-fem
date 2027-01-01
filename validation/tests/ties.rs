@@ -69,11 +69,10 @@ trait Exact: Sync {
 
 /// Ties surfaces of which the user knows that gaps up to `max_gap` stand for one curved surface. Without this information, the library must either find the same faces or ask, but never leave some out.
 #[track_caller]
-fn tied_within(data: MeshData, ties: &TiedSurfaces, max_gap: f64) -> Mesh {
-    let ties = [TiedSurfaces { max_gap: Some(max_gap), ..ties.clone() }];
+fn tied_within(data: MeshData, surfaces: &TiedSurfaces, max_gap: f64) -> Mesh {
+    let ties = [surfaces.clone().with_max_gap(max_gap)];
     let mesh = Mesh::with_ties(data.clone(), &ties).unwrap_or_else(|error| panic!("{ties:?}: {error}"));
-    let unknown = [TiedSurfaces { max_gap: None, ..ties[0].clone() }];
-    match Mesh::with_ties(data, &unknown) {
+    match Mesh::with_ties(data, std::slice::from_ref(surfaces)) {
         Ok(found) => assert_eq!(found.ties()[0].covered_area(), mesh.ties()[0].covered_area()),
         Err(MeshError::TieUnclear { gaps: [low, high], .. }) => {
             assert!(0.0 < low && low <= high && high <= max_gap, "{low}, {high}");
@@ -2036,7 +2035,7 @@ fn a_lid_across_a_curved_tie_may_come_last() {
         for lid in both_ways("ends", "lid_bottom") {
             let mut ties = vec![
                 tie("shells", "inside_outer", "outside_inner"),
-                TiedSurfaces { name: "lid".into(), ..lid },
+                tie("lid", &lid.dependent, &lid.independent),
             ];
             for order in ["lid last", "lid first"] {
                 let error = Mesh::with_ties(data.clone(), &ties).err();
@@ -2233,7 +2232,7 @@ fn large_flat_faces_do_not_close_a_real_gap() {
                         }
                         Err(error) => assert_eq!(error, MeshError::TieTooCoarse("joint".into()), "{case}"),
                     }
-                    let ties = TiedSurfaces { max_gap: Some(1e-6), ..ties };
+                    let ties = ties.with_max_gap(1e-6);
                     let mesh = match Mesh::with_ties(data.clone(), std::slice::from_ref(&ties)) {
                         Ok(mesh) => mesh,
                         Err(error) => {
@@ -2379,7 +2378,7 @@ fn surfaces_that_part_slowly_are_not_guessed() {
                     let edge = 0.04 / cells as f64 * 2.0_f64.sqrt();
                     let close = (0.5 + 0.1 * edge / slope / 0.04).min(1.0);
                     for (max_gap, expected) in [(1e-6, 0.5), (1.001 * high, close)] {
-                        let ties = TiedSurfaces { max_gap: Some(max_gap), ..ties.clone() };
+                        let ties = ties.clone().with_max_gap(max_gap);
                         let mesh = match Mesh::with_ties(data.clone(), &[ties]) {
                             Ok(mesh) => mesh,
                             Err(error) => panic!("{case}, {max_gap}: {error}"),
@@ -2397,7 +2396,7 @@ fn surfaces_that_part_slowly_are_not_guessed() {
 #[test]
 fn the_largest_gap_must_be_a_length() {
     for max_gap in [0.0, -1e-3, f64::NAN, f64::INFINITY] {
-        let ties = TiedSurfaces { max_gap: Some(max_gap), ..tie("glue", "lower_z1", "upper_z0") };
+        let ties = tie("glue", "lower_z1", "upper_z0").with_max_gap(max_gap);
         let error = Mesh::with_ties(cubes(Degree::Linear, [0.0; 3]), &[ties]).expect_err("no length");
         assert!(matches!(error, MeshError::TieMaxGap { .. }), "{error}");
     }

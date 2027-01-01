@@ -590,11 +590,12 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
         MeshFiles::Parts(paths) if paths.is_empty() => return Err(invalid("mesh", "the list is empty")),
         MeshFiles::Parts(paths) => paths,
     };
-    let tie = |(name, TieEntry { dependent, independent, max_gap })| TiedSurfaces {
-        name,
-        dependent,
-        independent,
-        max_gap,
+    let tie = |(name, TieEntry { dependent, independent, max_gap }): (String, TieEntry)| {
+        let surfaces = TiedSurfaces::new(name, dependent, independent);
+        match max_gap {
+            Some(max_gap) => surfaces.with_max_gap(max_gap),
+            None => surfaces,
+        }
     };
     let ties = file.ties.into_iter().map(tie).collect();
     let problem = Problem { meshes, ties, unused: file.unused, model, elastic, cases, transient };

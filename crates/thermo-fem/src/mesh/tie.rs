@@ -37,7 +37,16 @@ const MAX_COUPLED: usize = 10_000;
 const MAX_MOVE: f64 = 10.0;
 
 /// Two surfaces that [`Mesh::with_ties`] ties to each other.
+///
+/// ```
+/// use thermo_fem::mesh::TiedSurfaces;
+///
+/// let glue = TiedSurfaces::new("glue", "chip_bottom", "board_top");
+/// // A coarse mesh follows a curve up to 20 µm beside the other one.
+/// let fit = TiedSurfaces::new("fit", "ring_inner", "shaft_outer").with_max_gap(2e-5);
+/// ```
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct TiedSurfaces {
     /// Name of the tie. It must differ from the names of surfaces.
     pub name: String,
@@ -50,6 +59,28 @@ pub struct TiedSurfaces {
     /// Usually `None` is enough. Then faces belong together if they are closer than a tenth of the longest edge of the smaller one. Those beyond, but closer than a tenth of the edge of the larger one, are an error:
     /// they can have a real gap, or stand for the same curved surface with elements of very different size.
     pub max_gap: Option<f64>,
+}
+
+impl TiedSurfaces {
+    /// The tie `name`, in which the surface `dependent` follows `independent`.
+    pub fn new(
+        name: impl Into<String>,
+        dependent: impl Into<String>,
+        independent: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            dependent: dependent.into(),
+            independent: independent.into(),
+            max_gap: None,
+        }
+    }
+
+    /// The same with the largest distance [`max_gap`](Self::max_gap) in m. [`Mesh::with_ties`] refuses one that is not positive and finite.
+    #[must_use]
+    pub fn with_max_gap(self, max_gap: f64) -> Self {
+        Self { max_gap: Some(max_gap), ..self }
+    }
 }
 
 /// Two surfaces whose meshes do not match, tied where they face each other.

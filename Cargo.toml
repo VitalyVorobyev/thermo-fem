@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "validation"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -38,8 +38,8 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [workspace.dependencies]
-thermo-fem = { version = "0.1.0", path = "crates/thermo-fem" }
-thermo-fem-io = { version = "0.1.0", path = "crates/thermo-fem-io" }
+thermo-fem = { version = "0.2.0", path = "crates/thermo-fem" }
+thermo-fem-io = { version = "0.2.0", path = "crates/thermo-fem-io" }
 faer = { version = "0.24", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
