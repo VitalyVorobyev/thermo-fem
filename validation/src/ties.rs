@@ -385,12 +385,7 @@ pub fn shells(degree: Degree, radii: [f64; 3], height: f64, cells: [[usize; 3]; 
 
 /// Tie with the given name, dependent and independent surface.
 pub fn tie(name: &str, dependent: &str, independent: &str) -> TiedSurfaces {
-    TiedSurfaces {
-        name: name.into(),
-        dependent: dependent.into(),
-        independent: independent.into(),
-        max_gap: None,
-    }
+    TiedSurfaces::new(name, dependent, independent)
 }
 
 /// Coordinates with the axes `t₁`, `t₂` and `n`, of which the last one is the normal of an interface through the origin.
