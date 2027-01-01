@@ -2,6 +2,12 @@
 
 All three packages share one version. In 0.x releases, the interface and the file formats can change with the second number.
 
+## Unreleased
+
+### Added
+
+- `enclosure::ViewFactors` calculates how much radiation goes from one surface to another, past everything between them.
+
 ## 0.2.0 (2027-01-01)
 
 ### Added

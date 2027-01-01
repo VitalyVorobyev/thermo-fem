@@ -10,6 +10,7 @@
 - [Governing equations](governing-equations.md)
 - [Elements and quadrature](elements.md)
 - [Heat conduction](heat-conduction.md)
+- [Radiation between surfaces](surface-radiation.md)
 - [Time integration](time-integration.md)
 - [Thermo-elasticity](thermo-elasticity.md)
 - [Nearly incompressible materials](incompressibility.md)

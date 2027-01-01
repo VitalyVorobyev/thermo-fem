@@ -54,6 +54,26 @@ An exact plane elasticity solution exists, but only for parabolic shear traction
 this is a known source of confusion {{#cite augarde2008use}}. A fully clamped root is a different problem with singular corners. Convergence rates need
 the exact boundary data; a slender clamped beam can be compared with beam theory to about one percent.
 
+### View factors
+
+[View factors](surface-radiation.md) between surfaces, on meshes of both element types. Plates have between 2 and 32 triangles per side, and circles are polygons with 24 sides. The closed forms are entries of a catalogue {{#cite howell2010catalog}}. The values marked with * come from a separate
+program that cuts shadows out of polygons, confirmed by ray casting.
+
+| Case | Expected | Largest error |
+|---|---|---|
+| Opposed squares at a distance of one side (C-11) | 0.19982 | 1e-6 |
+| Squares with a common edge at a right angle (C-14) | 0.20004 | 1e-7 |
+| Coaxial discs with radii 1 and 1.5, distance 1 (C-41) | 0.61980 | 7e-6 |
+| Concentric spheres, from each to both (C-135) | 1, $A_1/A_2$, $1 - A_1/A_2$ | 1.4e-4 |
+| Opposed squares, with a square of half the side at 3/4 of the distance | 0.11562 | 2.8e-5 |
+| Discs with radii 1 and 1.5, with a smaller disc between them | 0.32790 | 2.8e-4 |
+| Rings around a cylinder that joins them (C-53) | 0.20359 | 4.4e-4 |
+| Plates with a slit between them, a tenth of their side wide * | 0.02642 | 3.3e-5 |
+| Box that stands on a plate, seen from a second plate * | 0.08132 | 2.6e-5 |
+| Ten pairs of walls in an L-shaped room * | 0 to 0.32900 | 2.5e-6 |
+
+The discs with a smaller one between them and the rings differ mostly by their shape: the disc is 0.01 thick, and circles are polygons. In closed rooms, the factors of every single face add up to 1 within 2.3e-4.
+
 ## Thermal NAFEMS cases
 
 For these three cases we also give the exact value, which allows a stricter test than the rounded target.
