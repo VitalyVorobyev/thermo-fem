@@ -1,0 +1,161 @@
+** A cold assembly of three bonded materials warms up: a heated module and an aluminium upright on a steel base. All properties except
+** the densities are tables over temperature. The base exchanges heat with a warmer mount and the upright with air; everything else is insulated.
+**
+** Displacements are wanted at 120 s and 900 s. Each time has its own run: *HEAT TRANSFER up to 1 ms before, and then one short step with
+** displacements. In a longer one, films would be integrated over displaced faces.
+*INCLUDE, INPUT=mesh.inp
+*MATERIAL, NAME=STEEL
+*DENSITY
+8000.
+*CONDUCTIVITY
+12., 200.
+15., 300.
+19., 500.
+*SPECIFIC HEAT
+420., 200.
+500., 300.
+560., 500.
+*ELASTIC
+207.E9, 0.28, 200.
+193.E9, 0.30, 350.
+180.E9, 0.31, 500.
+** Secant coefficients from ZERO. CalculiX computes a(T) (T - ZERO) - a(T0) (T0 - ZERO) with the initial temperature T0.
+*EXPANSION, ZERO=293.15
+14.5E-6, 200.
+16.0E-6, 300.
+17.5E-6, 500.
+*MATERIAL, NAME=ALU
+*DENSITY
+2700.
+*CONDUCTIVITY
+160., 200.
+167., 300.
+180., 500.
+*SPECIFIC HEAT
+800., 200.
+900., 300.
+990., 500.
+*ELASTIC
+74.E9, 0.33, 200.
+70.E9, 0.33, 300.
+58.E9, 0.35, 500.
+*EXPANSION, ZERO=293.15
+21.0E-6, 200.
+23.2E-6, 300.
+25.5E-6, 500.
+*MATERIAL, NAME=LAMINATE
+*DENSITY
+1850.
+*CONDUCTIVITY, TYPE=ORTHO
+3.0, 2.6, 2.0, 200.
+3.6, 3.0, 1.5, 500.
+*SPECIFIC HEAT
+900., 200.
+1100., 300.
+1400., 500.
+** E1, E2, E3, nu12, nu13, nu23, G12, G13, and G23 with the temperature on the next line.
+*ELASTIC, TYPE=ENGINEERING CONSTANTS
+22.E9, 19.E9, 9.E9, 0.15, 0.4, 0.38, 4.E9, 2.5E9
+2.2E9, 200.
+17.E9, 14.E9, 5.E9, 0.18, 0.45, 0.40, 3.E9, 1.5E9
+1.2E9, 500.
+*EXPANSION, TYPE=ORTHO, ZERO=293.15
+13.E-6, 16.E-6, 45.E-6, 200.
+16.E-6, 20.E-6, 70.E-6, 500.
+*SOLID SECTION, ELSET=base, MATERIAL=STEEL
+*SOLID SECTION, ELSET=upright, MATERIAL=ALU
+*SOLID SECTION, ELSET=module, MATERIAL=LAMINATE
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+Nall, 250.
+**
+** Output at 120 s.
+@RUN
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 5.0
+** The default limits stop Newton's method at corrections of 1 % of the total change.
+*CONTROLS, PARAMETERS=FIELD, FIELD=TEMPERATURE
+1.E-8, 1.E-8
+** Ambient temperature in K, film coefficient in W/(m2 K).
+*FILM
+@FACES mount, F{n}, 300., 150.
+@FACES air, F{n}, 290., 25.
+** Source in W/m3, from the start.
+*DFLUX
+module, BF, 1.E7
+** No results yet, but the first step decides that the mesh is written in binary form too.
+*NODE OUTPUT, FREQUENCY=0
+NT
+*END STEP
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 15.0
+*END STEP
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 40.0
+*END STEP
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 59.999
+*END STEP
+*STEP, INC=100000
+*STATIC
+0.001, 0.001
+*BOUNDARY
+p_fixed, 1, 3, 0.
+p_guide, 2, 3, 0.
+p_rest, 3, 3, 0.
+*NODE OUTPUT, FREQUENCY=100000
+NT, U
+*ELEMENT OUTPUT, FREQUENCY=100000
+S
+*END STEP
+**
+** Output at 900 s.
+@RUN
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 5.0
+** The default limits stop Newton's method at corrections of 1 % of the total change.
+*CONTROLS, PARAMETERS=FIELD, FIELD=TEMPERATURE
+1.E-8, 1.E-8
+** Ambient temperature in K, film coefficient in W/(m2 K).
+*FILM
+@FACES mount, F{n}, 300., 150.
+@FACES air, F{n}, 290., 25.
+** Source in W/m3, from the start.
+*DFLUX
+module, BF, 1.E7
+** No results yet, but the first step decides that the mesh is written in binary form too.
+*NODE OUTPUT, FREQUENCY=0
+NT
+*END STEP
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 15.0
+*END STEP
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 40.0
+*END STEP
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 140.0
+*END STEP
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 699.999
+*END STEP
+*STEP, INC=100000
+*STATIC
+0.001, 0.001
+*BOUNDARY
+p_fixed, 1, 3, 0.
+p_guide, 2, 3, 0.
+p_rest, 3, 3, 0.
+*NODE OUTPUT, FREQUENCY=100000
+NT, U
+*ELEMENT OUTPUT, FREQUENCY=100000
+S
+*END STEP

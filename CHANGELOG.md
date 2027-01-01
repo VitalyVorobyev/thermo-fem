@@ -8,7 +8,7 @@ All three packages share one version. In 0.x releases, the interface and the fil
 
 - `Automatic` also solves elastic problems: directly if the factor needs less than 2 GB, or 8 GB with nearly incompressible regions, and otherwise with multigrid.
 - `Elastostatics::solver_name`.
-- Conductivity, heat capacity, elasticity and thermal expansion can depend on temperature: `Conductivity::table`, `HeatCapacity::table`, `Elasticity::table`, `Expansion::table`.
+- Conductivity, heat capacity, elasticity and thermal expansion can depend on temperature: `Conductivity::table`, `HeatCapacity::table`, `Elasticity::table`, `Expansion::table`, and lists of temperatures and values in problem files.
 
 ### Changed
 

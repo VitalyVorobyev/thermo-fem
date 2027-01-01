@@ -11,6 +11,7 @@ mod mechanical;
 mod msh;
 mod nodal;
 mod problem;
+mod property;
 mod report;
 mod vtu;
 

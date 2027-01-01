@@ -77,4 +77,7 @@ CalculiX facts that affect comparisons:
   may be nonlinear: in `orbiting_module`, with radiation, 5.1e-5 of the range remains where backward Euler alone leaves 9.4e-3.
 - Extrapolation triples the rounding error of the output. Keep the range over all output times of a case with `@INCREMENTS` near 100 K, so that
   this stays below the reproducibility tolerance.
+- Tables over temperature are linear between their entries. Temperatures and displacements of a transient problem need a run for each output time, as in `cold_start_assembly`: `*HEAT TRANSFER` up to shortly before, then
+  a short `*STATIC` step, which takes the temperatures from there. `*UNCOUPLED TEMPERATURE-DISPLACEMENT` would add inertia. The first step must request output, with `FREQUENCY=0` if none is wanted, or the mesh is written as text.
+- In `cold_start_assembly`, temperatures agree to 4.1e-5 and displacements to 3.0e-5, and to 2.2e-5 and 1.0e-5 with a tenth of the tolerance per step. An orthotropic elasticity must be interpolated by the components of its matrix for this.
 - CalculiX has no locking-free quadratic tetrahedron, so it is not a reference for nearly incompressible materials. Use exact solutions.

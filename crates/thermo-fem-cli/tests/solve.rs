@@ -157,6 +157,44 @@ fn a_transient_problem_is_solved_and_written() {
     assert!(!output.join("warmup.vtu").exists());
 }
 
+/// An assembly warms up from 250 K, and all properties except the densities are tables. Against CalculiX on the same mesh, which has linear tables too.
+///
+/// Both programs differ in the integration of films and heat capacities, which makes about 2e-5 of the range of the temperatures and 1e-5 of the largest displacement. An error of 1 K in the
+/// reference temperature of one expansion changes the displacement by 4e-4 to 8e-4, and 1 % at the upper end of a table up to 3e-3. The limit does not notice 1 % of the elasticity of
+/// the metals, whose stress is low: the exact solutions in `validation` do.
+#[test]
+fn properties_over_temperature_agree_with_calculix() {
+    let output = directory("tables");
+    let problem = format!("{VALIDATION}/cases/cold_start_assembly/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let read = |path: &Path| thermo_fem_io::read_nodal(path).expect("nodal values");
+    let expected = read(&Path::new(VALIDATION).join("reference/cold_start_assembly/nodal.csv"));
+    let found: HashMap<_, _> =
+        read(&output.join("nodal.csv")).into_iter().map(|r| ((r.time.to_bits(), r.node), r)).collect();
+    assert_eq!(found.len(), expected.len());
+    let size = |u: [f64; 3]| u.iter().map(|u| u * u).sum::<f64>().sqrt();
+    for time in [120.0, 900.0] {
+        let expected: Vec<_> = expected.iter().filter(|r| r.time == time).collect();
+        assert!(!expected.is_empty(), "{time} s");
+        let values = expected.iter().map(|r| r.temperature.expect("a temperature"));
+        let range = values.clone().fold(f64::MIN, f64::max) - values.fold(f64::MAX, f64::min);
+        let moved = |r: &thermo_fem_io::NodalRecord| r.displacement.expect("a displacement");
+        let largest = expected.iter().map(|r| size(moved(r))).fold(0.0, f64::max);
+        let (mut of_temperature, mut of_displacement) = (0.0_f64, 0.0_f64);
+        for r in expected {
+            let found = &found[&(time.to_bits(), r.node)];
+            let [a, b] = [found, r].map(|r| r.temperature.expect("a temperature"));
+            of_temperature = of_temperature.max((a - b).abs() / range);
+            let [a, b] = [moved(found), moved(r)];
+            of_displacement = of_displacement.max(size(std::array::from_fn(|i| a[i] - b[i])) / largest);
+        }
+        println!("{time} s: temperature {of_temperature:.1e}, displacement {of_displacement:.1e}");
+        assert!(of_temperature <= 1e-4, "{time} s: {of_temperature:e}");
+        assert!(of_displacement <= 1e-4, "{time} s: {of_displacement:e}");
+    }
+}
+
 /// Case `drift`: two prescribed temperatures that agree until 60 s and then drift apart at their common edge, which stops it after
 /// two of three outputs. Case `steady` has no such problem.
 fn write_drifting_problem(path: &Path) {

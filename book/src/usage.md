@@ -50,7 +50,7 @@ source = { board = 6e5 }        # W/m³
 | Entry | Meaning |
 |---|---|
 | `format` | Version of the file format, always 1 |
-| `materials` | Conductivity: one number, or three along the material axes. Further properties are described with the [deformation](#deformation) and [transient problems](#transient-problems) |
+| `materials` | Conductivity: one number, or three along the material axes. It can [depend on temperature](#properties-that-depend-on-temperature). Further properties are described with the [deformation](#deformation) and [transient problems](#transient-problems) |
 | `regions` | Material of every region of the mesh. `axes` lists the material axes 1, 2 and 3 as unit vectors in global coordinates; without it, they are the global axes |
 | `convection` | Film coefficient of surfaces that exchange heat with the surroundings, the same in all cases |
 | `radiation` | Emissivity, above 0 and at most 1, of surfaces that [radiate to their surroundings](heat-conduction.md#radiation-to-the-surroundings), the same in all cases. A surface can have convection and radiation |
@@ -95,6 +95,29 @@ source = { board = [[0.0, 0.0], [30.0, 6e5], [900.0, 6e5], [900.0, 2e5]] }
 
 Prescribed and ambient temperatures, those of the surroundings, fluxes and sources can be a list of pairs of time and value. Between the pairs the value is linear, before the first and after the last pair it is constant.
 Two pairs with the same time make a jump. In the example, the power rises for 30 s, and drops to a third at 900 s.
+
+### Properties that depend on temperature
+
+Every property except the density can be a table: a list of pairs of temperature and value, linear in between. The value has the same form as without a table.
+
+```toml
+[materials.steel]
+conductivity = [["-50 °C", 12.9], ["20 °C", 14.8], ["200 °C", 18.3]]    # W/(m K)
+density = 8000.0
+specific_heat = [[223.15, 440.0], [473.15, 550.0]]                      # J/(kg K)
+young = [["-50 °C", 204e9], ["200 °C", 182e9]]                          # Pa
+poisson = 0.3
+expansion = { reference = "20 °C", table = [["-50 °C", 14.9e-6], ["200 °C", 17.2e-6]] } # 1/K
+```
+
+- A table must cover all temperatures of its regions, including the start of a transient problem and `stress_free`. A result outside is an error, because a guess beyond the data would look like a result.
+- `expansion` needs the temperature from which its coefficients count, usually 20 °C. This is [not the temperature without stress](thermo-elasticity.md#properties-that-depend-on-temperature). The table holds mean coefficients from there, not the slope at each temperature.
+- `young`, `poisson`, `shear` and `bulk` can have different temperatures, or only some of them a table. The elasticity is then known where all of them are. With three values for `young` or with `bulk`, the matrix of the elasticity is linear between the temperatures instead of
+  [the constants](thermo-elasticity.md#properties-that-depend-on-temperature). Both hardly differ if the constants change little from one temperature to the next: for a modulus that falls to a tenth, halfway by 5 %.
+- If the elasticity depends on temperature, every load case and output time takes a factorization of its own.
+- Where a conductivity changes many times over within a few kelvin, the calculation [needs fine elements](heat-conduction.md#conductivity-that-depends-on-temperature).
+
+The values in this example only show the format. Do not use them as material data.
 
 ### Deformation
 

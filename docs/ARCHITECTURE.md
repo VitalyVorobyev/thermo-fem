@@ -34,15 +34,15 @@ External tools must be able to swap CalculiX and `thermo-fem` without changing d
 `docs/CONVENTIONS.md`.
 
 **Problem** = mesh with named regions, surfaces and node sets, plus:
-- material per region: k (isotropic or orthotropic), ρ, c_p (needed for transient analysis), elasticity (isotropic E with ν or bulk modulus, or orthotropic), α (same),
+- material per region: k (isotropic or orthotropic), ρ, c_p (needed for transient analysis), elasticity (isotropic E with ν or bulk modulus, or orthotropic), α (same), each constant or a table over temperature except ρ,
   optional orientation, optional stress-free temperature (default: one global value), element formulation (standard or nearly incompressible);
 - thermal (constant or tabulated in time): prescribed T, flux, volumetric source, convection, radiation to ambient, interface conductance;
 - mechanical: prescribed components of u, pressure, traction, nodal force, gravity, 3-2-1 supports;
 - analysis: thermal, elastic, or both. Thermal is steady or transient (initial temperature, end time, output times). Elastic
   takes the computed temperature at every output time, a given nodal temperature field, or none;
 - load cases: any number of named cases that differ only in loads and prescribed values, not in which unknowns are prescribed or
-  in film coefficients. They share one matrix and one factorization; with radiation,
-  each case has its own Newton iteration.
+  in film coefficients. They share one matrix and one factorization; with radiation or a conductivity that depends on temperature,
+  each case has its own Newton iteration, and with an elasticity that depends on temperature its own elastic matrix.
 
 **Result** = nodal T and u by mesh tag (nodes duplicated at an interface: by mesh tag and region), optional flux, strain, stress and reactions, and a report with solver, residuals,
 energy or force balance, iteration counts, and the supports used. One result per load case. Named surfaces can be evaluated at any face point with shape functions,
@@ -75,7 +75,8 @@ manifest lists surfaces and node sets that are deliberately unused.
    discontinuous linear pressure), with pressure and cell bubble condensed out. The simpler quadratic / constant-pressure
    element (B-bar) is unstable in 3D; do not use it (`book/src/incompressibility.md`). Elements of other regions carry the
    bubbles of the faces they share with such a region and need a rule of degree 3 or more. One Cholesky or CG path
-   then serves all physics.
+   then serves all physics. Only the derivative of a conductivity that depends on temperature is unsymmetric. It is never assembled: GMRES applies it, with
+   the factorization of its symmetric part as the preconditioner (`book/src/heat-conduction.md`).
 3. **Physics never names a solver.** `linsolve` offers a trait with separate analyse, factorize and solve steps, so
    time stepping and Newton iterations reuse work. A factorization owns its matrix, so that every solve can check the
    true residual; copies of a matrix share its pattern. The solver receives a problem description, not a bare matrix: the
@@ -96,7 +97,8 @@ manifest lists surfaces and node sets that are deliberately unused.
 6. **Assembly is parallel and deterministic**: the same input gives bitwise equal matrices for any thread count. Elements that
    follow each other fill neighbouring rows, so threads get small blocks of rows one by one; a few large pieces leave most threads idle.
    Solutions may differ in the last digits, because faer's parallel kernels sum in a different order.
-7. **Invalid input gives a typed error** naming the region, surface or element.
+7. **Invalid input gives a typed error** naming the region, surface or element. Leaving a table of a property is such an error too. Only an excess of 0.025 % of the absolute temperature, which calculated temperatures can have, takes the value at the end.
+8. **Heat is stored as enthalpy**, with exact integrals of the tables. `c(T) ΔT` would lose heat in every step in which `c` varies (`book/src/time-integration.md`).
 
 ## Linear solvers
 

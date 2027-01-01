@@ -87,7 +87,18 @@ fn the_example_in_the_book_is_valid() {
     let materials = "\nformat = 1\nmesh = \"block.msh\"\nregions = { board = { material = \"board\" } }\n";
     let problem = parse_problem(&format!("{materials}{transient}")).expect("valid");
     assert!(problem.transient.is_some());
-    let problem = parse_problem(&format!("format = 1\nmesh = \"block.msh\"\n{}", part(3))).expect("valid");
+    let around = |part: &str| {
+        format!(
+            "format = 1\nmesh = \"block.msh\"\nstress_free = 293.15\n{part}\n[regions]\nbody = {{ material = \"steel\" }}\n\
+             [supports]\nbase = \"fixed\"\n[transient]\ninitial = 293.15\noutput_times = [1.0]\ntolerance = 0.1\n\
+             [cases.on]\nsource = {{ body = 1.0 }}\n"
+        )
+    };
+    let problem = parse_problem(&around(part(3))).expect("valid");
+    let tables = problem.elastic.expect("supports");
+    assert!(tables.elasticities["body"].matrix(300.0).is_some());
+    assert!(tables.elasticities["body"].matrix(500.0).is_none());
+    let problem = parse_problem(&format!("format = 1\nmesh = \"block.msh\"\n{}", part(4))).expect("valid");
     assert_eq!(problem.elastic.expect("supports").supports.len(), 2);
 }
 
