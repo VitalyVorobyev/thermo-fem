@@ -412,6 +412,7 @@ fn varying_flux_through_a_flat_interface() {
                 film_coefficients: named([("x0", FILM)]),
                 conductances: named([("joint", CONDUCTANCE)]),
                 prescribed: ["x1".to_owned()].into(),
+                enclosures: BTreeMap::new(),
             };
             let mut loads = ThermalLoads {
                 temperatures: named([("x1", Value::Function(&end))]),

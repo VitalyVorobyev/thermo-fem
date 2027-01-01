@@ -486,7 +486,7 @@ impl<'a> TransientConduction<'a> {
                 let mut attempt = match attempt {
                     // From closer, the iteration can succeed.
                     Err(ThermalError::NoConvergence { .. })
-                        if !self.system.variable.is_empty() && level < finest =>
+                        if !self.system.is_symmetric() && level < finest =>
                     {
                         statistics.rejected += 1;
                         (level, position) =
@@ -782,7 +782,7 @@ impl<'a> TransientConduction<'a> {
                 };
                 let values = &mut attempt.values;
                 let (factorization, analysis) = (&mut matrix.factorization, self.analysis.as_ref());
-                matrix.factorizations += if self.system.variable.is_empty() {
+                matrix.factorizations += if self.system.is_symmetric() {
                     self.system.solve_stage(&mut stage, &uniform, values, factorization, analysis)?
                 } else {
                     self.system.solve_variable_stage(&mut stage, &uniform, values, factorization, analysis)?
@@ -820,7 +820,7 @@ impl<'a> TransientConduction<'a> {
         let error = factorization.solve_correction(&free)?.values;
         let zero = vec![0.0; difference.len()];
         let mut later: f64 = 0.0;
-        let error = if self.system.variable.is_empty() {
+        let error = if self.system.is_symmetric() {
             self.system.elimination.expand(&error, &zero)
         } else {
             // The factorization can belong to a temperature at which the heat capacity was much larger.
@@ -828,8 +828,14 @@ impl<'a> TransientConduction<'a> {
             let conducting = self.system.with_conduction(&matrix.matrix, weight, temperature, reference);
             let tangent = self.system.tangent(&conducting, weight, temperature, reference);
             let symmetric = self.system.with_capacity(&tangent, temperature, reference);
-            let derivative =
-                Derivative { system: &self.system, symmetric: &symmetric, weight, temperature, reference };
+            let derivative = Derivative {
+                system: &self.system,
+                symmetric: &symmetric,
+                weight,
+                temperature,
+                reference,
+                has_gradients: true,
+            };
             let factorization = matrix.factorized(&self.system.elimination, self.analysis.as_ref())?;
             // Measured with a factorization from a peak, errors at its nodes look small, so the first digit takes a reduction to 1e-5.
             const CHANGE: f64 = 1e-2;

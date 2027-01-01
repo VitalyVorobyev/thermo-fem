@@ -1,6 +1,7 @@
-//! View factors between surfaces that see each other through empty space (book chapter "Radiation between surfaces").
+//! Surfaces that see each other through empty space, and the view factors between them (book chapter "Radiation between surfaces").
 
 mod contact;
+mod exchange;
 mod geometry;
 mod shadow;
 
@@ -12,8 +13,41 @@ use crate::element::{TET4_FACES, TET10_FACES};
 use crate::integrate::length;
 use crate::mesh::{Elements, Face, Mesh};
 use contact::covered_area;
+pub(crate) use exchange::Exchange;
 use geometry::{Polygon, Triangle, Vector, cross, exchange_area, minus};
 use shadow::{Blocker, Blockers, Side, Work, visible_part};
+
+/// Opaque surfaces that exchange radiation with each other through empty space. They are grey and reflect the same in all directions.
+///
+/// Every outer face of the mesh can block the view, so all surfaces that see each other belong to the enclosure.
+///
+/// ```
+/// use thermo_fem::enclosure::Enclosure;
+///
+/// let housing = Enclosure::closed([("walls", 0.1), ("lens", 0.9)]);
+/// assert!(!housing.is_open);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Enclosure {
+    /// Emissivity `ε`, above 0 and up to 1, of every surface. The rest `1 - ε` is reflected.
+    pub emissivities: BTreeMap<String, f64>,
+    /// Whether radiation escapes to surroundings and comes from them, wherever a face does not see the surfaces.
+    pub is_open: bool,
+}
+
+impl Enclosure {
+    /// Surfaces that only see each other, with their emissivities.
+    pub fn closed<Name: Into<String>>(emissivities: impl IntoIterator<Item = (Name, f64)>) -> Self {
+        let emissivities = emissivities.into_iter().map(|(name, value)| (name.into(), value)).collect();
+        Self { emissivities, is_open: false }
+    }
+
+    /// Surfaces that see each other and surroundings, with their emissivities. A load case gives the temperature of the surroundings under the name of the enclosure.
+    pub fn open<Name: Into<String>>(emissivities: impl IntoIterator<Item = (Name, f64)>) -> Self {
+        Self { is_open: true, ..Self::closed(emissivities) }
+    }
+}
 
 /// The view factors of an enclosure cannot be calculated.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -227,7 +261,7 @@ impl ViewFactors {
     }
 
     /// `A_i F_ij = A_j F_ji` in m².
-    fn exchange_area(&self, i: usize, j: usize) -> f64 {
+    pub(crate) fn exchange_area(&self, i: usize, j: usize) -> f64 {
         let (row, column) = (i.max(j), i.min(j));
         self.exchange[row * (row + 1) / 2 + column]
     }

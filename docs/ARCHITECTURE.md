@@ -23,7 +23,7 @@ constraint  prescribed values and ties, eliminated as `u = T x`
 integrate   integrals over regions and surfaces for loads (private)
 linsolve    solver trait, direct and iterative solvers, orderings
 thermal     steady, nonlinear and transient conduction (one private `System` holds matrix, loads and heat flows of all)
-enclosure   view factors between outer faces, with shadows; depends only on element, mesh and integrate
+enclosure   view factors between outer faces, with shadows, and the exchange of radiation; `thermal/cavity.rs` applies it to a mesh
 elastic     elastostatics; supports in any direction by unknowns along the axes of each supported node, check for free rigid motions
 recover     stress at the nodes of each region by patches of elements, von Mises and principal stresses
 surface     fields, area weights and rigid motion on one side of a named surface; depends only on element, mesh and integrate
@@ -38,7 +38,7 @@ External tools must be able to swap CalculiX and `thermo-fem` without changing d
 - ties between named surfaces, with an optional largest gap;
 - material per region: k (isotropic or orthotropic), ρ, c_p (needed for transient analysis), elasticity (isotropic E with ν or bulk modulus, or orthotropic), α (same), each constant or a table over temperature except ρ,
   optional orientation, optional stress-free temperature (default: one global value), element formulation (standard or nearly incompressible);
-- thermal (constant or tabulated in time): prescribed T, flux, volumetric source, convection, radiation to ambient, interface conductance;
+- thermal (constant or tabulated in time): prescribed T, flux, volumetric source, convection, radiation to ambient and between surfaces, interface conductance;
 - mechanical: prescribed components of u, pressure, traction, nodal force, gravity, 3-2-1 supports;
 - analysis: thermal, elastic, or both. Thermal is steady or transient (initial temperature, end time, output times). Elastic
   takes the computed temperature at every output time, a given nodal temperature field, or none;
@@ -79,7 +79,7 @@ manifest lists surfaces and node sets that are deliberately unused.
    discontinuous linear pressure), with pressure and cell bubble condensed out. The simpler quadratic / constant-pressure
    element (B-bar) is unstable in 3D; do not use it (`book/src/incompressibility.md`). Elements of other regions carry the
    bubbles of the faces they share with such a region and need a rule of degree 3 or more. One Cholesky or CG path
-   then serves all physics. Only the derivative of a conductivity that depends on temperature is unsymmetric. It is never assembled: GMRES applies it, with
+   then serves all physics. Only the derivatives of a conductivity that depends on temperature and of radiation between surfaces are unsymmetric. They are never assembled: GMRES applies it, with
    the factorization of its symmetric part as the preconditioner (`book/src/heat-conduction.md`).
 3. **Physics never names a solver.** `linsolve` offers a trait with separate analyse, factorize and solve steps, so
    time stepping and Newton iterations reuse work. A factorization owns its matrix, so that every solve can check the
@@ -95,7 +95,7 @@ manifest lists surfaces and node sets that are deliberately unused.
    its `C3D10T` uses the linear variant, so never compare with `C3D10T`.
 5. **Supports are checked** geometrically for each connected part (joined by faces; a common edge is a hinge) before factorizing. Free rigid-body modes are reported by
    name ("free rotation about x"); a failed factorization is not a reliable test, since rounding can hide a zero pivot. Supports of a free assembly are 3-2-1 so that they add no stress.
-   For conduction, every part joined by faces needs a prescribed temperature, convection or an interface to a part that has it.
+   For conduction, every part joined by faces needs a prescribed temperature, convection, or an interface or a view to a part that has it.
    As a second line of defence, the solver rejects pivots at rounding level.
    Heat conduction is solved relative to a temperature close to the solution, not to absolute zero, so that rounding follows the temperature differences.
 6. **Assembly is parallel and deterministic**: the same input gives bitwise equal matrices for any thread count. Elements that

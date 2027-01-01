@@ -502,6 +502,7 @@ fn joint_radiation_and_convection_with_a_moving_temperature() {
         emissivities: named([("x1", EMISSIVITY)]),
         conductances: named([("joint", CONDUCTANCE)]),
         prescribed: ["x0".to_owned()].into(),
+        enclosures: BTreeMap::new(),
     };
     let loads = ThermalLoads {
         temperatures: named([("x0", Value::History(&base))]),

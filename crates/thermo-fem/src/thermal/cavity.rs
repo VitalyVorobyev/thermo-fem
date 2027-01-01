@@ -1,0 +1,314 @@
+//! Radiation between surfaces that see each other (book chapter "Radiation between surfaces").
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use super::radiation::{emission, slope};
+use super::{Case, Instant, System, ThermalError, ThermalLoads, integrate_facets, integrate_surface};
+use crate::enclosure::{Enclosure, Exchange, ViewFactors};
+use crate::integrate::Point;
+use crate::mesh::{Facet, Mesh, Surface};
+
+/// Largest part of the radiation of a face that may be missing in a closed enclosure. Errors of the view factors stay below this, also of coarse faces that see each other through narrow gaps, where they reach 0.01.
+const LARGEST_OPENING: f64 = 0.02;
+
+const SURROUNDINGS: &str = "temperature of the surroundings";
+
+/// An enclosure on the faces of a mesh.
+#[derive(Clone)]
+pub(super) struct Cavity<'a> {
+    surfaces: Vec<CavitySurface<'a>>,
+    /// Faces of all surfaces, one after the other.
+    facets: Vec<Facet>,
+    emissivities: Vec<f64>,
+    /// Area in m² of every face as the integration rule gives it, and its centre.
+    areas: Vec<f64>,
+    centres: Vec<[f64; 3]>,
+    exchange: Arc<Exchange>,
+    pub(super) is_open: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct CavitySurface<'a> {
+    pub name: String,
+    pub surface: &'a Surface,
+    pub emissivity: f64,
+    faces: Range<usize>,
+}
+
+impl<'a> Cavity<'a> {
+    pub(super) fn new(mesh: &'a Mesh, name: &str, enclosure: &Enclosure) -> Result<Self, ThermalError> {
+        let names: Vec<&str> = enclosure.emissivities.keys().map(String::as_str).collect();
+        let (mut surfaces, mut facets, mut emissivities) = (Vec::new(), Vec::new(), Vec::new());
+        for (name, &emissivity) in &enclosure.emissivities {
+            let surface = mesh.find_surface(name)?;
+            if !(emissivity > 0.0 && emissivity <= 1.0) {
+                return Err(ThermalError::Emissivity { name: name.clone(), value: emissivity });
+            }
+            super::check_untied(mesh, surface)?;
+            let first = facets.len();
+            facets.extend_from_slice(surface.facets());
+            emissivities.resize(facets.len(), emissivity);
+            surfaces.push(CavitySurface {
+                name: name.clone(),
+                surface,
+                emissivity,
+                faces: first..facets.len(),
+            });
+        }
+        let failed = |error| ThermalError::Enclosure { name: name.into(), error };
+        let factors = ViewFactors::new(mesh, &names).map_err(failed)?;
+        let exchange = Exchange::new(factors, emissivities.clone(), enclosure.is_open)?;
+        let mut cavity = Self {
+            surfaces,
+            facets,
+            emissivities,
+            areas: Vec::new(),
+            centres: Vec::new(),
+            exchange: Arc::new(exchange),
+            is_open: enclosure.is_open,
+        };
+        for face in 0..cavity.facets.len() {
+            let (mut area, mut moment) = (0.0, [0.0; 3]);
+            cavity.at_points(mesh, face, |point| {
+                area += point.measure;
+                moment.iter_mut().zip(point.position).for_each(|(sum, x)| *sum += x * point.measure);
+            });
+            cavity.areas.push(area);
+            cavity.centres.push(moment.map(|moment| moment / area));
+        }
+        if !enclosure.is_open {
+            let missing = (0..cavity.facets.len()).map(|face| cavity.exchange.missing(face));
+            let (face, share) =
+                missing.enumerate().fold((0, 0.0), |most, next| if next.1 > most.1 { next } else { most });
+            if share > LARGEST_OPENING {
+                let (enclosure, at) = (name.into(), cavity.centres[face]);
+                return Err(ThermalError::Opening { enclosure, share, at });
+            }
+        }
+        Ok(cavity)
+    }
+
+    pub(super) fn surfaces(&self) -> &[CavitySurface<'a>] {
+        &self.surfaces
+    }
+
+    pub(super) fn facets(&self) -> &[Facet] {
+        &self.facets
+    }
+
+    /// Groups of faces that exchange radiation, where `parts` are the parts of the mesh that the faces belong to. Calls `join` for every two parts that see each other, and `hold` for those that see the surroundings.
+    pub(super) fn connect(
+        &self,
+        parts: &[usize],
+        mut join: impl FnMut(usize, usize),
+        mut hold: impl FnMut(usize),
+    ) {
+        let factors = self.exchange.factors();
+        for (i, &part) in parts.iter().enumerate() {
+            // Most faces belong to the same part, or see one that is joined already.
+            let mut last = part;
+            for (j, &other) in parts[..i].iter().enumerate() {
+                if other != last && other != part && factors.exchange_area(i, j) > 0.0 {
+                    join(part, other);
+                    last = other;
+                }
+            }
+            if self.is_open && self.exchange.missing(i) > LARGEST_OPENING {
+                hold(part);
+            }
+        }
+    }
+
+    fn at_points(&self, mesh: &Mesh, face: usize, mut each: impl FnMut(Point<'_>)) {
+        let all = |point: Point<'_>| {
+            each(point);
+            Ok(())
+        };
+        // Only `each` could fail.
+        let _ = integrate_facets(mesh, &self.facets[face..=face], all);
+    }
+
+    /// Radiation into the body: calls `each` with the integration points of all faces and what each absorbs and emits in W, and returns the net heat of every face.
+    ///
+    /// With one value of the irradiation per face, a point absorbs the mean emission of its face plus the net heat.
+    ///
+    /// `emitted` is `σ T⁴` in W/m² at a point and `surroundings` that of what every face sees through the opening, both relative to the same value, or a change of it.
+    fn exchange(
+        &self,
+        mesh: &Mesh,
+        emitted: impl Fn(&Point<'_>) -> f64,
+        surroundings: &[f64],
+        mut each: impl FnMut(Point<'_>, [f64; 2]),
+    ) -> Vec<f64> {
+        let mean = |face: usize| {
+            let mut sum = 0.0;
+            self.at_points(mesh, face, |point| sum += emitted(&point) * point.measure);
+            sum / self.areas[face]
+        };
+        let means: Vec<f64> = (0..self.facets.len()).map(mean).collect();
+        let mut net = self.exchange.net(&means, surroundings);
+        for (face, net) in net.iter_mut().enumerate() {
+            *net = -*net;
+            let emissivity = self.emissivities[face];
+            let absorbed = emissivity * means[face] + *net / self.areas[face];
+            self.at_points(mesh, face, |point| {
+                let flows = [absorbed, emissivity * emitted(&point)].map(|flux| flux * point.measure);
+                each(point, flows);
+            });
+        }
+        net
+    }
+
+    fn add_totals(&self, net: &[f64], flows: &mut BTreeMap<String, f64>) {
+        for surface in &self.surfaces {
+            *flows.entry(surface.name.clone()).or_default() += net[surface.faces.clone()].iter().sum::<f64>();
+        }
+    }
+
+    /// Value of the surroundings for every face, zero in a closed enclosure.
+    fn surroundings(
+        &self,
+        value: impl Fn([f64; 3]) -> Result<f64, ThermalError>,
+    ) -> Result<Vec<f64>, ThermalError> {
+        match self.is_open {
+            true => self.centres.iter().map(|&centre| value(centre)).collect(),
+            false => Ok(vec![0.0; self.centres.len()]),
+        }
+    }
+}
+
+impl<'a> System<'a> {
+    /// Surfaces that radiate, to each other or to surroundings, with their emissivities.
+    pub(super) fn radiating(&self) -> impl Iterator<Item = (&'a Surface, f64)> + Clone + '_ {
+        let enclosed = self.cavities.values().flat_map(|cavity| &cavity.surfaces);
+        self.radiators.values().copied().chain(enclosed.map(|part| (part.surface, part.emissivity)))
+    }
+
+    /// Highest temperature of all surroundings relative to the reference of `case`, or negative infinity.
+    pub(super) fn warmest_surroundings(&self, case: Case<'_>, time: Instant) -> Result<f64, ThermalError> {
+        let mut highest = f64::NEG_INFINITY;
+        self.at_surroundings(case.loads, |name, value, at| {
+            highest = highest.max(case.temperature(SURROUNDINGS, name, value, at, time)?);
+            Ok(())
+        })?;
+        Ok(highest)
+    }
+
+    /// Calls `each` wherever the temperature of surroundings counts.
+    pub(super) fn at_surroundings(
+        &self,
+        loads: &ThermalLoads<'_>,
+        mut each: impl FnMut(&str, &super::Value<'_>, [f64; 3]) -> Result<(), ThermalError>,
+    ) -> Result<(), ThermalError> {
+        for (name, value) in &loads.surroundings {
+            if let Some(&(surface, _)) = self.radiators.get(name) {
+                integrate_surface(self.mesh, surface, |point| each(name, value, point.position))?;
+            } else if let Some(cavity) = self.cavities.get(name) {
+                cavity.centres.iter().try_for_each(|&centre| each(name, value, centre))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the radiation between surfaces to a load vector, and its totals to `flows`.
+    pub(super) fn add_enclosed(
+        &self,
+        case: Case<'_>,
+        time: Instant,
+        temperature: &[f64],
+        load: &mut [f64],
+        flows: &mut BTreeMap<String, f64>,
+    ) -> Result<(), ThermalError> {
+        let emission = |temperature| emission(temperature, case.reference);
+        for (name, cavity) in &self.cavities {
+            let surroundings = cavity.surroundings(|centre| {
+                let value = &case.loads.surroundings[name];
+                Ok(emission(case.temperature(SURROUNDINGS, name, value, centre, time)?))
+            })?;
+            let emitted = |point: &Point<'_>| emission(point.interpolate(temperature));
+            let net = cavity.exchange(self.mesh, emitted, &surroundings, |point, [absorbed, emitted]| {
+                point.add_to(load, absorbed - emitted);
+            });
+            cavity.add_totals(&net, flows);
+        }
+        Ok(())
+    }
+
+    /// Change of the radiation between surfaces by a change of the nodal temperatures, without the part `-∫ 4 ε σ |T|³ N N dA` that is in the symmetric matrix. `temperature` is relative to `reference`.
+    pub(super) fn add_enclosed_change(
+        &self,
+        temperature: &[f64],
+        reference: f64,
+        direction: &[f64],
+        factor: f64,
+        sum: &mut [f64],
+    ) {
+        for cavity in self.cavities.values() {
+            let emitted = |point: &Point<'_>| {
+                slope(1.0, point.interpolate(temperature) + reference) * point.interpolate(direction)
+            };
+            let constant = vec![0.0; cavity.facets.len()];
+            cavity.exchange(self.mesh, emitted, &constant, |point, [absorbed, _]| {
+                point.add_to(sum, factor * absorbed);
+            });
+        }
+    }
+
+    /// Change of the radiation between surfaces by a change of the surroundings, where `loads` are those of the state.
+    pub(super) fn add_changed_surroundings(
+        &self,
+        loads: &ThermalLoads<'_>,
+        case: Case<'_>,
+        load: &mut [f64],
+    ) -> Result<(), ThermalError> {
+        for (name, cavity) in self.cavities.iter().filter(|(_, cavity)| cavity.is_open) {
+            let changes = self.changes(name, cavity, loads, case)?;
+            cavity.exchange(
+                self.mesh,
+                |_| 0.0,
+                &changes,
+                |point, [absorbed, _]| {
+                    point.add_to(load, absorbed);
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Changes of the heat flows between surfaces with the change `response` of the temperatures.
+    pub(super) fn add_changed_flows(
+        &self,
+        loads: &ThermalLoads<'_>,
+        state: &[f64],
+        case: Case<'_>,
+        response: &[f64],
+        flows: &mut BTreeMap<String, f64>,
+    ) -> Result<(), ThermalError> {
+        for (name, cavity) in &self.cavities {
+            let changes = self.changes(name, cavity, loads, case)?;
+            let emitted =
+                |point: &Point<'_>| slope(1.0, point.interpolate(state)) * point.interpolate(response);
+            let net = cavity.exchange(self.mesh, emitted, &changes, |_, _| {});
+            cavity.add_totals(&net, flows);
+        }
+        Ok(())
+    }
+
+    /// Changes of `σ T⁴` of the surroundings for every face.
+    fn changes(
+        &self,
+        name: &str,
+        cavity: &Cavity<'_>,
+        loads: &ThermalLoads<'_>,
+        case: Case<'_>,
+    ) -> Result<Vec<f64>, ThermalError> {
+        cavity.surroundings(|centre| {
+            let time = Instant::Steady;
+            let state = loads.surroundings[name].temperature_at(SURROUNDINGS, name, centre, time)?;
+            let change = &case.loads.surroundings[name];
+            Ok(slope(1.0, state) * case.temperature(SURROUNDINGS, name, change, centre, time)?)
+        })
+    }
+}

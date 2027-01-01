@@ -3,6 +3,7 @@
 //!
 //! Heat flow is positive into the body, temperatures are absolute, and boundaries without a condition are insulated.
 
+mod cavity;
 mod radiation;
 mod transient;
 mod variable;
@@ -17,6 +18,7 @@ use crate::assembly::SymmetricMatrix;
 use crate::constraint::{Conditions, Elimination, residual};
 use crate::element::quadrature::{QuadratureRule, TET_1, TET_4, TRI_7};
 use crate::element::{ReferenceElement, TET4_FACES, Tet4, Tet10, Tri3, Tri6, map_surface, map_volume};
+use crate::enclosure::{Enclosure, EnclosureError};
 use crate::integrate::{self, Point, dot, face_array, length};
 use crate::linsolve::{Analysis, Factorization, LinearSolver, SolveError, Structure, Unknown};
 use crate::material::{Conductivity, HeatCapacity};
@@ -25,6 +27,7 @@ use crate::mesh::{
     Weights, corners_and_middles,
 };
 use crate::table::Table;
+use cavity::Cavity;
 use radiation::Equations;
 use variable::{Before, Derivative, Variable};
 
@@ -44,6 +47,9 @@ pub struct ConductionModel {
     /// Emissivity `ε`, above 0 and up to 1, of surfaces that radiate to their surroundings, `q = ε σ (T_surroundings⁴ - T⁴)`. The same
     /// surface can also have convection. Where surfaces overlap, their heat flows add.
     pub emissivities: BTreeMap<String, f64>,
+    /// Surfaces that radiate to each other, by a name of your choice for every enclosure. A surface belongs to one enclosure at most, and then not to [`emissivities`](Self::emissivities).
+    /// It can also have convection.
+    pub enclosures: BTreeMap<String, Enclosure>,
     /// Conductance `h_c` in W/(m² K) of every surface at which the mesh was [split](Mesh::split). The heat flux from one side
     /// to the other is `h_c (T_1 - T_2)`. Zero insulates the sides from each other.
     pub conductances: BTreeMap<String, f64>,
@@ -82,7 +88,8 @@ pub struct ThermalLoads<'a> {
     pub temperatures: BTreeMap<String, Value<'a>>,
     /// Ambient temperature in K for exactly the surfaces in [`ConductionModel::film_coefficients`].
     pub ambient: BTreeMap<String, Value<'a>>,
-    /// Temperature in K of the surroundings that exactly the surfaces in [`ConductionModel::emissivities`] radiate to.
+    /// Temperature in K of the surroundings that exactly the surfaces in [`ConductionModel::emissivities`] and the [open](Enclosure::is_open) enclosures radiate to. For an enclosure,
+    /// the value at the centre of a face holds for all of this face.
     pub surroundings: BTreeMap<String, Value<'a>>,
     /// Heat flux in W/m² into the body through surfaces. On an internal surface it is the heat released there.
     pub fluxes: BTreeMap<String, Value<'a>>,
@@ -208,6 +215,8 @@ struct System<'a> {
     films: BTreeMap<String, (&'a Surface, f64)>,
     /// Surfaces with radiation and their emissivities.
     radiators: BTreeMap<String, (&'a Surface, f64)>,
+    /// Surfaces that radiate to each other.
+    cavities: BTreeMap<String, Cavity<'a>>,
     /// Surfaces at which the mesh is split and their conductances.
     interfaces: BTreeMap<String, (&'a Surface, f64)>,
     /// Ties with a conductance.
@@ -401,6 +410,39 @@ pub enum ThermalError {
     /// Radiation on a surface that has material on both sides, at least in part.
     #[error("surface `{0}` lies inside the body and cannot radiate to the surroundings")]
     InternalRadiation(String),
+    /// The view factors of an enclosure cannot be calculated.
+    #[error("enclosure `{name}`: {error}")]
+    Enclosure {
+        /// Name of the enclosure.
+        name: String,
+        /// Cause.
+        error: EnclosureError,
+    },
+    /// Radiation escapes from an enclosure that is not declared as open.
+    #[error(
+        "enclosure `{enclosure}` has an opening: {:.1} % of the radiation of the face at ({}, {}, {}) meets none of its surfaces; \
+         add the missing surfaces or declare it as open",
+        100.0 * share, at[0], at[1], at[2]
+    )]
+    Opening {
+        /// Name of the enclosure.
+        enclosure: String,
+        /// Largest share of the radiation of a face that escapes.
+        share: f64,
+        /// Centre of this face in m.
+        at: [f64; 3],
+    },
+    /// A face belongs to two enclosures, or to one and to a surface that radiates to surroundings.
+    #[error("surfaces `{first}` and `{second}` share a face, which would radiate twice")]
+    RadiatesTwice {
+        /// Surface of an enclosure.
+        first: String,
+        /// The other surface, which can be the same one.
+        second: String,
+    },
+    /// An open enclosure has the name of a surface that radiates to surroundings, so their temperature would be ambiguous.
+    #[error("`{0}` is the name of an open enclosure and of a surface that radiates to surroundings")]
+    AmbiguousSurroundings(String),
     /// The equations have a solution, but it is no possible state: more heat is removed than the surroundings can supply, the
     /// temperature changes too steeply near absolute zero for the mesh and the steps, or the steps of TR-BDF2 are too long for a body that cools towards it.
     #[error("the temperature at ({}, {}, {}) would be {temperature} K, below absolute zero", at[0], at[1], at[2])]
@@ -759,6 +801,7 @@ impl<'a> System<'a> {
             check_untied(mesh, surface)?;
             radiators.insert(name.clone(), (surface, value));
         }
+        let cavities = cavities(mesh, model, &radiators)?;
         let (mut interfaces, mut joints) = (BTreeMap::new(), BTreeMap::new());
         for (name, &value) in &model.conductances {
             if !(value >= 0.0 && value.is_finite()) {
@@ -841,6 +884,7 @@ impl<'a> System<'a> {
             mesh,
             films,
             radiators,
+            cavities,
             interfaces,
             joints,
             bonded,
@@ -854,7 +898,17 @@ impl<'a> System<'a> {
 
     /// Whether one matrix serves all temperatures.
     fn is_linear(&self) -> bool {
-        self.radiators.is_empty() && self.variable.is_empty()
+        !self.radiates() && self.variable.is_empty()
+    }
+
+    /// Whether heat flows depend on the fourth power of the temperature.
+    fn radiates(&self) -> bool {
+        !(self.radiators.is_empty() && self.cavities.is_empty())
+    }
+
+    /// Whether the derivative of the equations is symmetric.
+    fn is_symmetric(&self) -> bool {
+        self.variable.is_empty() && self.cavities.is_empty()
     }
 
     /// Prepares the solver for `reduced`, the free part of a matrix with the pattern of [`matrix`](Self::matrix).
@@ -880,7 +934,9 @@ impl<'a> System<'a> {
     fn check_names(&self, loads: &ThermalLoads<'_>) -> Result<(), ThermalError> {
         check_names("temperature", self.prescribed.keys(), &loads.temperatures)?;
         check_names("ambient temperature", self.films.keys(), &loads.ambient)?;
-        check_names("temperature of the surroundings", self.radiators.keys(), &loads.surroundings)
+        let open = self.cavities.iter().filter(|(_, cavity)| cavity.is_open).map(|(name, _)| name);
+        let names = self.radiators.keys().chain(open);
+        check_names("temperature of the surroundings", names, &loads.surroundings)
     }
 
     /// Checks that no prescribed temperature given as a function jumps by more than `tolerance` in K between two times.
@@ -916,10 +972,11 @@ impl<'a> System<'a> {
         fn zeros<'n>(names: impl Iterator<Item = &'n String>) -> BTreeMap<String, f64> {
             names.map(|name| (name.clone(), 0.0)).collect()
         }
+        let enclosed = self.cavities.values().flat_map(Cavity::surfaces).map(|surface| &surface.name);
         HeatBalance {
             prescribed: zeros(self.prescribed.keys()),
             convection: zeros(self.films.keys()),
-            radiation: zeros(self.radiators.keys()),
+            radiation: zeros(self.radiators.keys().chain(enclosed)),
             fluxes: zeros(loads.fluxes.keys()),
             sources: zeros(loads.sources.keys()),
             interfaces: self
@@ -951,18 +1008,21 @@ impl<'a> System<'a> {
                 )?);
             }
         }
-        let exchanging = [
-            ("ambient temperature", &loads.ambient, &self.films),
-            ("temperature of the surroundings", &loads.surroundings, &self.radiators),
-        ];
-        for (quantity, values, surfaces) in exchanging {
-            for (name, value) in values {
-                integrate_surface(self.mesh, surfaces[name].0, |point| {
-                    include(value.temperature_at(quantity, name, point.position, Instant::Steady)?);
-                    Ok(())
-                })?;
-            }
+        for (name, value) in &loads.ambient {
+            integrate_surface(self.mesh, self.films[name].0, |point| {
+                include(value.temperature_at(
+                    "ambient temperature",
+                    name,
+                    point.position,
+                    Instant::Steady,
+                )?);
+                Ok(())
+            })?;
         }
+        self.at_surroundings(loads, |name, value, at| {
+            include(value.temperature_at("temperature of the surroundings", name, at, Instant::Steady)?);
+            Ok(())
+        })?;
         // Every part of a valid model has at least one of them.
         Ok(if low <= high { [low, high] } else { [0.0, 0.0] })
     }
@@ -1265,7 +1325,7 @@ fn check_names<'n>(
 /// temperature it would give depends on the mesh. For the same reason, a surface holds only the parts that have a
 /// face on it, while a node set is an explicit choice and holds every part at its nodes.
 fn check_connected(
-    System { mesh, films, radiators, interfaces, joints, .. }: &System<'_>,
+    System { mesh, films, radiators, cavities, interfaces, joints, .. }: &System<'_>,
     prescribed: &BTreeSet<String>,
 ) -> Result<(), ThermalError> {
     let elements = mesh.elements();
@@ -1308,12 +1368,28 @@ fn check_connected(
         parent[a] = b;
     }
     let mut is_held = vec![false; elements.len()];
+    // Elements of parts that see surroundings.
+    let mut holding = Vec::new();
+    for cavity in cavities.values() {
+        let facets = cavity.facets().iter();
+        let parts: Vec<_> = facets.map(|facet| representative(&mut parent, facet.face.element)).collect();
+        let (mut seen, mut exposed) = (Vec::new(), Vec::new());
+        cavity.connect(&parts, |a, b| seen.push([a, b]), |part| exposed.push(part));
+        for pair in seen {
+            let [a, b] = pair.map(|part| representative(&mut parent, part));
+            parent[a] = b;
+        }
+        holding.append(&mut exposed);
+    }
     let prescribed_surfaces = prescribed.iter().filter_map(|name| mesh.surface(name));
     let exchanging = films.values().chain(radiators.values()).map(|(surface, _)| *surface);
     for facet in exchanging.chain(prescribed_surfaces).flat_map(|s| s.facets()) {
         for face in [Some(facet.face), facet.opposite].into_iter().flatten() {
             is_held[representative(&mut parent, face.element)] = true;
         }
+    }
+    for element in holding {
+        is_held[representative(&mut parent, element)] = true;
     }
     let mut has_temperature = vec![false; mesh.nodes().len()];
     for set in prescribed.iter().filter_map(|name| mesh.node_set(name)) {
@@ -1347,6 +1423,34 @@ fn face_shape(mesh: &Mesh, xi: [f64; 2]) -> impl Iterator<Item = f64> {
         }
     };
     shape.into_iter().take(count)
+}
+
+/// Enclosures of a model. None of their faces radiates a second time.
+fn cavities<'a>(
+    mesh: &'a Mesh,
+    model: &ConductionModel,
+    radiators: &BTreeMap<String, (&'a Surface, f64)>,
+) -> Result<BTreeMap<String, Cavity<'a>>, ThermalError> {
+    let mut owners = HashMap::new();
+    for (name, (surface, _)) in radiators {
+        owners.extend(surface.facets().iter().map(|facet| ((facet.face.element, facet.face.local), name)));
+    }
+    let mut cavities = BTreeMap::new();
+    for (name, enclosure) in &model.enclosures {
+        if enclosure.is_open && radiators.contains_key(name) {
+            return Err(ThermalError::AmbiguousSurroundings(name.clone()));
+        }
+        let cavity = Cavity::new(mesh, name, enclosure)?;
+        for part in enclosure.emissivities.keys() {
+            for facet in mesh.find_surface(part)?.facets() {
+                if let Some(other) = owners.insert((facet.face.element, facet.face.local), part) {
+                    return Err(ThermalError::RadiatesTwice { first: part.clone(), second: other.clone() });
+                }
+            }
+        }
+        cavities.insert(name.clone(), cavity);
+    }
+    Ok(cavities)
 }
 
 /// A condition on a surface would also act on the part of it that the other side of a tie covers.

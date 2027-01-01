@@ -1,4 +1,4 @@
-//! Time and memory of a large linear elastic problem, the speed-up of the assembly by threads, both solvers for heat conduction, and view factors with shadows.
+//! Time and memory of a large linear elastic problem, the speed-up of the assembly by threads, both solvers for heat conduction, and radiation between surfaces with shadows.
 //!
 //! `cargo run --release -p validation --example benchmark [-- <cells> <cells> <cells>]`
 
@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use thermo_fem::assembly::SymmetricMatrix;
 use thermo_fem::elastic::{ElasticLoads, ElasticModel, Elastostatics};
-use thermo_fem::enclosure::ViewFactors;
+use thermo_fem::enclosure::{Enclosure, ViewFactors};
 use thermo_fem::linsolve::{
     Analysis, ConjugateGradients, Factorization, LinearSolver, SolveError, SparseCholesky, Structure,
 };
-use thermo_fem::material::Conductivity;
+use thermo_fem::material::{Conductivity, MaterialError};
 use thermo_fem::mesh::{Mesh, MeshData};
 use thermo_fem::recover::nodal_stress;
 use thermo_fem::thermal::{ConductionModel, SteadyConduction, ThermalLoads, Value};
@@ -135,6 +135,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         let factors = timed("view factors", || ViewFactors::new(&mesh, &surfaces))?;
         let (faces, deficit) = (factors.face_count(), factors.largest_deficit());
         println!("  {degree:?} elements, {faces} faces, sums of the factors within {deficit:.1e} of 1");
+
+        let model = ConductionModel {
+            conductivities: mesh
+                .regions()
+                .iter()
+                .map(|region| Ok((region.name().to_owned(), Conductivity::isotropic(1.0)?)))
+                .collect::<Result<_, MaterialError>>()?,
+            prescribed: ["room_outside".into()].into(),
+            enclosures: [("room".into(), Enclosure::closed([("room_walls", 0.3), ("box_walls", 0.8)]))]
+                .into(),
+            ..Default::default()
+        };
+        let loads = ThermalLoads {
+            temperatures: [("room_outside".into(), Value::Uniform(300.0))].into(),
+            sources: [("box".into(), Value::Uniform(1e3))].into(),
+            ..Default::default()
+        };
+        let problem =
+            timed("the same for a solution", || SteadyConduction::new(&mesh, &model, &SparseCholesky))?;
+        let found = timed("solution with radiation", || problem.solve(&loads))?;
+        println!("  {} steps of Newton's method", found.corrections.len());
     }
     Ok(())
 }
@@ -151,6 +172,7 @@ fn box_in_a_room(degree: Degree, cells: usize) -> MeshData {
     let is_inside = |x: [f64; 3]| x.iter().all(|x| (-1e-9..=1.0 + 1e-9).contains(x));
     let mut room = without(&grid(degree, [&outer, &outer, &outer]), is_inside);
     add_outer_faces(&mut room, "walls", is_inside);
+    add_outer_faces(&mut room, "outside", |x| !is_inside(x));
     let [x, y, z] = LOW.map(|low| planes(low, 0.5, cells / 2));
     let mut inner = grid(degree, [&x, &y, &z]);
     add_outer_faces(&mut inner, "walls", |_| true);

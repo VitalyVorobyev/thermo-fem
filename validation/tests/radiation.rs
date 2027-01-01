@@ -934,6 +934,7 @@ impl Assembly {
             film_coefficients: named([("y1", 30.0)]),
             emissivities: named([("x1", 0.9), ("y0", 0.6), ("y1", 0.8)]),
             prescribed: names(["x0"]),
+            enclosures: BTreeMap::new(),
         };
         Self {
             mesh: Mesh::new(data).expect("valid mesh").split(&["joint"]).expect("internal surface"),
