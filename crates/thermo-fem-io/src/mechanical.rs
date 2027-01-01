@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use thermo_fem::elastic::{ElasticLoads, ElasticModel, Support, VectorValue};
+use thermo_fem::elastic::{ElasticLoads, ElasticModel, Formulation, Support, VectorValue};
 use thermo_fem::material::{Elasticity, EngineeringConstants, Expansion, MaterialError, Orientation};
 use thermo_fem::thermal::Value;
 
@@ -95,11 +95,15 @@ pub(crate) fn elastic_model(
     has_temperature: bool,
 ) -> Result<Option<ElasticModel>, ProblemError> {
     let Some(supports) = &file.supports else {
-        let own = file.regions.iter().find(|(_, region)| region.stress_free.is_some());
-        let at = match own {
-            Some((name, _)) => Some(format!("regions.{name}.stress_free")),
-            None => file.stress_free.as_ref().map(|_| "stress_free".to_owned()),
-        };
+        let own = file.regions.iter().find_map(|(name, region)| {
+            let key = match (&region.stress_free, &region.formulation) {
+                (Some(_), _) => "stress_free",
+                (None, Some(_)) => "formulation",
+                (None, None) => return None,
+            };
+            Some(format!("regions.{name}.{key}"))
+        });
+        let at = own.or_else(|| file.stress_free.as_ref().map(|_| "stress_free".to_owned()));
         return match at {
             Some(at) => Err(invalid(at, "only used for deformation, which needs the section `[supports]`")),
             None => Ok(None),
@@ -116,7 +120,11 @@ pub(crate) fn elastic_model(
         let Some(material) = file.materials.get(&region.material) else { continue };
         let at = format!("materials.{}", region.material);
         let orientation = orientation(name, region)?;
-        model.elasticities.insert(name.clone(), elasticity(&at, material, &orientation)?);
+        let (elasticity, poisson) = elasticity(&at, material, &orientation)?;
+        model.elasticities.insert(name.clone(), elasticity);
+        if let Some(formulation) = formulation(name, region.formulation.as_deref(), poisson)? {
+            model.formulations.insert(name.clone(), formulation);
+        }
         if let Some(density) = material.density {
             model.densities.insert(name.clone(), density);
         }
@@ -148,9 +156,56 @@ pub(crate) fn elastic_model(
     Ok(Some(model))
 }
 
-fn elasticity(at: &str, material: &Material, orientation: &Orientation) -> Result<Elasticity, ProblemError> {
+/// Formulation of a region, or `None` if it is not given and not needed.
+fn formulation(
+    region: &str,
+    entry: Option<&str>,
+    poisson: Option<f64>,
+) -> Result<Option<Formulation>, ProblemError> {
+    /// A bond with one layer of standard elements is about 20 % too stiff here, and 3.4 times at 0.499.
+    const NEEDS_CHOICE: f64 = 0.49;
+    let error = |problem: String| Err(invalid(format!("regions.{region}.formulation"), problem));
+    match entry {
+        Some("standard") => Ok(Some(Formulation::Standard)),
+        Some("nearly_incompressible") => Ok(Some(Formulation::NearlyIncompressible)),
+        Some(other) => error(format!("expected \"standard\" or \"nearly_incompressible\", not \"{other}\"")),
+        None => match poisson {
+            Some(poisson) if poisson >= NEEDS_CHOICE => error(format!(
+                "missing, but needed for a Poisson's ratio of {NEEDS_CHOICE} or more. Standard elements can be far too stiff for \
+                 such a material: use \"nearly_incompressible\" with quadratic elements, or \"standard\" with a very fine mesh"
+            )),
+            _ => Ok(None),
+        },
+    }
+}
+
+/// Elasticity of a material, and its Poisson's ratio if it is isotropic.
+fn elasticity(
+    at: &str,
+    material: &Material,
+    orientation: &Orientation,
+) -> Result<(Elasticity, Option<f64>), ProblemError> {
     let missing = |key| invalid(format!("{at}.{key}"), "missing, but needed for the deformation");
     let young = material.young.as_ref().ok_or_else(|| missing("young"))?;
+    if let Some(bulk) = material.bulk {
+        let young = match (young, &material.poisson, &material.shear) {
+            (PrincipalValues::Isotropic(young), None, None) => *young,
+            (PrincipalValues::Isotropic(_), None, Some(_)) => {
+                let problem = "an isotropic material has no shear moduli of its own: they follow from `young` and `bulk`";
+                return Err(invalid(format!("{at}.shear"), problem));
+            }
+            (PrincipalValues::Isotropic(_), Some(_), _) => {
+                return Err(invalid(format!("{at}.bulk"), "give either `bulk` or `poisson`, not both"));
+            }
+            (PrincipalValues::Orthotropic(_), ..) => {
+                let problem = "only for isotropic materials, with one number for `young`";
+                return Err(invalid(format!("{at}.bulk"), problem));
+            }
+        };
+        let elasticity =
+            Elasticity::from_bulk_modulus(young, bulk).map_err(|error| invalid(at, error.to_string()))?;
+        return Ok((elasticity, Some(0.5 - young / (6.0 * bulk))));
+    }
     let poisson = material.poisson.as_ref().ok_or_else(|| missing("poisson"))?;
     let elasticity: Result<_, MaterialError> = match (young, poisson, &material.shear) {
         (PrincipalValues::Isotropic(young), PoissonRatios::Isotropic(poisson), None) => {
@@ -172,7 +227,11 @@ fn elasticity(at: &str, material: &Material, orientation: &Orientation) -> Resul
             return Err(invalid(at, problem));
         }
     };
-    elasticity.map_err(|error| invalid(at, error.to_string()))
+    let ratio = match poisson {
+        PoissonRatios::Isotropic(ratio) => Some(*ratio),
+        PoissonRatios::Orthotropic(_) => None,
+    };
+    elasticity.map(|elasticity| (elasticity, ratio)).map_err(|error| invalid(at, error.to_string()))
 }
 
 fn support(at: &str, entry: &SupportEntry) -> Result<Support, ProblemError> {

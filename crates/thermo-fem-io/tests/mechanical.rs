@@ -1,6 +1,6 @@
 //! Elasticity, supports and mechanical loads in problem files.
 
-use thermo_fem::elastic::Support;
+use thermo_fem::elastic::{Formulation, Support};
 use thermo_fem::material::{Elasticity, EngineeringConstants, Expansion, Orientation};
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem_io::{Problem, parse_problem};
@@ -103,6 +103,50 @@ fn a_mechanical_problem_is_read_with_its_units() {
     assert_eq!(warm.mechanical, Default::default());
 }
 
+/// A silicone bond, by Young's modulus and bulk modulus.
+#[test]
+fn nearly_incompressible_regions_are_read() {
+    const METAL: &str = "{ young = 70e9, poisson = 0.33 }";
+    const REGION: &str = "material = \"metal\"";
+    let silicone = |elasticity: &str, formulation: &str| {
+        assert!(COLD.contains(METAL) && COLD.contains(REGION));
+        let text = COLD.replace(METAL, &format!("{{ {elasticity} }}"));
+        parse_problem(&text.replace(REGION, &format!("{REGION}{formulation}")))
+    };
+    let chosen = ", formulation = \"nearly_incompressible\"";
+    let model = |problem: Problem| problem.elastic.expect("supports");
+
+    let soft = model(silicone("young = 2e6, bulk = 1e9", chosen).expect("valid"));
+    assert_eq!(soft.elasticities["body"], Elasticity::from_bulk_modulus(2e6, 1e9).expect("stable"));
+    assert_eq!(soft.formulations["body"], Formulation::NearlyIncompressible);
+    let standard = ", formulation = \"standard\"";
+    let soft = model(silicone("young = 2e6, poisson = 0.499", standard).expect("valid"));
+    assert_eq!(soft.formulations["body"], Formulation::Standard);
+    // Ordinary materials need no choice, but can have one.
+    assert!(model(silicone("young = 2e6, poisson = 0.48", "").expect("valid")).formulations.is_empty());
+    assert!(silicone("young = 2e6, bulk = 1e7", "").is_ok());
+    assert!(silicone("young = 2e6, poisson = 0.3", chosen).is_ok());
+
+    for (elasticity, formulation, start) in [
+        ("young = 2e6, poisson = 0.49", "", "regions.body.formulation: missing"),
+        ("young = 2e6, bulk = 1e9", "", "regions.body.formulation: missing"),
+        ("young = 2e6, poisson = 0.3", ", formulation = \"hybrid\"", "regions.body.formulation: "),
+        ("young = 2e6, poisson = 0.499, bulk = 1e9", chosen, "materials.metal.bulk: "),
+        ("bulk = 1e9", chosen, "materials.metal.young: missing"),
+        ("young = 2e6, bulk = 2e5", chosen, "materials.metal: "),
+        ("young = 2e6, bulk = nan", chosen, "materials.metal: "),
+        (
+            "young = 2e6, bulk = 1e9, shear = { 12 = 1e6, 13 = 1e6, 23 = 1e6 }",
+            chosen,
+            "materials.metal.shear: ",
+        ),
+        ("young = [2e6, 2e6, 2e6], bulk = 1e9", chosen, "materials.metal.bulk: "),
+    ] {
+        let message = silicone(elasticity, formulation).expect_err(elasticity).to_string();
+        assert!(message.starts_with(start), "{elasticity}{formulation}: {message}");
+    }
+}
+
 #[test]
 fn a_problem_without_conductivities_is_purely_mechanical() {
     let problem = read(COLD);
@@ -142,6 +186,10 @@ fn a_problem_without_supports_is_purely_thermal() {
     for (text, start) in [
         (shared.replace(", stress_free = \"150 °C\"", ""), "stress_free: "),
         (shared.into(), "regions.board.stress_free: "),
+        (
+            thermal.replace("\"board\", axes", "\"board\", formulation = \"standard\", axes"),
+            "regions.board.formulation: ",
+        ),
         (format!("{thermal}\ngravity = [0.0, 0.0, 1.0]"), "cases.loaded.gravity: "),
         (format!("{thermal}\npressure = {{ top = 1.0 }}"), "cases.loaded.pressure: "),
         (format!("{thermal}\nforce = {{ tip = [0.0, 0.0, 1.0] }}"), "cases.loaded.force: "),

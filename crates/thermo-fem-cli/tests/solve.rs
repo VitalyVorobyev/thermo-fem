@@ -650,6 +650,48 @@ fn a_mechanical_problem_is_solved_and_written() {
     assert!(vtu.contains("Name=\"u\"") && !vtu.contains("Name=\"T\""));
 }
 
+/// A bar of silicone held at both ends. The choice of the element reaches the solver: the force is that of the library, and differs from that of standard elements.
+#[test]
+fn nearly_incompressible_regions_have_their_own_element() {
+    use thermo_fem::elastic::{ElasticLoads, ElasticModel, Elastostatics, Formulation, Support, VectorValue};
+    let mesh = thermo_fem_io::read_msh(format!("{VALIDATION}/{BLOCK}")).expect("a mesh");
+    let [standard, chosen] = [
+        ("standard", Formulation::Standard),
+        ("nearly_incompressible", Formulation::NearlyIncompressible),
+    ]
+    .map(|(name, formulation)| {
+        let output = directory(name);
+        let problem = output.with_extension("toml");
+        let text = format!(
+            "format = 1\nmesh = '{VALIDATION}/{BLOCK}'\nunused = ['p_origin', 'p_y', 'p_z']\n\
+             [materials.silicone]\nyoung = 2e6\nbulk = 1e9\n\
+             [regions]\nbody = {{ material = 'silicone', formulation = '{name}' }}\n\
+             [supports]\ncold = 'fixed'\nhot = 'fixed'\n[cases.pulled]\ndisplacement = {{ hot = [1e-4, 0, 0] }}\n"
+        );
+        std::fs::write(&problem, text).expect("a file");
+        let result =
+            run(&["solve", problem.to_str().expect("UTF-8"), "--output", output.to_str().expect("UTF-8")]);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let force = vector(&report(&output)["cases"]["pulled"]["deformation"]["force"]["supports"]["hot"]);
+
+        let elasticity = thermo_fem::material::Elasticity::from_bulk_modulus(2e6, 1e9).expect("stable");
+        let model = ElasticModel {
+            elasticities: [("body".into(), elasticity)].into(),
+            formulations: [("body".into(), formulation)].into(),
+            supports: ["cold", "hot"].map(|name| (name.into(), Support::fixed())).into(),
+            ..Default::default()
+        };
+        let problem = Elastostatics::new(&mesh, &model, &thermo_fem::linsolve::SparseCholesky).expect("held");
+        let displacements = [("hot".into(), VectorValue::Uniform([1e-4, 0.0, 0.0]))].into();
+        let expected = problem.solve(&ElasticLoads { displacements, ..Default::default() }).expect("solved");
+        let expected = expected.forces.supports["hot"];
+        assert!((0..3).all(|i| (force[i] - expected[i]).abs() <= 1e-8 * expected[0]), "{force:?}, {expected:?}");
+        force[0]
+    });
+    // Close to E A δ / L = 0.8 N, and more, because the ends cannot contract.
+    assert!(0.8 < chosen && chosen < 0.95 && standard > 1.01 * chosen, "{standard} N and {chosen} N");
+}
+
 /// The temperature is a result of its own: it is kept if the deformation fails, as are the other cases.
 #[test]
 fn a_deformation_that_fails_costs_no_other_results() {
