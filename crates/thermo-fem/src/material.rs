@@ -85,6 +85,9 @@ impl Orientation {
     /// Lengths and products of the axes may deviate by 1e-5, so that entries may be rounded to six decimals. Such
     /// rounding changes a conductivity by about 2e-6 of its largest value, and the largest accepted deviation by
     /// about 3e-5, far less than material data are known to.
+    ///
+    /// # Errors
+    /// [`MaterialError::NotARotation`] if the deviation is larger, or the axes are left-handed.
     pub fn from_matrix(matrix: [[f64; 3]; 3]) -> Result<Self, MaterialError> {
         let [a, b, c] = [0, 1, 2].map(|j| matrix.map(|row| row[j]));
         let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
@@ -120,11 +123,17 @@ impl Orientation {
 
 impl Conductivity {
     /// The same conductivity in all directions.
+    ///
+    /// # Errors
+    /// If it is not positive and finite.
     pub fn isotropic(value: f64) -> Result<Self, MaterialError> {
         Self::orthotropic([value; 3], &Orientation::GLOBAL)
     }
 
     /// Conductivities along the three material axes: `k = R diag(values) Rᵀ`.
+    ///
+    /// # Errors
+    /// If one of them is not positive and finite.
     pub fn orthotropic(values: [f64; 3], orientation: &Orientation) -> Result<Self, MaterialError> {
         if let Some(&value) = values.iter().find(|v| !(**v > 0.0 && v.is_finite())) {
             return Err(MaterialError::NotPositive { property: "conductivity", value });
@@ -140,6 +149,9 @@ impl Conductivity {
 
 impl Elasticity {
     /// Isotropic material with Young's modulus in Pa and Poisson's ratio, which must lie between -1 and 0.5, both excluded.
+    ///
+    /// # Errors
+    /// If Young's modulus is not positive and finite, or Poisson's ratio is out of its range.
     pub fn isotropic(young: f64, poisson: f64) -> Result<Self, MaterialError> {
         check_positive("Young's modulus", young)?;
         if !(poisson > -1.0 && poisson < 0.5) {
@@ -152,6 +164,9 @@ impl Elasticity {
 
     /// Isotropic material with Young's modulus `E` and bulk modulus `K` in Pa, which must be above `E / 9`. For a material that hardly changes its volume, a rounded
     /// Poisson's ratio `1/2 - E / (6 K)` would change `K` substantially.
+    ///
+    /// # Errors
+    /// If a modulus is not positive and finite, or the bulk modulus is too small.
     pub fn from_bulk_modulus(young: f64, bulk: f64) -> Result<Self, MaterialError> {
         check_positive("Young's modulus", young)?;
         check_positive("bulk modulus", bulk)?;
@@ -173,6 +188,9 @@ impl Elasticity {
     }
 
     /// Orthotropic material with its axes in the given directions.
+    ///
+    /// # Errors
+    /// If a modulus is not positive and finite, a ratio is not finite, or a deformation would release energy.
     pub fn orthotropic(
         constants: &EngineeringConstants,
         orientation: &Orientation,
@@ -230,11 +248,17 @@ impl Elasticity {
 
 impl Expansion {
     /// The same expansion in all directions, in 1/K. It may be zero or negative.
+    ///
+    /// # Errors
+    /// If it is not finite.
     pub fn isotropic(value: f64) -> Result<Self, MaterialError> {
         Self::orthotropic([value; 3], &Orientation::GLOBAL)
     }
 
     /// Coefficients along the three material axes: `α = R diag(values) Rᵀ`.
+    ///
+    /// # Errors
+    /// If one of them is not finite.
     pub fn orthotropic(values: [f64; 3], orientation: &Orientation) -> Result<Self, MaterialError> {
         if let Some(&value) = values.iter().find(|v| !v.is_finite()) {
             return Err(MaterialError::NotFinite { property: "thermal expansion", value });

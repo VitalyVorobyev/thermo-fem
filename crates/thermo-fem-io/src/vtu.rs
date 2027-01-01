@@ -82,6 +82,9 @@ pub enum VtuError {
 /// Besides the given fields, the file holds the mesh file tags as `node` and `element`, and for each
 /// element the index of its region in [`Mesh::regions`] as `region`. Values are stored in double
 /// precision and binary form.
+///
+/// # Errors
+/// If a field does not fit the mesh, its name cannot be stored or occurs twice, or the file cannot be written.
 pub fn write_vtu(
     path: impl AsRef<Path>,
     mesh: &Mesh,
@@ -101,6 +104,9 @@ pub fn write_vtu(
 
 /// Writes a ParaView collection (PVD): the times in s of several result files, which then open as one animation.
 /// The paths are relative to the collection.
+///
+/// # Errors
+/// If the file cannot be written.
 pub fn write_collection(path: impl AsRef<Path>, files: &[(f64, String)]) -> Result<(), VtuError> {
     let mut xml = String::from(
         "<?xml version=\"1.0\"?>\n<VTKFile type=\"Collection\" version=\"0.1\">\n<Collection>\n",

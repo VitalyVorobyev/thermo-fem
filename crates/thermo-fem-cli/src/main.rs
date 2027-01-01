@@ -108,9 +108,7 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         MshError::Io { .. } => error.to_string(),
         _ => format!("{}: {error}", problem.mesh.display()),
     })?;
-    problem.check_names(&mesh).map_err(|error| format!("{}: {error}", path.display()))?;
-    let joints: Vec<_> = problem.model.conductances.keys().map(String::as_str).collect();
-    let mesh = mesh.split(&joints).map_err(|error| format!("{}: conductance: {error}", path.display()))?;
+    let mesh = problem.prepare_mesh(mesh).map_err(|error| format!("{}: {error}", path.display()))?;
     let rows = csv.then(|| nodal_rows(&mesh)).transpose();
     let rows =
         rows.map_err(|error| format!("{}: {error}, or solve without --csv", problem.mesh.display()))?;

@@ -33,6 +33,7 @@ Pointwise relative error is never used: it is meaningless near zero.
 |---|---|---|
 | `just test` | Unit, patch, small convergence and parity against committed data; under a minute | Every commit |
 | `just test-full` | Adds `#[ignore = "slow: ..."]` tests | Before a PR; CI |
+| `just package` | Builds the packages from their packed form; nothing is published | When manifests change; CI, also with the oldest supported Rust |
 | `just parity` | Re-runs Gmsh and CalculiX, compares with committed data; reads VTU output back with `meshio` | When cases or output change; CI |
 
 ## Reference data

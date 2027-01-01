@@ -10,7 +10,8 @@ around and the reasons for choosing them; a method is available only if it appea
 | Elasticity | Linear, static, with [mechanical loads and thermal expansion](#elasticity) |
 | Result output | VTU files with node and element fields; nodal values as CSV; collections of output times for ParaView, see [below](#result-files) |
 
-The library is in early development and has no stable release. Its interface will change.
+All of this is available from Rust, see [Embedding the library](embedding.md), and for problem files on the command line, see [Solving a problem](usage.md).
+Before version 1.0, a new minor version can change the interface.
 
 ## Mesh files
 

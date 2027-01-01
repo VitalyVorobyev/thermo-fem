@@ -45,6 +45,9 @@ impl<'a> Structure<'a> {
 /// Linear solver for symmetric positive definite matrices.
 pub trait LinearSolver: Send + Sync {
     /// Prepares for all matrices with the pattern of `matrix`.
+    ///
+    /// # Errors
+    /// If the structure does not fit the matrix, or there is not enough memory.
     fn analyse(
         &self,
         matrix: &SymmetricMatrix,
@@ -61,6 +64,9 @@ pub trait Analysis: Send + Sync {
     fn factor_bytes(&self) -> usize;
 
     /// Factorizes a matrix with the analysed pattern.
+    ///
+    /// # Errors
+    /// If the matrix has another pattern, a value is not finite, or the matrix is not positive definite. An iterative solver can notice the last one only when it solves.
     fn factorize(&self, matrix: SymmetricMatrix) -> Result<Box<dyn Factorization>, SolveError>;
 }
 
@@ -71,10 +77,17 @@ pub trait Factorization: Send + Sync {
 
     /// Solves for one right-hand side. The residual is computed with the matrix itself, and a solution whose
     /// backward error exceeds [`MAX_BACKWARD_ERROR`] is an error.
+    ///
+    /// # Errors
+    /// If the load does not fit the matrix or is not finite, or the solution is not accurate. Iterative solvers also fail if they do not converge, or if the matrix is
+    /// [ill-conditioned](SolveError::IllConditioned).
     fn solve(&self, load: &[f64]) -> Result<Solution, SolveError>;
 
     /// Like [`solve`](Self::solve), for the correction of an approximate solution in Newton's method. The next step corrects errors of this one, so an iterative solver need not reject a matrix for being
     /// [ill-conditioned](SolveError::IllConditioned). In return, the caller must not take a small correction alone as a sign of convergence.
+    ///
+    /// # Errors
+    /// Those of `solve`, except for ill-conditioned matrices.
     fn solve_correction(&self, load: &[f64]) -> Result<Solution, SolveError> {
         self.solve(load)
     }

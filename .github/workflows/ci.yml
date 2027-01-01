@@ -33,6 +33,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace -- --include-ignored
 
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo package --workspace --exclude validation
+      # The oldest Rust that the packages promise to support.
+      - run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$oldest" --profile minimal
+          cargo "+$oldest" check --locked --workspace --exclude validation
+
   deny:
     runs-on: ubuntu-latest
     steps:

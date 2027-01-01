@@ -1,7 +1,4 @@
-//! Nodal results as CSV, the format in which results of different programs are compared.
-//!
-//! Columns: `time,node,x,y,z,T,ux,uy,uz,case,region`. Fields that were not computed stay empty. Files
-//! without the last two columns can be read too.
+//! Nodal results as CSV, see [`NodalRecord`].
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -14,7 +11,10 @@ use thermo_fem::mesh::Mesh;
 const COLUMNS: &str = "time,node,x,y,z,T,ux,uy,uz";
 const NAME_COLUMNS: &str = ",case,region";
 
-/// Result at one mesh node and output time.
+/// Result at one mesh node and output time, a row of a nodal result file. In this format, results of different programs can be compared.
+///
+/// The file is a CSV file with the columns `time,node,x,y,z,T,ux,uy,uz,case,region`. Fields that were not computed stay empty. Files without the last two columns
+/// can be read too.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodalRecord {
     /// Output time in seconds.
@@ -81,6 +81,9 @@ pub struct NodalWriter {
 
 impl NodalWriter {
     /// Creates the file, or replaces it.
+    ///
+    /// # Errors
+    /// If the file cannot be created.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, NodalError> {
         let name = path.as_ref().to_path_buf();
         let start = |mut file: BufWriter<File>| writeln!(file, "{COLUMNS}{NAME_COLUMNS}").map(|()| file);
@@ -91,6 +94,9 @@ impl NodalWriter {
     }
 
     /// Appends records. After an error, those before the failing one may be in the file.
+    ///
+    /// # Errors
+    /// If a value is not finite, a name cannot be written, or the file cannot be.
     pub fn write(&mut self, records: impl IntoIterator<Item = NodalRecord>) -> Result<(), NodalError> {
         for record in records {
             let row = format_record(&record)?;
@@ -107,6 +113,9 @@ impl NodalWriter {
 
 /// Rows of a nodal result file for one output: the index of a node and, where the mesh is [split](Mesh::split), the region that its
 /// values belong to. A node at an interface has one row for each region that uses it.
+///
+/// # Errors
+/// If a region uses several copies of a node, so that their values could not be told apart.
 pub fn nodal_rows(mesh: &Mesh) -> Result<Vec<(usize, Option<&str>)>, NodalError> {
     let tags = mesh.node_tags();
     let mut copies = HashMap::new();
@@ -137,6 +146,9 @@ pub fn nodal_rows(mesh: &Mesh) -> Result<Vec<(usize, Option<&str>)>, NodalError>
 }
 
 /// Reads nodal results.
+///
+/// # Errors
+/// If the file cannot be read, or those of [`parse_nodal`].
 pub fn read_nodal(path: impl AsRef<Path>) -> Result<Vec<NodalRecord>, NodalError> {
     let path = path.as_ref();
     let text =
@@ -145,6 +157,9 @@ pub fn read_nodal(path: impl AsRef<Path>) -> Result<Vec<NodalRecord>, NodalError
 }
 
 /// Text of a nodal result file. Numbers keep their full precision.
+///
+/// # Errors
+/// If a value is not finite, or a name is empty or contains a line break.
 pub fn format_nodal(records: &[NodalRecord]) -> Result<String, NodalError> {
     let mut text = format!("{COLUMNS}{NAME_COLUMNS}\n");
     for record in records {
@@ -183,6 +198,9 @@ fn format_name(name: Option<&str>) -> Result<String, NodalError> {
 }
 
 /// Parses the text of a nodal result file.
+///
+/// # Errors
+/// If a line does not have the expected form or a value is not finite.
 pub fn parse_nodal(text: &str) -> Result<Vec<NodalRecord>, NodalError> {
     let mut lines = text.lines().enumerate();
     let header = lines.next().map_or("", |(_, line)| line);

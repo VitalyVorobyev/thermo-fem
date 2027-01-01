@@ -172,8 +172,8 @@ fn names_are_those_of_the_mesh() {
         );
         parse_problem(&text).expect("valid")
     };
-    let check = |unused, region, load| match problem(unused, region, load).check_names(&mesh("tip")) {
-        Ok(()) => String::new(),
+    let check = |unused, region, load| match problem(unused, region, load).prepare_mesh(mesh("tip")) {
+        Ok(_) => String::new(),
         Err(error) => error.to_string(),
     };
     assert_eq!(check("'side', 'tip'", "body", "base"), "");
@@ -201,14 +201,14 @@ fn names_are_those_of_the_mesh() {
     let mut flux = parse_problem(&text).expect("valid");
     flux.model.conductivities.remove("board");
     assert!(
-        flux.check_names(&mesh("base")).is_err_and(|e| e.to_string().contains("surface and of a node set"))
+        flux.prepare_mesh(mesh("base")).is_err_and(|e| e.to_string().contains("surface and of a node set"))
     );
-    let message = flux.check_names(&mesh("side")).expect_err("two groups `side`").to_string();
+    let message = flux.prepare_mesh(mesh("side")).expect_err("two groups `side`").to_string();
     assert_eq!(message, "cases.warm.flux: `side` is the name of a surface and of a node set");
 
     let mut two = problem("'side', 'tip'", "body", "base");
     two.model.conductivities.clear();
-    let message = two.check_names(&mesh("tip")).expect_err("no material").to_string();
+    let message = two.prepare_mesh(mesh("tip")).expect_err("no material").to_string();
     assert!(message.contains("region `body`"), "{message}");
 }
 
@@ -217,7 +217,7 @@ fn the_mesh_path_is_relative_to_the_problem_file() {
     let case = concat!(env!("CARGO_MANIFEST_DIR"), "/../../validation/cases/two_material_block");
     let problem = read_problem(format!("{case}/problem.toml")).expect("valid");
     let mesh = thermo_fem_io::read_msh(&problem.mesh).expect("the mesh of the case");
-    problem.check_names(&mesh).expect("the names of the case");
+    problem.prepare_mesh(mesh.clone()).expect("the names of the case");
 
     let missing = read_problem(format!("{case}/missing.toml")).expect_err("no file");
     assert!(matches!(&missing, ProblemError::Io { .. }) && missing.to_string().contains("missing.toml"));
@@ -335,7 +335,7 @@ fn joints_have_a_conductance() {
     // The name is one of a surface of the mesh, not of a node set.
     let mut problem = with("tip = 5000.0", "").expect("valid");
     problem.model.conductivities = [("body".into(), problem.model.conductivities["housing"])].into();
-    let message = problem.check_names(&mesh("tip")).expect_err("a node set").to_string();
+    let message = problem.prepare_mesh(mesh("tip")).expect_err("a node set").to_string();
     assert!(message.contains("no surface `"), "{message}");
 }
 
@@ -389,7 +389,10 @@ fn joints_lie_between_regions() {
     let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../validation/cases/pressed_module/problem.toml");
     let mut problem = read_problem(file).expect("valid");
     let mesh = thermo_fem_io::read_msh(&problem.mesh).expect("the mesh of the case");
-    problem.check_names(&mesh).expect("a joint between base and layer");
+    let prepared = problem.prepare_mesh(mesh.clone()).expect("a joint between base and layer");
+    // Each side of the joint has nodes of its own.
+    assert_eq!(prepared, mesh.split(&["seat"]).expect("a joint"));
+    assert!(prepared.nodes().len() > mesh.nodes().len());
 
     // A flux surface has no other side at all.
     let value = problem.model.conductances.remove("seat").expect("the joint");
@@ -398,7 +401,7 @@ fn joints_lie_between_regions() {
         case.fluxes.clear();
     }
     problem.unused = ["seat".into()].into_iter().collect();
-    let message = problem.check_names(&mesh).expect_err("a boundary").to_string();
+    let message = problem.prepare_mesh(mesh.clone()).expect_err("a boundary").to_string();
     assert_eq!(message, "conductance.lit: the surface does not lie between two regions everywhere");
 }
 
@@ -425,7 +428,7 @@ fn joints_do_not_cut_a_region() {
             node_sets: vec![],
         })
         .expect("valid mesh");
-        let result = problem.check_names(&mesh);
+        let result = problem.prepare_mesh(mesh.clone());
         assert_eq!(result.is_err_and(|e| e.to_string().starts_with("conductance.joint: ")), is_cut);
     }
 }

@@ -8,7 +8,8 @@ license.workspace = true
 repository.workspace = true
 categories.workspace = true
 keywords.workspace = true
-publish = false
+readme.workspace = true
+homepage.workspace = true
 
 [lints]
 workspace = true

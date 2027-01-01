@@ -68,6 +68,9 @@ const FURTHER: f64 = 0.2;
 ///
 /// At edges where the exact stress is infinite, such as re-entrant corners and the rim of a bonded interface, no value is meaningful. Within about four
 /// elements from them, the values can be several times too large, because no polynomial follows such stress. Compare them with the stress in the elements there.
+///
+/// # Errors
+/// If the stress belongs to another mesh or is not finite.
 pub fn nodal_stress(mesh: &Mesh, stresses: &[[[f64; 6]; 4]]) -> Result<Vec<RegionStress>, RecoveryError> {
     let expected = mesh.elements().len();
     if stresses.len() != expected {

@@ -554,6 +554,9 @@ impl std::fmt::Debug for SteadyConduction<'_> {
 
 impl<'a> SteadyConduction<'a> {
     /// Checks the model, assembles the matrix and factorizes it.
+    ///
+    /// # Errors
+    /// If a name is not in the mesh, a region has no conductivity, a value is not valid, nothing holds the temperature of a part, or the matrix cannot be factorized.
     pub fn new(
         mesh: &'a Mesh,
         model: &ConductionModel,
@@ -577,6 +580,10 @@ impl<'a> SteadyConduction<'a> {
     }
 
     /// Solves one load case. With radiation, this takes a few steps of Newton's method, each with a factorization of its own.
+    ///
+    /// # Errors
+    /// If the names are not those of the model, a value is not valid, two prescribed temperatures contradict each other, or the solution is not accurate. With radiation also
+    /// if a temperature falls below absolute zero, or Newton's method does not converge.
     pub fn solve(&self, loads: &ThermalLoads<'_>) -> Result<SteadyTemperature, ThermalError> {
         self.system.check_names(loads)?;
         match &self.solver {
@@ -619,6 +626,9 @@ impl<'a> SteadyConduction<'a> {
     ///
     /// `state` is the temperature in K at every node of the mesh that solves `loads`, such as [`SteadyTemperature::values`]. Without radiation the response does not depend on it. With radiation it is the derivative at this
     /// state, `∫ 4 ε σ T³ N N dA` being the conductance to the surroundings.
+    ///
+    /// # Errors
+    /// Those of [`solve`](Self::solve), and [`ThermalError::StateSize`] if the state does not fit the mesh.
     pub fn respond(
         &self,
         loads: &ThermalLoads<'_>,

@@ -122,6 +122,9 @@ struct Moved {
 
 impl<'m> SurfaceView<'m> {
     /// The side whose elements the normal points out of: the body, or the region listed first if the surface lies between two regions.
+    ///
+    /// # Errors
+    /// If the surface is unknown, or a region lies on both sides, so that they cannot be told apart.
     pub fn new(mesh: &'m Mesh, surface: &str) -> Result<Self, SurfaceError> {
         let found = mesh.surface(surface).ok_or_else(|| SurfaceError::Unknown(surface.into()))?;
         if mesh.area_vector(found).is_none() {
@@ -192,16 +195,25 @@ impl<'m> SurfaceView<'m> {
     }
 
     /// Position in m, without displacement.
+    ///
+    /// # Errors
+    /// If the surface has no such point.
     pub fn position(&self, point: SurfacePoint) -> Result<[f64; 3], SurfaceError> {
         Ok(self.place(self.facet(point)?, point.xi).position)
     }
 
     /// Unit vector out of the element on this side, without displacement.
+    ///
+    /// # Errors
+    /// If the surface has no such point.
     pub fn normal(&self, point: SurfacePoint) -> Result<[f64; 3], SurfaceError> {
         Ok(self.unit_normal(&self.place(self.facet(point)?, point.xi)))
     }
 
     /// Value of a field given at every node of the mesh, such as a temperature. Only the values at the nodes of the facet must be finite.
+    ///
+    /// # Errors
+    /// If the surface has no such point, or the field does not fit the mesh or is not finite.
     pub fn value(&self, field: &[f64], point: SurfacePoint) -> Result<f64, SurfaceError> {
         let facet = self.facet(point)?;
         self.check(field, facet.as_slice(), |value| value.is_finite())?;
@@ -210,6 +222,9 @@ impl<'m> SurfaceView<'m> {
     }
 
     /// Value of a vector field given at every node of the mesh, such as a displacement. Only the values at the nodes of the facet must be finite.
+    ///
+    /// # Errors
+    /// If the surface has no such point, or the field does not fit the mesh or is not finite.
     pub fn vector(&self, field: &[[f64; 3]], point: SurfacePoint) -> Result<[f64; 3], SurfaceError> {
         let facet = self.facet(point)?;
         self.check(field, facet.as_slice(), is_finite)?;
@@ -217,6 +232,9 @@ impl<'m> SurfaceView<'m> {
     }
 
     /// Mean value over the area of a field given at every node of the mesh. Only the values at the nodes of this side must be finite.
+    ///
+    /// # Errors
+    /// If the field does not fit the mesh or is not finite.
     pub fn mean(&self, field: &[f64]) -> Result<f64, SurfaceError> {
         let weights = self.nodal_weights();
         let nodes: Vec<_> = weights.iter().map(|&(node, _)| node).collect();
@@ -231,6 +249,9 @@ impl<'m> SurfaceView<'m> {
     /// Fits a rigid motion to a displacement in m, given at every node of the mesh. Only the values at the nodes of this side must be finite.
     ///
     /// The rotation about the long axis of a narrow strip loses accuracy with the square of its slenderness, to a relative error of about 1e-7 for 10,000 : 1.
+    ///
+    /// # Errors
+    /// If the displacement does not fit the mesh or is not finite.
     pub fn rigid_fit(&self, displacement: &[[f64; 3]]) -> Result<RigidFit, SurfaceError> {
         let nodes: Vec<_> = self.facets.iter().flat_map(|facet| facet.as_slice().to_vec()).collect();
         self.check(displacement, &nodes, is_finite)?;

@@ -7,6 +7,11 @@ pub mod exact;
 pub mod meshes;
 pub mod quadrature;
 
+/// The code in the README compiles.
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+mod readme {}
+
 use std::path::{Path, PathBuf};
 
 use thermo_fem_io::{NodalError, NodalRecord};
@@ -17,6 +22,9 @@ pub fn reference_path(case: &str, file: &str) -> PathBuf {
 }
 
 /// Reads the committed `nodal.csv` of a case. Steady results use the solver's step time.
+///
+/// # Errors
+/// If the file is missing or damaged.
 pub fn read_nodal(case: &str) -> Result<Vec<NodalRecord>, NodalError> {
     thermo_fem_io::read_nodal(reference_path(case, "nodal.csv"))
 }

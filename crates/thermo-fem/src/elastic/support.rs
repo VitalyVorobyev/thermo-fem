@@ -84,6 +84,9 @@ impl Support {
     }
 
     /// Holds one to three independent directions of any length, not necessarily at right angles.
+    ///
+    /// # Errors
+    /// [`ElasticError::Directions`] if they are zero, not finite or not independent.
     pub fn along(directions: &[[f64; 3]]) -> Result<Self, ElasticError> {
         let to_unit = |direction: &[f64; 3]| {
             // Scaled first, because the square of the length can leave the range of the numbers.

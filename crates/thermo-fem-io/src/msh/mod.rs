@@ -1,8 +1,4 @@
-//! Gmsh `.msh` 4.1 reader, ASCII and binary.
-//!
-//! Physical groups become the named parts of the mesh: volumes are regions, surfaces are surfaces,
-//! curves and points are node sets. Nodes that no volume element uses are dropped, for example the
-//! centre of an arc.
+//! Gmsh `.msh` 4.1 reader, see [`read_msh`].
 
 mod cursor;
 mod sections;
@@ -123,7 +119,13 @@ pub enum MshError {
 /// Names of entity dimensions 0 to 3.
 const KINDS: [&str; 4] = ["point", "curve", "surface", "volume"];
 
-/// Reads a `.msh` 4.1 file. Coordinates are taken as metres.
+/// Reads a mesh file of Gmsh, format 4.1, ASCII or binary, with coordinates in m.
+///
+/// Physical groups become the named parts of the mesh: volumes are regions, surfaces are surfaces, curves and points are node sets. Every volume element
+/// belongs to exactly one region. Nodes that no volume element uses are dropped, for example the centre of an arc.
+///
+/// # Errors
+/// If the file cannot be read or is damaged, contains other volume elements than linear or quadratic tetrahedra, or if the mesh is [not valid](Mesh::new).
 pub fn read_msh(path: impl AsRef<Path>) -> Result<Mesh, MshError> {
     let path = path.as_ref();
     let bytes = std::fs::read(path).map_err(|source| MshError::Io { path: path.into(), source })?;
@@ -131,6 +133,9 @@ pub fn read_msh(path: impl AsRef<Path>) -> Result<Mesh, MshError> {
 }
 
 /// Reads a `.msh` 4.1 file from memory. Coordinates are taken as metres.
+///
+/// # Errors
+/// Those of [`read_msh`], except for the access to a file.
 pub fn parse_msh(bytes: &[u8]) -> Result<Mesh, MshError> {
     let contents = Contents::parse(&mut Cursor::new(bytes))?;
     Ok(Mesh::new(assemble(contents)?)?)
