@@ -71,6 +71,11 @@ impl BubbleMap {
         self.faces.get(element).copied().filter(|faces| faces.iter().any(Option::is_some))
     }
 
+    /// Number of elements with a bubble of their own.
+    pub fn cell_count(&self) -> usize {
+        self.projected.iter().flatten().count()
+    }
+
     /// Number of an element among those with a bubble of their own.
     pub fn cell(&self, element: usize) -> Option<usize> {
         self.projected.get(element).copied().flatten()
@@ -250,14 +255,14 @@ impl Element {
     /// Forces in N by thermal strain on all shape functions.
     pub fn thermal_load(
         &self,
-        elasticity: &[[f64; 6]; 6],
+        elasticity: impl Fn([f64; 3]) -> [[f64; 6]; 6],
         strain: impl Fn([f64; 3]) -> [f64; 6],
     ) -> [[f64; 3]; SHAPES] {
         let thermal = self.thermal(strain);
         let mut load = [[0.0; 3]; SHAPES];
         for point in self.points() {
             let strain = thermal(point.xi);
-            let stress = elasticity.map(|row| inner(&row, &strain) * point.volume);
+            let stress = elasticity(point.xi).map(|row| inner(&row, &strain) * point.volume);
             for (force, by_component) in load.iter_mut().zip(self.strains(point.xi)) {
                 for (i, force) in force.iter_mut().enumerate() {
                     *force += by_component.iter().zip(stress).map(|(row, s)| row[i] * s).sum::<f64>();
@@ -270,7 +275,7 @@ impl Element {
     /// Stress in Pa at places given by reference coordinates, by the displacement in m of all shape functions.
     pub fn stresses<const P: usize>(
         &self,
-        elasticity: &[[f64; 6]; 6],
+        elasticity: impl Fn([f64; 3]) -> [[f64; 6]; 6],
         displacement: &[[f64; 3]; SHAPES],
         thermal: Option<impl Fn([f64; 3]) -> [f64; 6]>,
         places: [[f64; 3]; P],
@@ -286,20 +291,21 @@ impl Element {
             if let Some(thermal) = &thermal {
                 strain.iter_mut().zip(thermal(xi)).for_each(|(strain, thermal)| *strain -= thermal);
             }
-            elasticity.map(|row| inner(&row, &strain))
+            elasticity(xi).map(|row| inner(&row, &strain))
         })
     }
 
     /// Upper triangle of the stiffness in N/m for displacements along `axes` of each node and face. The bubble of the element is eliminated.
     pub fn stiffness(
         &self,
-        elasticity: &[[f64; 6]; 6],
+        elasticity: impl Fn([f64; 3]) -> [[f64; 6]; 6],
         axes: &[Option<[[f64; 3]; 3]>; CELL],
     ) -> ([[f64; UNKNOWNS]; UNKNOWNS], Eliminated) {
         const ALL: usize = 3 * SHAPES;
         let mut full = [[0.0; ALL]; ALL];
         for point in self.points() {
             let by_component = self.strains(point.xi);
+            let elasticity = elasticity(point.xi);
             let strains: [[f64; 6]; ALL] = std::array::from_fn(|unknown| {
                 let (a, i) = (unknown / 3, unknown % 3);
                 match axes.get(a).copied().flatten() {

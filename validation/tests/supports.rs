@@ -62,7 +62,8 @@ fn block_with_corners(degree: Degree, cells: [usize; 3], distortion: f64) -> Mes
 
 fn check(mesh: &Mesh, supports: BTreeMap<String, Support>) -> Result<(), ElasticError> {
     let elasticity = Elasticity::isotropic(70e9, 0.33).expect("valid");
-    let elasticities = mesh.regions().iter().map(|region| (region.name().to_owned(), elasticity)).collect();
+    let elasticities =
+        mesh.regions().iter().map(|region| (region.name().to_owned(), elasticity.clone())).collect();
     let model = ElasticModel { elasticities, supports, ..Default::default() };
     Elastostatics::new(mesh, &model, &SparseCholesky).map(|_| ())
 }

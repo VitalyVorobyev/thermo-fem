@@ -4,6 +4,7 @@
 
 mod bubble;
 mod motion;
+mod properties;
 mod support;
 
 use std::collections::{BTreeMap, HashMap};
@@ -13,12 +14,13 @@ use crate::constraint::Elimination;
 use crate::element::quadrature::{QuadratureRule, TET_1, TET_4};
 use crate::element::{ReferenceElement, TET_EDGES, Tet4, Tet10, map_volume};
 use crate::integrate::{self, Point};
-use crate::linsolve::{Entity, Factorization, LinearSolver, SolveError, Structure, Unknown};
+use crate::linsolve::{Analysis, Entity, Factorization, LinearSolver, SolveError, Structure, Unknown};
 use crate::material::{Elasticity, Expansion};
 use crate::mesh::{Elements, LookupError, Mesh, Region};
 use crate::thermal::Value;
 use bubble::{BubbleMap, Eliminated};
 pub use motion::RigidMotion;
+use properties::{Heat, Stiffnesses};
 use support::{HeldNode, largest_displacement};
 
 /// Everything that determines the matrix, and that all load cases share. Keys are names in the mesh.
@@ -101,25 +103,31 @@ pub struct ElasticLoads<'a> {
 /// Assembled and factorized elastic problem, ready for any number of load cases.
 pub struct Elastostatics<'a> {
     mesh: &'a Mesh,
-    /// Elasticity matrix and density of every region of the mesh.
-    elasticities: Vec<[[f64; 6]; 6]>,
+    /// Elasticity and density of every region of the mesh.
+    elasticities: Vec<Elasticity>,
     densities: Vec<Option<f64>>,
-    /// Strain per K in Voigt order and stress-free temperature of every region.
-    expansions: Vec<(Option<[f64; 6]>, Option<f64>)>,
+    /// Thermal expansion and stress-free temperature of every region.
+    expansions: Vec<(Option<Expansion>, Option<f64>)>,
     /// Supports and their nodes, each once and as listed in `owners`.
     supports: BTreeMap<String, (Support, Vec<usize>)>,
     /// For every node the one whose displacement it shares. The sides of a split surface move together.
     owners: Vec<usize>,
     /// Faces and elements with unknowns of their own. Face `f` follows the nodes as entity `owners.len() + f`.
     bubbles: BubbleMap,
-    /// For the elements with bubbles of their own, which are not in the matrix.
-    eliminated: Vec<Eliminated>,
-    solver_name: &'static str,
     /// Supported nodes and faces.
     held: BTreeMap<usize, HeldNode>,
+    elimination: Elimination,
+    analysis: Box<dyn Analysis>,
+    /// For all load cases, unless the elasticity depends on their temperatures.
+    factorized: Option<Factorized>,
+}
+
+/// Equations for one temperature field, ready for any load.
+struct Factorized {
+    /// For the elements with bubbles of their own, which are not in the matrix.
+    eliminated: Vec<Eliminated>,
     /// Matrix of all nodes and faces in the [axes](HeldNode::axes) of their supports, before elimination.
     matrix: SymmetricMatrix,
-    elimination: Elimination,
     factorization: Box<dyn Factorization>,
 }
 
@@ -237,6 +245,26 @@ pub enum ElasticError {
         /// `thermal expansion` or `stress-free temperature`.
         property: &'static str,
     },
+    /// The elasticity of a region depends on the temperature, but there is none.
+    #[error("the elasticity of region `{0}` depends on the temperature, but the load case has none")]
+    MissingTemperature(String),
+    /// A temperature is outside the table of a property.
+    #[error(
+        "the {quantity} of region `{region}` is {temperature} K, but the table of its {property} only covers {} K to {} K",
+        range[0], range[1]
+    )]
+    OutsideTable {
+        /// `temperature` or `stress-free temperature`.
+        quantity: &'static str,
+        /// `elasticity` or `thermal expansion`.
+        property: &'static str,
+        /// Name of the region.
+        region: String,
+        /// Temperature in K.
+        temperature: f64,
+        /// Lowest and highest temperature of the table in K.
+        range: [f64; 2],
+    },
     /// An absolute temperature is not positive or not finite.
     #[error("the {quantity} of {place} must be positive and finite, not {value} K")]
     Temperature {
@@ -337,12 +365,13 @@ impl ForceBalance {
 
 impl std::fmt::Debug for Elastostatics<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Elastostatics").field("solver", &self.solver_name).finish_non_exhaustive()
+        f.debug_struct("Elastostatics").field("solver", &self.solver_name()).finish_non_exhaustive()
     }
 }
 
 impl<'a> Elastostatics<'a> {
-    /// Checks the model and that its supports hold every part, assembles the matrix and factorizes it.
+    /// Checks the model and that its supports hold every part, assembles the matrix and factorizes it. If an elasticity depends on temperature, [`solve`](Self::solve)
+    /// does the last two steps for every load case instead.
     ///
     /// Where the mesh is [split](Mesh::split), both sides have the same displacement.
     ///
@@ -380,18 +409,15 @@ impl<'a> Elastostatics<'a> {
             check_temperature("stress-free temperature", value, || format!("region `{name}`"))?;
         }
         let elasticity = |region: &Region| match model.elasticities.get(region.name()) {
-            Some(elasticity) => Ok(elasticity.matrix()),
+            Some(elasticity) => Ok(elasticity.clone()),
             None => Err(ElasticError::MissingElasticity(region.name().into())),
         };
         let elasticities = mesh.regions().iter().map(elasticity).collect::<Result<Vec<_>, _>>()?;
         let densities = mesh.regions().iter().map(|r| model.densities.get(r.name()).copied()).collect();
 
         let expansion = |region: &Region| {
-            let strain = model.expansions.get(region.name()).map(|expansion| {
-                let a = expansion.tensor();
-                [a[0][0], a[1][1], a[2][2], 2.0 * a[1][2], 2.0 * a[0][2], 2.0 * a[0][1]]
-            });
-            (strain, model.stress_free_temperatures.get(region.name()).copied())
+            let expansion = model.expansions.get(region.name()).cloned();
+            (expansion, model.stress_free_temperatures.get(region.name()).copied())
         };
         let expansions = mesh.regions().iter().map(expansion).collect();
 
@@ -423,17 +449,8 @@ impl<'a> Elastostatics<'a> {
             held.insert(owners.len() + face, HeldNode::new(supports, centres[face])?);
         }
 
-        let matrix = match mesh.elements() {
-            Elements::Tet4(elements) => {
-                assemble::<Tet4, 4, 12>(mesh, elements, &TET_1, &elasticities, &owners, &held, &bubbles)
-            }
-            Elements::Tet10(elements) => {
-                assemble::<Tet10, 10, 30>(mesh, elements, &TET_4, &elasticities, &owners, &held, &bubbles)
-            }
-        };
-        let eliminated = bubble::for_cells(&bubbles, |element| {
-            stiffness_with_bubbles(mesh, &elasticities, &owners, &held, &bubbles, element).1
-        });
+        // For a property that depends on the temperature, any value shows the structure of the matrix.
+        let matrix = assemble(mesh, &Stiffnesses::new(&elasticities, None), &owners, &held, &bubbles);
         let supported = held.iter().flat_map(|(node, held)| (0..held.count()).map(move |i| 3 * node + i));
         let unused = (0..owners.len()).filter(|&node| owners[node] != node);
         let unused = unused.flat_map(|node| (0..3).map(move |i| 3 * node + i));
@@ -449,9 +466,7 @@ impl<'a> Elastostatics<'a> {
         structure.entities = &entities;
         structure.axes = held.iter().map(|(&entity, held)| (entity, held.axes)).collect();
         let analysis = solver.analyse(&reduced, &structure)?;
-        let factorization = analysis.factorize(reduced)?;
-        Ok(Self {
-            solver_name: analysis.name(),
+        let mut problem = Self {
             mesh,
             elasticities,
             densities,
@@ -459,38 +474,68 @@ impl<'a> Elastostatics<'a> {
             supports,
             owners,
             bubbles,
-            eliminated,
             held,
-            matrix,
             elimination,
-            factorization,
-        })
+            analysis,
+            factorized: None,
+        };
+        if problem.elasticities.iter().all(|elasticity| elasticity.range().is_none()) {
+            problem.factorized = Some(problem.factorize(matrix, reduced, None)?);
+        }
+        Ok(problem)
+    }
+
+    fn factorize(
+        &self,
+        matrix: SymmetricMatrix,
+        reduced: SymmetricMatrix,
+        temperature: Option<&[f64]>,
+    ) -> Result<Factorized, ElasticError> {
+        let stiffnesses = Stiffnesses::new(&self.elasticities, temperature);
+        let eliminated = bubble::for_cells(&self.bubbles, |element| {
+            stiffness_with_bubbles(self.mesh, &stiffnesses, &self.owners, &self.held, &self.bubbles, element)
+                .1
+        });
+        Ok(Factorized { eliminated, factorization: self.analysis.factorize(reduced)?, matrix })
     }
 
     /// [Name](crate::linsolve::Analysis::name) of the linear solver, which may have been chosen for this problem.
     pub fn solver_name(&self) -> &'static str {
-        self.solver_name
+        self.analysis.name()
     }
 
     /// Solves one load case.
     ///
+    /// If an elasticity depends on the temperature, every call assembles and factorizes the matrix for the temperatures of its load case.
+    ///
     /// # Errors
-    /// If a name does not belong to the model or the mesh, a value is not finite, a region lacks a property that the load needs, or the solution is not accurate.
+    /// If a name does not belong to the model or the mesh, a value is not finite, a region lacks a property that the load needs, a temperature is outside a table, or the solution is not accurate.
     pub fn solve(&self, loads: &ElasticLoads<'_>) -> Result<Displacement, ElasticError> {
         let (Load { shared, cells }, mut forces) = self.load(loads)?;
+        let of_case;
+        let Factorized { eliminated, matrix, factorization } = match &self.factorized {
+            Some(factorized) => factorized,
+            None => {
+                let stiffnesses = Stiffnesses::new(&self.elasticities, loads.temperature);
+                let matrix = assemble(self.mesh, &stiffnesses, &self.owners, &self.held, &self.bubbles);
+                let reduced = self.elimination.reduce_matrix(&matrix);
+                of_case = self.factorize(matrix, reduced, loads.temperature)?;
+                &of_case
+            }
+        };
         let mut load = self.to_unknowns(&shared);
         for (element, cell) in self.cells() {
-            let by_others = &self.eliminated[cell].by_others;
+            let by_others = &eliminated[cell].by_others;
             for (a, unknown) in self.unknowns_with_bubbles(element).into_iter().enumerate() {
                 load[unknown] -= (0..3).map(|i| by_others[i][a] * cells[cell][i]).sum::<f64>();
             }
         }
         let prescribed = self.prescribed_values(loads)?;
-        let reduced = self.elimination.reduce_load(&self.matrix, &load, &prescribed);
-        let solution = self.factorization.solve(&reduced)?;
+        let reduced = self.elimination.reduce_load(matrix, &load, &prescribed);
+        let solution = factorization.solve(&reduced)?;
         let unknowns = self.elimination.expand(&solution.values, &prescribed);
 
-        let reactions = self.elimination.reactions(&self.matrix, &load, &unknowns);
+        let reactions = self.elimination.reactions(matrix, &load, &unknowns);
         // The shape functions of the nodes alone add up to one, so their forces already balance the loads.
         for (&node, held) in self.held.range(..self.owners.len()) {
             held.add_reactions(triple(&reactions, node), &mut forces.supports);
@@ -504,7 +549,7 @@ impl<'a> Elastostatics<'a> {
             (0..self.bubbles.nodes.len()).map(|face| displacement(self.owners.len() + face)).collect();
         let mut elements = vec![[0.0; 3]; cells.len()];
         for (element, cell) in self.cells() {
-            let Eliminated { inverse, by_others } = &self.eliminated[cell];
+            let Eliminated { inverse, by_others } = &eliminated[cell];
             let others = self.unknowns_with_bubbles(element).map(|unknown| unknowns[unknown]);
             elements[cell] = std::array::from_fn(|i| {
                 let by_others: f64 = by_others[i].iter().zip(others).map(|(a, u)| a * u).sum();
@@ -525,7 +570,8 @@ impl<'a> Elastostatics<'a> {
     /// Without a temperature, nothing expands. After a load case with one, this would count the thermal strain as stress.
     ///
     /// # Errors
-    /// If the displacement or the temperature does not fit the mesh or is not finite, or a region has no expansion although there is a temperature.
+    /// If the displacement or the temperature does not fit the mesh or is not finite, a region has no expansion although there is a temperature, an elasticity depends on the temperature but
+    /// there is none, or a temperature is outside a table.
     pub fn stresses(
         &self,
         displacement: &Displacement,
@@ -535,7 +581,7 @@ impl<'a> Elastostatics<'a> {
         let expected = self.mesh.nodes().len();
         // Without bubbles, the displacement is given by the nodes alone.
         let has_bubbles = *bubbles != Bubbles::default();
-        let sizes = (self.bubbles.nodes.len(), self.eliminated.len());
+        let sizes = (self.bubbles.nodes.len(), self.bubbles.cell_count());
         if has_bubbles && (bubbles.faces.len(), bubbles.elements.len()) != sizes {
             return Err(ElasticError::OtherProblem);
         }
@@ -547,12 +593,12 @@ impl<'a> Elastostatics<'a> {
             elements: &[[usize; N]],
             rule: &QuadratureRule<3>,
             displacement: &[[f64; 3]],
+            stiffnesses: &Stiffnesses<'_>,
             heat: Option<&Heat<'_>>,
         ) -> Vec<[[f64; 6]; 4]> {
             let stress = |(element, nodes): (usize, &[usize; N])| {
                 let x = nodes.map(|node| problem.mesh.nodes()[node]);
                 let region = problem.mesh.element_regions()[element];
-                let elasticity = &problem.elasticities[region];
                 std::array::from_fn(|point| {
                     let point = point.min(rule.points.len() - 1);
                     // The mesh excludes elements without a valid mapping.
@@ -565,11 +611,12 @@ impl<'a> Elastostatics<'a> {
                             strain_matrix(*gradient).map(|row| integrate::dot(row, displacement[node]));
                         strain.iter_mut().zip(part).for_each(|(strain, part)| *strain += part);
                     }
+                    let shape = E::values(rule.points[point].xi);
                     if let Some(heat) = heat {
-                        let thermal = heat.strain(region, nodes, &E::values(rule.points[point].xi));
+                        let thermal = heat.strain(region, nodes, &shape);
                         strain.iter_mut().zip(thermal).for_each(|(strain, thermal)| *strain -= thermal);
                     }
-                    elasticity.map(|row| inner(&row, &strain))
+                    stiffnesses.at(region, nodes, &shape).map(|row| inner(&row, &strain))
                 })
             };
             elements.iter().enumerate().map(stress).collect()
@@ -581,13 +628,15 @@ impl<'a> Elastostatics<'a> {
         }
         let heat = temperature.map(|temperature| self.heat(temperature)).transpose()?;
         let heat = heat.as_ref();
+        self.check_temperature_known(temperature)?;
+        let stiffnesses = &Stiffnesses::new(&self.elasticities, temperature);
         let elements = match self.mesh.elements() {
             Elements::Tet4(elements) => {
-                return Ok(run::<Tet4, 4>(self, elements, &TET_1, displacement, heat));
+                return Ok(run::<Tet4, 4>(self, elements, &TET_1, displacement, stiffnesses, heat));
             }
             Elements::Tet10(elements) => elements,
         };
-        let mut stresses = run::<Tet10, 10>(self, elements, &TET_4, displacement, heat);
+        let mut stresses = run::<Tet10, 10>(self, elements, &TET_4, displacement, stiffnesses, heat);
         for (element, stress) in stresses.iter_mut().enumerate() {
             let Some(faces) = self.bubbles.of(element) else { continue };
             let (nodes, region) = (&elements[element], self.mesh.element_regions()[element]);
@@ -602,7 +651,7 @@ impl<'a> Elastostatics<'a> {
             let thermal = heat.map(|heat| move |xi| heat.strain(region, nodes, &Tet10::values(xi)));
             let places = [0, 1, 2, 3].map(|i| TET_4.points[i].xi);
             *stress = bubble::Element::new(self.mesh, nodes, faces, cell.is_some()).stresses(
-                &self.elasticities[region],
+                |xi| stiffnesses.at(region, nodes, &Tet10::values(xi)),
                 &all,
                 thermal,
                 places,
@@ -620,24 +669,39 @@ impl<'a> Elastostatics<'a> {
         for (&value, tag) in temperature.iter().zip(self.mesh.node_tags()) {
             check_temperature("temperature", value, || format!("node {tag}"))?;
         }
-        let of_region = |(region, &(strain, stress_free)): (&Region, &(Option<_>, Option<_>))| {
+        let of_region = |(region, (expansion, stress_free)): (&Region, &(Option<Expansion>, Option<f64>))| {
             let missing =
                 |property| ElasticError::MissingExpansion { region: region.name().into(), property };
             Ok((
-                strain.ok_or_else(|| missing("thermal expansion"))?,
+                expansion.clone().ok_or_else(|| missing("thermal expansion"))?,
                 stress_free.ok_or_else(|| missing("stress-free temperature"))?,
             ))
         };
         let regions = self.mesh.regions().iter().zip(&self.expansions).map(of_region);
-        Ok(Heat { temperature, regions: regions.collect::<Result<_, ElasticError>>()? })
+        let heat = Heat { temperature, regions: regions.collect::<Result<_, ElasticError>>()? };
+        properties::check_tables(self.mesh, &self.bubbles, &self.elasticities, &heat)?;
+        Ok(heat)
     }
 
-    /// Adds the forces in N that would cause the thermal strain, `∫ Bᵀ D α (T - T_sf) dV`, with the same points as the stiffness.
+    /// Checks that there is a temperature if an elasticity depends on it.
+    fn check_temperature_known(&self, temperature: Option<&[f64]>) -> Result<(), ElasticError> {
+        let mut regions = self.mesh.regions().iter().zip(&self.elasticities);
+        match regions.find(|(_, elasticity)| elasticity.range().is_some()) {
+            Some((region, _)) if temperature.is_none() => {
+                Err(ElasticError::MissingTemperature(region.name().into()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Adds the forces in N that would cause the thermal strain, `∫ Bᵀ D ε dV`, with the same points as the stiffness.
     fn add_thermal_load(&self, heat: &Heat<'_>, load: &mut Load) {
+        let stiffnesses = &Stiffnesses::new(&self.elasticities, Some(heat.temperature));
         fn run<E: ReferenceElement<3, N>, const N: usize>(
             problem: &Elastostatics<'_>,
             elements: &[[usize; N]],
             rule: &QuadratureRule<3>,
+            stiffnesses: &Stiffnesses<'_>,
             heat: &Heat<'_>,
             load: &mut [[f64; 3]],
         ) {
@@ -651,8 +715,10 @@ impl<'a> Elastostatics<'a> {
                     // The mesh excludes elements without a valid mapping.
                     let Ok(map) = map_volume::<E, N>(&x, point.xi) else { continue };
                     let volume = map.determinant * point.weight;
-                    let strain = heat.strain(region, nodes, &E::values(point.xi));
-                    let stress = problem.elasticities[region].map(|row| inner(&row, &strain) * volume);
+                    let shape = E::values(point.xi);
+                    let strain = heat.strain(region, nodes, &shape);
+                    let stress =
+                        stiffnesses.at(region, nodes, &shape).map(|row| inner(&row, &strain) * volume);
                     for (gradient, &node) in map.gradients.iter().zip(nodes) {
                         let by_component = strain_matrix(*gradient);
                         let force =
@@ -663,16 +729,18 @@ impl<'a> Elastostatics<'a> {
             }
         }
         match self.mesh.elements() {
-            Elements::Tet4(elements) => run::<Tet4, 4>(self, elements, &TET_1, heat, &mut load.shared),
+            Elements::Tet4(elements) => {
+                run::<Tet4, 4>(self, elements, &TET_1, stiffnesses, heat, &mut load.shared)
+            }
             Elements::Tet10(elements) => {
-                run::<Tet10, 10>(self, elements, &TET_4, heat, &mut load.shared);
+                run::<Tet10, 10>(self, elements, &TET_4, stiffnesses, heat, &mut load.shared);
                 for (element, nodes) in elements.iter().enumerate() {
                     let Some(faces) = self.bubbles.of(element) else { continue };
                     let (region, cell) = (self.mesh.element_regions()[element], self.bubbles.cell(element));
-                    let forces = bubble::Element::new(self.mesh, nodes, faces, cell.is_some())
-                        .thermal_load(&self.elasticities[region], |xi| {
-                            heat.strain(region, nodes, &Tet10::values(xi))
-                        });
+                    let forces = bubble::Element::new(self.mesh, nodes, faces, cell.is_some()).thermal_load(
+                        |xi| stiffnesses.at(region, nodes, &Tet10::values(xi)),
+                        |xi| heat.strain(region, nodes, &Tet10::values(xi)),
+                    );
                     for (&node, force) in nodes.iter().zip(forces) {
                         add(&mut load.shared[self.owners[node]], force);
                     }
@@ -704,7 +772,7 @@ impl<'a> Elastostatics<'a> {
     fn load(&self, loads: &ElasticLoads<'_>) -> Result<(Load, ForceBalance), ElasticError> {
         let mut load = Load {
             shared: vec![[0.0; 3]; self.owners.len() + self.bubbles.nodes.len()],
-            cells: vec![[0.0; 3]; self.eliminated.len()],
+            cells: vec![[0.0; 3]; self.bubbles.cell_count()],
         };
         let mut forces = ForceBalance {
             supports: self.supports.keys().map(|name| (name.clone(), [0.0; 3])).collect(),
@@ -783,6 +851,7 @@ impl<'a> Elastostatics<'a> {
                 forces.gravity.insert(region.name().into(), total);
             }
         }
+        self.check_temperature_known(loads.temperature)?;
         if let Some(temperature) = loads.temperature {
             self.add_thermal_load(&self.heat(temperature)?, &mut load);
         }
@@ -801,7 +870,7 @@ impl<'a> Elastostatics<'a> {
     fn prescribed_values(&self, loads: &ElasticLoads<'_>) -> Result<Vec<f64>, ElasticError> {
         let nodes = self.mesh.nodes();
         let largest = largest_displacement(&self.supports, nodes, loads)?;
-        let mut values = vec![0.0; self.matrix.size()];
+        let mut values = vec![0.0; 3 * (self.owners.len() + self.bubbles.nodes.len())];
         for (&face, held) in self.held.range(self.owners.len()..) {
             // What the nodes do not give already. Zero for uniform displacements.
             let nodes_of_face = &self.bubbles.nodes[face - self.owners.len()];
@@ -841,26 +910,6 @@ struct Load {
     cells: Vec<[f64; 3]>,
 }
 
-/// Temperature of a load case, checked.
-struct Heat<'t> {
-    /// Absolute temperature in K at every node.
-    temperature: &'t [f64],
-    /// Strain per K and stress-free temperature of every region.
-    regions: Vec<([f64; 6], f64)>,
-}
-
-impl Heat<'_> {
-    /// Strain `α (T - T_sf)` in Voigt order where the nodes of an element have the values `shape` of their shape functions.
-    fn strain(&self, region: usize, nodes: &[usize], shape: &[f64]) -> [f64; 6] {
-        let (per_kelvin, stress_free) = self.regions[region];
-        // The difference first, which loses no digits by adding large numbers.
-        let warmer =
-            nodes.iter().zip(shape).map(|(&node, shape)| shape * (self.temperature[node] - stress_free));
-        let warmer: f64 = warmer.sum();
-        per_kelvin.map(|strain| strain * warmer)
-    }
-}
-
 fn check_temperature(
     quantity: &'static str,
     value: f64,
@@ -873,12 +922,30 @@ fn check_temperature(
     }
 }
 
+/// Assembles the matrix of all nodes and faces.
+fn assemble(
+    mesh: &Mesh,
+    stiffnesses: &Stiffnesses<'_>,
+    owners: &[usize],
+    held: &BTreeMap<usize, HeldNode>,
+    bubbles: &BubbleMap,
+) -> SymmetricMatrix {
+    match mesh.elements() {
+        Elements::Tet4(elements) => {
+            assemble_elements::<Tet4, 4, 12>(mesh, elements, &TET_1, stiffnesses, owners, held, bubbles)
+        }
+        Elements::Tet10(elements) => {
+            assemble_elements::<Tet10, 10, 30>(mesh, elements, &TET_4, stiffnesses, owners, held, bubbles)
+        }
+    }
+}
+
 /// Assembles `∫ Bᵀ D B dV` in the axes of supported nodes. `M` is `3 N`.
-fn assemble<E: ReferenceElement<3, N>, const N: usize, const M: usize>(
+fn assemble_elements<E: ReferenceElement<3, N>, const N: usize, const M: usize>(
     mesh: &Mesh,
     elements: &[[usize; N]],
     rule: &QuadratureRule<3>,
-    elasticities: &[[[f64; 6]; 6]],
+    stiffnesses: &Stiffnesses<'_>,
     owners: &[usize],
     held: &BTreeMap<usize, HeldNode>,
     bubbles: &BubbleMap,
@@ -899,13 +966,14 @@ fn assemble<E: ReferenceElement<3, N>, const N: usize, const M: usize>(
     let stiffness = |index: usize| {
         let element = elements_without[index];
         let x = elements[element].map(|node| mesh.nodes()[node]);
-        let elasticity = &elasticities[mesh.element_regions()[element]];
+        let region = mesh.element_regions()[element];
         let axes = nodes[index].map(|node| held.get(&node).map(|held| held.axes));
         let mut local = [[0.0; M]; M];
         for point in rule.points {
             // The mesh excludes elements without a valid mapping.
             let Ok(map) = map_volume::<E, N>(&x, point.xi) else { return Ok([[f64::NAN; M]; M]) };
             let volume = map.determinant * point.weight;
+            let elasticity = stiffnesses.at(region, &elements[element], &E::values(point.xi));
             // Strain by a unit of each unknown, and the stress that it causes.
             let mut strains = [[0.0; 6]; M];
             for (a, gradient) in map.gradients.iter().enumerate() {
@@ -936,7 +1004,7 @@ fn assemble<E: ReferenceElement<3, N>, const N: usize, const M: usize>(
         .collect();
     let stiffness = |index: usize| {
         let element = with_bubbles[index];
-        let (stiffness, _) = stiffness_with_bubbles(mesh, elasticities, owners, held, bubbles, element);
+        let (stiffness, _) = stiffness_with_bubbles(mesh, stiffnesses, owners, held, bubbles, element);
         Ok::<_, std::convert::Infallible>(stiffness)
     };
     let Ok(()) = matrix.add(&unknowns, stiffness);
@@ -961,7 +1029,7 @@ fn unknowns_with_bubbles(
 
 fn stiffness_with_bubbles(
     mesh: &Mesh,
-    elasticities: &[[[f64; 6]; 6]],
+    stiffnesses: &Stiffnesses<'_>,
     owners: &[usize],
     held: &BTreeMap<usize, HeldNode>,
     bubbles: &BubbleMap,
@@ -977,8 +1045,9 @@ fn stiffness_with_bubbles(
         };
         entity.and_then(|entity| held.get(&entity)).map(|held| held.axes)
     });
+    let region = mesh.element_regions()[element];
     bubble::Element::new(mesh, &nodes, faces, bubbles.cell(element).is_some())
-        .stiffness(&elasticities[mesh.element_regions()[element]], &axes)
+        .stiffness(|xi| stiffnesses.at(region, &nodes, &Tet10::values(xi)), &axes)
 }
 
 /// Centre of a quadratic face in reference coordinates.

@@ -337,8 +337,8 @@ fn every_pressure_is_controlled_on_the_octahedron() {
             let elasticity = Elasticity::from_bulk_modulus(young, bulk).expect("valid");
             let expansion = Expansion::isotropic(EXPANSION).expect("finite");
             let model = ElasticModel {
-                elasticities: regions.iter().map(|name| (name.clone(), elasticity)).collect(),
-                expansions: regions.iter().map(|name| (name.clone(), expansion)).collect(),
+                elasticities: regions.iter().map(|name| (name.clone(), elasticity.clone())).collect(),
+                expansions: regions.iter().map(|name| (name.clone(), expansion.clone())).collect(),
                 stress_free_temperatures: of_all(STRESS_FREE),
                 formulations: regions.iter().map(|name| (name.clone(), formulation)).collect(),
                 supports: named([("sphere", Support::fixed())]),
@@ -1252,7 +1252,7 @@ fn any_ratio_of_bulk_and_shear_modulus_is_solved() {
         ("the same shear modulus", Elasticity::isotropic(2.6e6, 0.3).expect("valid")),
         ("steel", Elasticity::isotropic(200e9, 0.3).expect("valid")),
     ] {
-        let results = [1e3, 1e5, 1e8].map(|ratio| solve(ratio, hard));
+        let results = [1e3, 1e5, 1e8].map(|ratio| solve(ratio, hard.clone()));
         let change = |a: usize, b: usize| {
             largest(results[a].iter().zip(&results[b]).map(|(&a, &b)| difference(a, b)))
                 / largest(results[b].iter().copied())

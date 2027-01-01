@@ -21,8 +21,10 @@ state °C explicitly; `thermo-fem-io` converts.
 - Convection into the body: `h (T_inf - T)`. Radiation into the body: `ε σ (T_inf⁴ - T⁴)`.
 - Stress is positive in tension. Pressure is positive when it **pushes on** the surface.
 - Surface normals point out of the body.
-- Thermal strain is `α (T - T_ref)`, where `T_ref` is the stress-free temperature: one global value, with an optional
+- Thermal strain is `α (T - T₀)`, where `T₀` is the stress-free temperature: one global value, with an optional
   override per material region. The Rust interface takes a value for every region.
+- A table of `α` holds secant coefficients from its own reference temperature `T_ref`, which is part of the table. Thermal strain is then `α(T) (T - T_ref) - α(T₀) (T₀ - T_ref)`.
+- Tables over temperature are linear between their entries and not continued beyond their ends: a result outside by more than 0.025 % of the absolute temperature is an error.
 
 ## Node and face ordering
 
