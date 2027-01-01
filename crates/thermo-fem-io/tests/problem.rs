@@ -368,6 +368,13 @@ fn radiating_surfaces_have_an_emissivity_and_surroundings() {
         let message = with(emissivity, warm, cold).expect_err("not usable").to_string();
         assert!(message.starts_with(start), "{emissivity}, {warm}: {message}");
     }
+    // A steady solution has no time.
+    let course = "surroundings = { sink = [[0.0, 80.0], [60.0, 300.0]] }";
+    let message = with("sink = 0.85", course, cold).expect_err("not steady").to_string();
+    assert!(
+        message.starts_with("cases.warm.surroundings.sink: ") && message.contains("[transient]"),
+        "{message}"
+    );
     let joint = "surroundings = { joint = 300.0 }";
     let message = with("joint = 0.85", joint, joint).expect_err("used and unused").to_string();
     assert_eq!(message, "unused: `joint` is used in radiation");

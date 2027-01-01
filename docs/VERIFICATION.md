@@ -61,7 +61,8 @@ CalculiX facts that affect comparisons:
 - `*HEAT TRANSFER` integrates in time with backward Euler and takes loads at the end of an increment. This was found by experiment: a separate
   backward Euler program with the same increments and quadrature rules agrees to 9e-7, the rounding of the output. Plain results are therefore poor references: 280 increments
   leave an error of 5.9e-3 in `warmup_assembly`. `@INCREMENTS` in `job.inp` makes `run_reference.py` solve twice and extrapolate, which leaves
-  at most 6e-5. The problem must be linear, and loads may jump only between steps.
+  at most 6e-5. Loads may jump only between steps and must be smooth within them. The problem
+  may be nonlinear: in `orbiting_module`, with radiation, 5.1e-5 of the range remains where backward Euler alone leaves 9.4e-3.
 - Extrapolation triples the rounding error of the output. Keep the range over all output times of a case with `@INCREMENTS` near 100 K, so that
   this stays below the reproducibility tolerance.
 - CalculiX has no locking-free quadratic tetrahedron, so it is not a reference for nearly incompressible materials. Use exact solutions.

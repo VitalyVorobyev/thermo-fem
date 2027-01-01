@@ -8,7 +8,7 @@ use thermo_fem::material::Conductivity;
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem::thermal::{
     ConductionModel, HeatBalance, STEFAN_BOLTZMANN, SteadyConduction, SteadyTemperature, ThermalError,
-    ThermalLoads, TransientConduction, Value,
+    ThermalLoads, Value,
 };
 
 /// Precision of the direct solver with margin, relative to the largest number in the comparison.
@@ -755,19 +755,6 @@ fn temperatures_below_absolute_zero_are_an_error() {
             other => panic!("{other:?}"),
         }
     }
-}
-
-/// Transient problems do not know radiation, whatever its value.
-#[test]
-fn transient_problems_refuse_radiation() {
-    let mesh = Mesh::new(two_elements()).expect("valid mesh");
-    let capacities = named([("lower", 10.0), ("upper", 20.0)]);
-    let mut model = valid_model();
-    model.emissivities.remove("front");
-    let error = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).err();
-    assert_eq!(error, Some(ThermalError::TransientRadiation("back".into())));
-    model.emissivities.clear();
-    assert!(TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).is_ok());
 }
 
 /// Radiation determines the temperature of a part as convection does, however weak it is. It holds only the part whose

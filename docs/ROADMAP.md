@@ -61,7 +61,8 @@ iteration with convergence report; both steady and transient. Linear response at
       Interface: 1.2e-4 of the range; the layer thickness accounts for 1.6e-5, the rest
       shrinks with the elements*
 - [x] Linear response of a radiating problem agrees with finite differences of the nonlinear solution. *5e-10 of the response*
-- [ ] Radiation in transient problems: exact cooling curve of a radiating body with order 2 in time; the stored heat equals the heat that entered to 1e-9
+- [x] Radiation in transient problems: exact cooling curve of a radiating body with order 2 in time; the stored heat equals the heat that entered to 1e-9.
+      *Order 2.017 to 2.023 with TR-BDF2, 0.92 to 0.96 with backward Euler; balance within 1e-9. CalculiX: 1.6e-4 of the range after 60 s, below 1e-4 later*
 
 ## 5. Thermo-elasticity and supports
 

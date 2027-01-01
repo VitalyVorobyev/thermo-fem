@@ -143,6 +143,24 @@ Temperatures range from 430.6 to 503.5 K on a mesh of 2681 Tet10 elements. `ther
 integration of radiation and convection, for which CalculiX uses three points per face: an independent calculation with this rule agrees with CalculiX to 2.2·10⁻⁷. CalculiX by default
 stops its iteration at corrections of 1 % of the total change, so the reference uses stricter limits.
 
+### Module that passes from sun to shadow
+
+A ceramic module of 20 × 16 × 10 mm with $k$ = 4 W/(m K) releases 4.8 W on an aluminium panel of 60 × 40 × 3 mm. All parts start at 293.15 K. The lower face of the panel, $\varepsilon$ = 0.85, radiates to
+surroundings that warm up from 280 K to 400 K within 300 s, stay hot until 1000 s, and then jump to 80 K. The top of the module radiates to 280 K with $\varepsilon$ = 0.9 and has convection of 12 W/(m² K) to 298.15 K.
+
+The table compares automatic steps with a tolerance of 10⁻⁵ K with CalculiX, on a mesh of 962 elements (Tet10). Deviations are fractions of the temperature range at the same time.
+
+| Time in s | Range in K | Largest deviation |
+|---|---|---|
+| 60 | 10.9 | 1.5·10⁻⁴ |
+| 300 | 8.8 | 6.3·10⁻⁵ |
+| 1000 | 9.4 | 8.0·10⁻⁵ |
+| 1060 | 14.1 | 8.4·10⁻⁵ |
+| 2000 | 14.6 | 3.1·10⁻⁵ |
+
+The largest part comes from the integration of the heat capacity in CalculiX, which uses four points per element. An independent calculation with the rules of CalculiX agrees with it to 5·10⁻⁶. The tolerance applies to each step: with 10⁻³ K, the errors
+of 149 steps add up to a deviation of 3.7·10⁻⁴ at 1000 s.
+
 ## Mechanical NAFEMS cases
 
 Both use E = 210 GPa and ν = 0.3.

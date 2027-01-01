@@ -159,3 +159,62 @@ fn radiating_module_radiates_its_heat() {
         + removed("top", &|t| 12.0 * (t - 298.15));
     assert!((total / SUPPLIED - 1.0).abs() < 2e-7, "{total} W");
 }
+
+/// Heat balance of the orbiting module during the first minute of shadow. The heat stored changes by what the source supplies, 1.5e6 W/m³ in 3.2e-6 m³, less what radiation and
+/// convection remove. This checks the heat capacities, the jump of the surroundings to 80 K, and the units and surfaces of all loads.
+///
+/// The heat stored is `Σ ρ c V (Σ T_mid / 5 - Σ T_corner / 20)`, the exact integral of a quadratic function. The flows are known only at both ends of the
+/// minute. The panel cools quickly at first and then more slowly, so the flow falls and is convex. Its mean over time therefore lies between the value at
+/// the end and the mean of both ends, a range of 0.8 % of the heat removed. The loss is what remains of 5.2 W after the 4.8 W of the source, 0.43 W, so it is
+/// known to about 10 %.
+#[test]
+fn orbiting_module_cools_in_the_shadow() {
+    const CASE: &str = "orbiting_module";
+    const SIGMA: f64 = 5.670_374_419e-8;
+    const TIMES: [f64; 2] = [1000.0, 1060.0];
+    let mesh = read_msh(reference_path(CASE, "mesh.msh")).expect("mesh");
+    let records = read_nodal(CASE).expect("reference data");
+    let states = TIMES.map(|time| {
+        let at_time = records.iter().filter(|record| record.time == time);
+        let temperatures: HashMap<_, _> =
+            at_time.map(|record| (record.node, record.temperature.expect("temperature"))).collect();
+        let values: Vec<_> = mesh.node_tags().iter().map(|tag| temperatures[tag]).collect();
+
+        let mut stored = 0.0;
+        for e in 0..mesh.elements().len() {
+            let nodes = mesh.elements().nodes(e);
+            let [a, u, v, w] = [0, 1, 2, 3].map(|i| mesh.nodes()[nodes[i]]);
+            let [u, v, w] = [u, v, w].map(|p| [p[0] - a[0], p[1] - a[1], p[2] - a[2]]);
+            let volume = ((u[1] * v[2] - u[2] * v[1]) * w[0]
+                + (u[2] * v[0] - u[0] * v[2]) * w[1]
+                + (u[0] * v[1] - u[1] * v[0]) * w[2])
+                / 6.0;
+            let sum = |nodes: &[usize]| nodes.iter().map(|&n| values[n]).sum::<f64>();
+            let capacity = match mesh.regions()[mesh.element_regions()[e]].name() {
+                "panel" => 2700.0 * 900.0,
+                _ => 4000.0 * 1000.0,
+            };
+            stored += capacity * volume * (sum(&nodes[4..]) / 5.0 - sum(&nodes[..4]) / 20.0);
+        }
+        // The mean over the mid-edge values of each face. Each radiating face has a nearly uniform temperature.
+        let removed = |name: &str, flux: &dyn Fn(f64) -> f64| {
+            let mut heat = 0.0;
+            for facet in mesh.surface(name).expect("surface").facets() {
+                let nodes: Vec<_> = mesh.face_nodes(facet.face).collect();
+                let [a, b, c] = [0, 1, 2].map(|i| mesh.nodes()[nodes[i]]);
+                let area = 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+                heat += area * nodes[3..].iter().map(|&n| flux(values[n])).sum::<f64>() / 3.0;
+            }
+            heat
+        };
+        let flow = removed("sky", &|t| 0.85 * SIGMA * (t.powi(4) - 80.0_f64.powi(4)))
+            + removed("top", &|t| 0.9 * SIGMA * (t.powi(4) - 280.0_f64.powi(4)) + 12.0 * (t - 298.15));
+        (stored, flow)
+    });
+    let [(before, first), (after, last)] = states;
+    let (least, most) = (60.0 * (last - 4.8), 60.0 * (0.5 * (first + last) - 4.8));
+    let lost = before - after;
+    println!("{lost:.2} J lost, between {least:.2} and {most:.2} J");
+    assert!(least < lost && lost < most, "{lost} J, not between {least} and {most} J");
+    assert!((most - least) / (60.0 * first) < 0.01, "a range of {:.2} J", most - least);
+}

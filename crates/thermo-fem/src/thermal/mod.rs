@@ -347,11 +347,8 @@ pub enum ThermalError {
     /// Radiation on a surface that has material on both sides, at least in part.
     #[error("surface `{0}` lies inside the body and cannot radiate to the surroundings")]
     InternalRadiation(String),
-    /// Radiation in a transient problem.
-    #[error("radiation of `{0}`: only steady problems can have radiation")]
-    TransientRadiation(String),
-    /// The equations have a solution, but it is no possible state: more heat is removed than the surroundings can supply, or the mesh is too
-    /// coarse for steep changes near absolute zero.
+    /// The equations have a solution, but it is no possible state: more heat is removed than the surroundings can supply, the
+    /// temperature changes too steeply near absolute zero for the mesh and the steps, or the steps of TR-BDF2 are too long for a body that cools towards it.
     #[error("the temperature at ({}, {}, {}) would be {temperature} K, below absolute zero", at[0], at[1], at[2])]
     BelowAbsoluteZero {
         /// Lowest temperature in K.
@@ -561,7 +558,7 @@ impl<'a> SteadyConduction<'a> {
         self.system.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         temperature.iter_mut().for_each(|value| *value += case.reference);
         if !case.is_change {
-            self.system.check_result(&temperature, &heat)?;
+            self.system.check_result(&temperature, 0.0, &heat)?;
         }
         Ok(SteadyTemperature {
             values: temperature,
@@ -858,16 +855,22 @@ impl<'a> System<'a> {
         Ok(())
     }
 
-    /// Checks that all temperatures of a steady solution are above absolute zero, and that no number has overflowed.
-    fn check_result(&self, temperature: &[f64], heat: &HeatBalance) -> Result<(), ThermalError> {
+    /// Checks that all temperatures, given relative to `reference`, are above absolute zero, and that no number has overflowed.
+    fn check_result(
+        &self,
+        temperature: &[f64],
+        reference: f64,
+        heat: &HeatBalance,
+    ) -> Result<(), ThermalError> {
         if !temperature.iter().copied().chain(heat.flows()).all(f64::is_finite) {
             return Err(SolveError::NotFinite("the solution").into());
         }
         let lowest = temperature.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1));
         match lowest {
-            Some((node, &temperature)) if temperature <= 0.0 => {
-                Err(ThermalError::BelowAbsoluteZero { temperature, at: self.mesh.nodes()[node] })
-            }
+            Some((node, &lowest)) if lowest + reference <= 0.0 => Err(ThermalError::BelowAbsoluteZero {
+                temperature: lowest + reference,
+                at: self.mesh.nodes()[node],
+            }),
             _ => Ok(()),
         }
     }

@@ -53,8 +53,7 @@ The solution takes a few Newton steps, and the result lists how much each one ch
 
 - Emissivity is constant over each surface and does not depend on temperature or wavelength.
 - Surfaces do not exchange radiation with each other. A cavity or two facing parts need view factors, which are not available.
-- Only steady problems can have radiation.
-- From Rust, the [linear response](heat-conduction.md#linear-response) to a small change of the loads can be calculated at the solution.
+- From Rust, the [linear response](heat-conduction.md#linear-response) to a small change of the loads can be calculated at a steady solution.
 
 ### Joints
 
@@ -71,7 +70,7 @@ have two values at each of its nodes. Several joints can meet or cross, but not 
 Used from Rust or with a [problem file](usage.md#transient-problems). Everything said about steady conduction applies, and in addition:
 
 - Heat capacity per region. The initial temperature may depend on position, from Rust only.
-- Loads, ambient and prescribed temperatures may depend on time, as tables or, from Rust, functions. Film coefficients are constant.
+- Loads, ambient and prescribed temperatures and those of the surroundings may depend on time, as tables or, from Rust, functions. Film coefficients and emissivities are constant.
 - Integration with [TR-BDF2](time-integration.md#tr-bdf2-for-the-heat-equation) and automatic [step sizes](time-integration.md#step-size), which keep the estimated error of each step below a
   tolerance in kelvin and meet given output times exactly. The errors of many steps add up: repeat the calculation with a smaller tolerance to judge the result.
   Short pulses must be given as tables or lie between ends of intervals, otherwise steps can pass over them.
@@ -113,6 +112,8 @@ same as without radiation, on flat and curved surfaces. The changes in Newton's 
 Transient conduction reproduces temperatures that are quadratic in time to rounding error with TR-BDF2, and linear ones with backward Euler. The error
 decreases with the second and first power of the step size. After a jump of a surface temperature, both methods approach the new state without lasting
 oscillation. The [NAFEMS case T3](benchmarks.md#thermal-nafems-cases) is met within 0.5 %.
+
+With radiation, the exact cooling curve of a body in vacuum or in surroundings of another temperature is approached with the same powers of the step size, and a [module that passes from sun to shadow](benchmarks.md#module-that-passes-from-sun-to-shadow) agrees with CalculiX.
 
 VTU files are read back with [meshio](https://github.com/nschloe/meshio), which must return the same coordinates, elements and fields bit for bit.
 

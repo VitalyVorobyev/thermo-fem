@@ -1,0 +1,80 @@
+** Ceramic module with a heat source on a panel of aluminium, from sun to shadow. The panel radiates to surroundings that warm up, stay
+** hot, and become cold at once. The top of the module radiates to a room and has convection. All other surfaces are insulated.
+** One step per output time, each with its own size of increments.
+*INCLUDE, INPUT=mesh.inp
+** Temperatures are absolute. Constant in W/(m2 K4).
+*PHYSICAL CONSTANTS, ABSOLUTE ZERO=0., STEFAN BOLTZMANN=5.670374419E-8
+*MATERIAL, NAME=ALU
+*CONDUCTIVITY
+167.
+*DENSITY
+2700.
+*SPECIFIC HEAT
+900.
+*MATERIAL, NAME=CERAMIC
+*CONDUCTIVITY
+4.
+*DENSITY
+4000.
+*SPECIFIC HEAT
+1000.
+*SOLID SECTION, ELSET=panel, MATERIAL=ALU
+*SOLID SECTION, ELSET=module, MATERIAL=CERAMIC
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+Nall, 293.15
+** Temperature of the surroundings of the panel relative to 400 K.
+*AMPLITUDE, NAME=SUN, TIME=TOTAL TIME
+0., 0.7, 300., 1., 1.E6, 1.
+** 0 s to 60 s.
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 40, 60.
+** Limits for the largest residual and the largest correction of Newton's method, relative to the average flux and to the change in the
+** increment. The default of 1 % would leave an error that does not shrink with the increments.
+*CONTROLS, PARAMETERS=FIELD, FIELD=TEMPERATURE
+1.E-8, 1.E-8
+** Temperature of the surroundings in K, emissivity.
+*RADIATE, AMPLITUDE=SUN
+@FACES sky, R{n}, 400., 0.85
+*RADIATE
+@FACES top, R{n}, 280., 0.9
+** Ambient temperature in K, film coefficient in W/(m2 K).
+*FILM
+@FACES top, F{n}, 298.15, 12.
+** Source in W/m3.
+*DFLUX
+module, BF, 1.5E6
+*NODE OUTPUT, FREQUENCY=100000
+NT
+*END STEP
+** 60 s to 300 s.
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 60, 240.
+*NODE OUTPUT, FREQUENCY=100000
+NT
+*END STEP
+** 300 s to 1000 s.
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 120, 700.
+*NODE OUTPUT, FREQUENCY=100000
+NT
+*END STEP
+** 1000 s to 1060 s. The surroundings of the panel jump to 80 K.
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 60, 60.
+*RADIATE, OP=NEW
+@FACES sky, R{n}, 80., 0.85
+@FACES top, R{n}, 280., 0.9
+*NODE OUTPUT, FREQUENCY=100000
+NT
+*END STEP
+** 1060 s to 2000 s.
+*STEP, INC=100000
+*HEAT TRANSFER, DIRECT
+@INCREMENTS 60, 940.
+*NODE OUTPUT, FREQUENCY=100000
+NT
+*END STEP

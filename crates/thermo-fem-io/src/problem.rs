@@ -352,9 +352,6 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
             return Err(invalid(format!("radiation.{name}"), problem));
         }
     }
-    if file.transient.is_some() && !file.radiation.is_empty() {
-        return Err(invalid("radiation", "only steady problems can have radiation"));
-    }
     model.emissivities = file.radiation.clone();
     for (name, &value) in &file.conductance {
         if !(value >= 0.0 && value.is_finite()) {
