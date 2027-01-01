@@ -113,8 +113,37 @@ fn jump_distance(time: f64, step: f64) -> f64 {
     (1e-6 * step).max(8.0 * time_resolution(time))
 }
 
+/// Temperature in K at which a transient starts. A [`Value`] converts into it, and so do the temperatures of an earlier result.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub enum InitialTemperature<'a> {
+    /// The same everywhere or a function of the position. One that depends on time is taken at time 0.
+    Value(Value<'a>),
+    /// By node of the mesh that is solved, such as the values of a [`SteadyTemperature`](super::SteadyTemperature) or a [`TransientTemperature`]. Only this can describe a jump at a joint,
+    /// where two nodes have the same position.
+    Nodal(&'a [f64]),
+}
+
+impl<'a> From<Value<'a>> for InitialTemperature<'a> {
+    fn from(value: Value<'a>) -> Self {
+        Self::Value(value)
+    }
+}
+
+impl<'a> From<&'a [f64]> for InitialTemperature<'a> {
+    fn from(values: &'a [f64]) -> Self {
+        Self::Nodal(values)
+    }
+}
+
+impl<'a> From<&'a Vec<f64>> for InitialTemperature<'a> {
+    fn from(values: &'a Vec<f64>) -> Self {
+        Self::Nodal(values)
+    }
+}
+
 /// Temperatures at time 0 relative to `reference`, before prescribed ones jump.
-struct Initial {
+struct Start {
     values: Vec<f64>,
     reference: f64,
 }
@@ -220,7 +249,7 @@ impl<'a> TransientConduction<'a> {
     }
 
     /// Integrates one load case from the temperature `initial` in K, and calls `output` at time 0 and at the end
-    /// of every step. A value of `initial` that depends on time is taken at time 0.
+    /// of every step. To continue an earlier result or to start from a steady one, give its values by node. Times of loads count from this start.
     ///
     /// Loads may jump only at the ends of intervals. There, a step uses the values that its own interval gives.
     /// Prescribed temperatures take effect at once, also at time 0, where they replace
@@ -231,9 +260,9 @@ impl<'a> TransientConduction<'a> {
     ///
     /// # Errors
     /// Names, intervals and tables are checked before the first output, values when they are needed.
-    pub fn solve(
+    pub fn solve<'i>(
         &self,
-        initial: Value<'_>,
+        initial: impl Into<InitialTemperature<'i>>,
         loads: &ThermalLoads<'_>,
         intervals: &[Interval],
         method: TimeMethod,
@@ -249,9 +278,9 @@ impl<'a> TransientConduction<'a> {
     ///
     /// # Errors
     /// Those of `solve` and that of `output`.
-    pub fn try_solve<E: From<ThermalError>>(
+    pub fn try_solve<'i, E: From<ThermalError>>(
         &self,
-        initial: Value<'_>,
+        initial: impl Into<InitialTemperature<'i>>,
         loads: &ThermalLoads<'_>,
         intervals: &[Interval],
         method: TimeMethod,
@@ -275,7 +304,7 @@ impl<'a> TransientConduction<'a> {
         let tables = loads.tables_with_ends(&ends);
         let given = loads;
         let loads = &given.with_tables(&tables);
-        let (mut case, initial, mut state) = self.start(&initial, given, loads, &ends)?;
+        let (mut case, initial, mut state) = self.start(initial.into(), given, loads, &ends)?;
         let mut output =
             |state: &TransientTemperature, case: Case<'_>| output(&absolute(state, case.reference));
 
@@ -352,9 +381,9 @@ impl<'a> TransientConduction<'a> {
     /// inside an interval and the search finds it, and [`ThermalError::StepTooSmall`] if no step meets the tolerance. The latter
     /// also happens if a load jumps late, very thin elements need short steps after it, and the time is too large to resolve
     /// them. Then start a new calculation at the jump, with time 0 there.
-    pub fn solve_adaptive(
+    pub fn solve_adaptive<'i>(
         &self,
-        initial: Value<'_>,
+        initial: impl Into<InitialTemperature<'i>>,
         loads: &ThermalLoads<'_>,
         ends: &[f64],
         tolerance: f64,
@@ -371,9 +400,9 @@ impl<'a> TransientConduction<'a> {
     ///
     /// # Errors
     /// Those of `solve_adaptive` and that of `output`.
-    pub fn try_solve_adaptive<E: From<ThermalError>>(
+    pub fn try_solve_adaptive<'i, E: From<ThermalError>>(
         &self,
-        initial: Value<'_>,
+        initial: impl Into<InitialTemperature<'i>>,
         loads: &ThermalLoads<'_>,
         ends: &[f64],
         tolerance: f64,
@@ -386,7 +415,7 @@ impl<'a> TransientConduction<'a> {
         let tables = loads.tables_with_ends(ends);
         let given = loads;
         let loads = &given.with_tables(&tables);
-        let (mut case, initial, mut state) = self.start(&initial, given, loads, ends)?;
+        let (mut case, initial, mut state) = self.start(initial.into(), given, loads, ends)?;
         let mut output =
             |state: &TransientTemperature, case: Case<'_>| output(&absolute(state, case.reference));
         if ends.is_empty() {
@@ -513,11 +542,11 @@ impl<'a> TransientConduction<'a> {
     /// state at time 0 before prescribed temperatures jump.
     fn start<'l>(
         &self,
-        initial: &Value<'_>,
+        initial: InitialTemperature<'_>,
         given: &ThermalLoads<'_>,
         loads: &'l ThermalLoads<'l>,
         ends: &[f64],
-    ) -> Result<(Case<'l>, Initial, TransientTemperature), ThermalError> {
+    ) -> Result<(Case<'l>, Start, TransientTemperature), ThermalError> {
         self.system.check_names(loads)?;
         let mut start = 0.0;
         for (index, &end) in ends.iter().enumerate() {
@@ -526,16 +555,28 @@ impl<'a> TransientConduction<'a> {
             }
             start = end;
         }
-        check_table("initial temperature", "all nodes", initial)?;
+        const INITIAL: (&str, &str) = ("initial temperature", "all nodes");
+        let (expected, mesh) = (self.system.mesh.nodes().len(), self.system.mesh);
+        match initial {
+            InitialTemperature::Value(value) => check_table(INITIAL.0, INITIAL.1, &value)?,
+            InitialTemperature::Nodal(values) if values.len() != expected => {
+                return Err(ThermalError::StateSize { expected, found: values.len() });
+            }
+            InitialTemperature::Nodal(_) => {}
+        }
         for (quantity, name, value) in given.all() {
             check_table(quantity, name, value)?;
         }
         check_jumps(loads, ends)?;
 
-        let nodes = self.system.mesh.nodes().iter();
-        let initial = nodes
-            .map(|&at| initial.temperature_at("initial temperature", "all nodes", at, Instant::At(0.0)))
-            .collect::<Result<Vec<_>, _>>()?;
+        let at_node = |(node, &at): (usize, &[f64; 3])| {
+            let value = match initial {
+                InitialTemperature::Value(value) => value,
+                InitialTemperature::Nodal(values) => Value::Uniform(values[node]),
+            };
+            value.temperature_at(INITIAL.0, INITIAL.1, at, Instant::At(0.0))
+        };
+        let initial = mesh.nodes().iter().enumerate().map(at_node).collect::<Result<Vec<_>, _>>()?;
         // Any temperature can count as zero: the equations are linear apart from radiation, which is calculated from absolute
         // temperatures. With one close to the solution, rounding errors
         // of `K T` stay small; with absolute zero they heat bodies of thin layers noticeably in long steps. An insulated
@@ -549,7 +590,7 @@ impl<'a> TransientConduction<'a> {
         self.system.check_tables(&values, reference)?;
         let heat = self.system.no_heat(loads);
         let state = TransientTemperature { time: 0.0, values: values.clone(), heat, stored: 0.0 };
-        Ok((Case { loads, reference, is_change: false }, Initial { values, reference }, state))
+        Ok((Case { loads, reference, is_change: false }, Start { values, reference }, state))
     }
 
     /// Step size whose error meets the tolerance after the flows have jumped from `before` to `after`, infinite if they
@@ -844,7 +885,7 @@ impl<'a> TransientConduction<'a> {
         attempt.stages.swap_remove(attempt.stages.len() - 1)
     }
 
-    fn stored(&self, temperature: &[f64], case: Case<'_>, initial: &Initial) -> f64 {
+    fn stored(&self, temperature: &[f64], case: Case<'_>, initial: &Start) -> f64 {
         let shift = case.reference - initial.reference;
         let change = temperature.iter().zip(&initial.values).map(|(now, before)| now - before + shift);
         let stored: f64 =

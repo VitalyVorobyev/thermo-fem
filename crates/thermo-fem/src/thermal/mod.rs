@@ -9,7 +9,9 @@ mod variable;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub use transient::{Interval, StepStatistics, TimeMethod, TransientConduction, TransientTemperature};
+pub use transient::{
+    InitialTemperature, Interval, StepStatistics, TimeMethod, TransientConduction, TransientTemperature,
+};
 
 use crate::assembly::SymmetricMatrix;
 use crate::constraint::{Conditions, Elimination, residual};
@@ -408,7 +410,7 @@ pub enum ThermalError {
         /// Its position in m.
         at: [f64; 3],
     },
-    /// The state given for a linear response does not belong to the mesh.
+    /// The state given for a linear response or the start of a transient does not belong to the mesh.
     #[error("the state has {found} temperatures, but the mesh has {expected} nodes")]
     StateSize {
         /// Nodes of the mesh.
