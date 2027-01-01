@@ -144,7 +144,11 @@ fn divide_by_contact(
         return;
     }
     for (i, one) in neighbours.iter().enumerate() {
-        for other in &neighbours[..i] {
+        let (centre, radius) = (one.triangle.centre, one.triangle.radius);
+        let is_near = |other: &&Neighbour<'_>| {
+            length(minus(other.triangle.centre, centre)) <= other.triangle.radius + radius
+        };
+        for other in neighbours[..i].iter().filter(is_near) {
             let [low, high] = [one.range[0] - other.range[1], one.range[1] - other.range[0]];
             for value in [-contact, contact].into_iter().filter(|value| low < *value && *value < high) {
                 if let Some(common) = clipped(one.common, &other.sides, tolerance) {
