@@ -1388,10 +1388,10 @@ fn check_connected(
     };
     for cavity in cavities.values() {
         let parts = parts_of(&mut parent, cavity);
-        cavity.connect(&parts, |a, b| {
-            let [a, b] = [a, b].map(|part| representative(&mut parent, part));
+        for pair in cavity.connected(&parts) {
+            let [a, b] = pair.map(|part| representative(&mut parent, part));
             parent[a] = b;
-        });
+        }
     }
     // Once all parts are joined, because a view of the surroundings holds everything that sees the part with it.
     for cavity in cavities.values() {

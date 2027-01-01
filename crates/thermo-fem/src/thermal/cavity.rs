@@ -13,7 +13,7 @@ use crate::mesh::{Facet, Mesh, Surface};
 /// Largest part of the radiation of a face that may be missing in a closed enclosure. Errors of the view factors stay below this, also of coarse faces that see each other through narrow gaps, where they reach 0.01.
 const LARGEST_OPENING: f64 = 0.02;
 
-/// Smallest share of the radiation of connected parts that must reach the surroundings to fix their temperature, if no single face sees more than [`LARGEST_OPENING`]. Errors of the view factors stay below this on average over many faces, and would otherwise decide the temperature.
+/// Smallest share of the radiation of a part that must reach the surroundings or another part to fix its temperature, if no single face sends more than [`LARGEST_OPENING`] there. Errors of the view factors stay below this on average over many faces, and would otherwise decide the temperature.
 const SMALLEST_VIEW: f64 = 1e-3;
 
 const SURROUNDINGS: &str = "temperature of the surroundings";
@@ -94,22 +94,13 @@ impl<'a> Cavity<'a> {
         &self.facets
     }
 
-    /// Groups of faces that exchange radiation, where `parts` are the parts of the mesh that the faces belong to. Calls `join` for every two parts that see each other.
-    pub(super) fn connect(&self, parts: &[usize], mut join: impl FnMut(usize, usize)) {
+    /// Pairs of parts of the mesh that see each other, where `parts` are those that the faces belong to.
+    pub(super) fn connected(&self, parts: &[usize]) -> Vec<[usize; 2]> {
         let factors = self.exchange.factors();
-        for (i, &part) in parts.iter().enumerate() {
-            // Most faces belong to the same part, or see one that is joined already.
-            let mut last = part;
-            for (j, &other) in parts[..i].iter().enumerate() {
-                if other != last && other != part && factors.exchange_area(i, j) > 0.0 {
-                    join(part, other);
-                    last = other;
-                }
-            }
-        }
+        connected(parts, &self.areas, |face, other| factors.exchange_area(face, other))
     }
 
-    /// Those of the `parts` from [`connect`](Self::connect), after all have been joined, whose temperature follows from what they see of the surroundings.
+    /// Those of the `parts` from [`connected`](Self::connected), after all have been joined, whose temperature follows from what they see of the surroundings.
     pub(super) fn held(&self, parts: &[usize]) -> Vec<usize> {
         if !self.is_open {
             return Vec::new();
@@ -184,6 +175,38 @@ impl<'a> Cavity<'a> {
             false => Ok(vec![0.0; self.centres.len()]),
         }
     }
+}
+
+/// Pairs of `parts` that see each other, given the part and the area in m² of every face, and `A F` of two faces. Views that are smaller than the errors of the view factors do not count.
+fn connected(parts: &[usize], areas: &[f64], exchange_area: impl Fn(usize, usize) -> f64) -> Vec<[usize; 2]> {
+    let mut of_part: BTreeMap<usize, f64> = BTreeMap::new();
+    parts.iter().zip(areas).for_each(|(&part, area)| *of_part.entry(part).or_default() += area);
+    if of_part.len() < 2 {
+        return Vec::new();
+    }
+    let names: Vec<usize> = of_part.keys().copied().collect();
+    let numbers: BTreeMap<usize, usize> = names.iter().enumerate().map(|(i, &part)| (part, i)).collect();
+    let numbered: Vec<usize> = parts.iter().map(|part| numbers[part]).collect();
+    // Largest share of a face that arrives at another part, and `A F` in m² of both parts.
+    let mut views: BTreeMap<[usize; 2], [f64; 2]> = BTreeMap::new();
+    let mut of_face = vec![0.0; names.len()];
+    for (face, &part) in parts.iter().enumerate() {
+        of_face.fill(0.0);
+        for (other, &number) in numbered.iter().enumerate() {
+            of_face[number] += exchange_area(face, other);
+        }
+        for (&other, &view) in
+            names.iter().zip(&of_face).filter(|(other, view)| **other != part && **view > 0.0)
+        {
+            let [largest, sum] = views.entry([part, other]).or_default();
+            *largest = largest.max(view / areas[face]);
+            *sum += view;
+        }
+    }
+    let is_seen = |([part, other], [largest, sum]): &([usize; 2], [f64; 2])| {
+        *largest > LARGEST_OPENING || *sum > SMALLEST_VIEW * of_part[part].min(of_part[other])
+    };
+    views.into_iter().filter(is_seen).map(|(pair, _)| pair).collect()
 }
 
 /// Checks the part of the radiation of every face that reaches no surface. Negative values are errors of the view factors in every enclosure.
@@ -344,6 +367,29 @@ impl<'a> System<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two faces of part 7 with 1 m² each, and one each of the parts 3 and 5 with 4 and 0.1 m².
+    #[test]
+    fn parts_that_see_each_other() {
+        let pairs = |views: &[([usize; 2], f64)]| {
+            let view = |face, other| {
+                let found =
+                    views.iter().find(|(faces, _)| *faces == [face, other] || *faces == [other, face]);
+                found.map_or(0.0, |(_, view)| *view)
+            };
+            let mut pairs = connected(&[7, 7, 3, 5], &[1.0, 1.0, 4.0, 0.1], view);
+            pairs.iter_mut().for_each(|pair| pair.sort_unstable());
+            pairs.sort_unstable();
+            pairs.dedup();
+            pairs
+        };
+        // Only within a part, or as little as an error of the view factors.
+        assert!(pairs(&[([0, 1], 0.5), ([0, 2], 1e-7), ([1, 2], 1.9e-3)]).is_empty());
+        // Together more than 0.1 % of the smaller part, although no face sees much.
+        assert_eq!(pairs(&[([0, 2], 1.1e-3), ([1, 2], 1e-3)]), [[3, 7]]);
+        // The small part sends 1 %, and what it is for the large one does not matter.
+        assert_eq!(pairs(&[([2, 3], 1e-3)]), [[3, 5]]);
+    }
 
     #[test]
     fn sums_of_view_factors() {

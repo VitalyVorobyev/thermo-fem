@@ -51,7 +51,7 @@ struct Iterate<'l> {
 struct Begin<'l> {
     case: Case<'l>,
     temperature: Vec<f64>,
-    /// For a uniform start, a second one that is used if radiation hardly holds the temperature at the first one.
+    /// For a uniform start, a second one that is used if radiation hardly holds the temperature at the first one, or no step from there reduces the residual.
     warmer: Option<Vec<f64>>,
 }
 
@@ -213,7 +213,7 @@ impl System<'_> {
                 Err(error) if is_hardly_held(&error) && self.radiates() => {
                     let Some(warmer) = warmer.take() else { return Err(error.into()) };
                     iterate = self.centred(given, warmer)?;
-                    is_uniform = true;
+                    (is_uniform, last_change) = (true, 1.0);
                     corrections.clear();
                     continue;
                 }
@@ -256,6 +256,12 @@ impl System<'_> {
                 match self.damped_length(&equations, factorization.as_ref(), temperature, steps)? {
                     Some(step) => step,
                     None => {
+                        if let Some(warmer) = warmer.take() {
+                            iterate = self.centred(given, warmer)?;
+                            (is_uniform, last_change) = (true, 1.0);
+                            corrections.clear();
+                            continue;
+                        }
                         let correction =
                             direction.iter().fold(0.0, |largest: f64, step| largest.max(step.abs()));
                         return Err(ThermalError::NoConvergence {

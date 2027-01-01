@@ -248,6 +248,8 @@ fn outline(triangles: &[&Triangle]) -> Vec<[[f64; 3]; 2]> {
 /// Joins lines that continue or repeat each other, so that the mesh of a part does not matter for the number of pieces.
 fn joined(mut lines: Vec<[[f64; 3]; 2]>, tolerance: f64) -> Vec<[[f64; 3]; 2]> {
     let size = |[a, b]: &[[f64; 3]; 2]| length(minus(*b, *a));
+    // A line that only touches a corner has no direction and divides nothing.
+    lines.retain(|line| size(line) > tolerance);
     // The longest one gives the direction most accurately.
     lines.sort_by(|a, b| size(b).total_cmp(&size(a)));
     let mut all = Vec::new();
@@ -336,6 +338,15 @@ fn solid_angle(triangle: &Triangle, x: [f64; 3]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two faces can be exactly at the limit of contact in a single corner of their overlap.
+    #[test]
+    fn lines_without_length() {
+        let corner = [0.5, 0.5, 0.0];
+        let [start, end] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        assert!(joined(vec![[corner; 2]], 1e-10).is_empty());
+        assert_eq!(joined(vec![[corner; 2], [start, end], [corner; 2]], 1e-10), [[start, end]]);
+    }
 
     /// The number of pieces must follow the shape of a part that stands on a face, not its mesh.
     #[test]
