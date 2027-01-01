@@ -131,7 +131,7 @@ $(\mathbf x^T \delta \mathbf K \, \mathbf x + \mathbf x^T \mathbf r) / \mathbf x
 exceeds 1 %, or if an error of $2 \cdot 10^{-16}$ with the same sign in all entries could be all that holds the solution.
 
 It makes this estimate once per factorization, for arbitrary forces that move everything. The actual load could hide a part that nothing holds, if its forces are balanced or if other parts carry most of the load. In hinges, slender beams, nearly incompressible blocks and thin conducting films,
-the estimate was between 0.2 and 40 times the error of the direct solver. So accepted solutions can be wrong by a few per cent in the worst case.
+the estimate was between 0.2 and 40 times the error of the direct solver, not counting the rounding of the matrix itself. With that, an accepted solution was wrong by up to 4 % in the worst case: a well insulated cube that warms up by 1 K in a step of 600 years.
 
 Conjugate gradients have no pivots. Their coefficients form a tridiagonal matrix. In exact arithmetic, its smallest eigenvalue approaches from above the smallest one of the scaled matrix whose eigenvector the load contains. Rounding changes that part of the solution by a few $\varepsilon$ divided by the eigenvalue.
 Below $10^{-11}$, the solution is rejected. The direct solver accepts weaker supports, because its pivot is larger than the eigenvalue by up to about the number of nodes. In large models, its solutions can then be wrong by 0.1 % or more, too. A singular matrix whose load is balanced goes unnoticed by conjugate gradients, as the load does not contain the eigenvector; for heat conduction, the library checks beforehand that every part is held.

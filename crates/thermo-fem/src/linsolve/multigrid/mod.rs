@@ -47,7 +47,7 @@ const MARGINS: [f64; 2] = [1.5, 3.0];
 /// of flat elements can bend freely, and for [nearly incompressible](crate::elastic::Formulation::NearlyIncompressible) regions. Use [`SparseCholesky`](super::SparseCholesky) there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Multigrid {
-    /// Largest number of iterations for one load. The default is 1000.
+    /// Largest number of iterations for one load. The default is 1000. It also applies to the arbitrary load with which the first solution checks that the matrix holds every part, and which can need more iterations than the given one.
     pub max_iterations: usize,
 }
 

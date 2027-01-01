@@ -287,7 +287,10 @@ fn solve_checked(
     if solution.values.iter().all(|value| *value == 0.0) {
         return Ok(solution);
     }
-    held.get_or_init(|| check_held(factorization)).clone().map(|()| solution)
+    // Not with `get_or_init`, which must not be called again before it returns. That happens if loads are solved in parallel: while it waits for a part of the check, a thread can take another load. At worst, a few threads do the same check.
+    let result = held.get().cloned().unwrap_or_else(|| check_held(factorization));
+    let _ = held.set(result.clone());
+    result.map(|()| solution)
 }
 
 /// Checks that the matrix resists every motion, or change of the temperature, enough for a result that does not depend on rounding. Otherwise, a solution can have no correct digit although its backward error is small.
@@ -295,7 +298,7 @@ fn solve_checked(
 /// The load is an arbitrary one that moves everything. A real one can hide a part that nothing holds, if others carry most of the load or if its forces are balanced.
 ///
 /// Errors `δK` of the matrix and a residual `r` change a solution `x` along itself by about `(xᵀ δK x + xᵀ r) / xᵀ K x`. With independent errors, the terms of the sums add up like random numbers. Matrix entries are themselves sums, with
-/// relative errors of about `2 ε`. In hinges, slender beams, nearly incompressible blocks and thin conducting films, this estimate was between 0.2 and 40 times the error of the direct solver, so the error can be a few per cent.
+/// relative errors of about `2 ε`. In hinges, slender beams, nearly incompressible blocks and thin conducting films, this estimate was between 0.2 and 40 times the error of the direct solver, not counting the rounding of the matrix itself. With that, errors were up to 4 % where the estimate was 0.3 to 0.5 %.
 ///
 /// In regular meshes, errors can also have the same sign everywhere. So a matrix is rejected, too, if an error of `ε` in every entry could be all that holds the solution.
 fn check_held(factorization: &dyn Factorization) -> Result<(), SolveError> {
@@ -360,6 +363,8 @@ fn accept(matrix: &SymmetricMatrix, load: &[f64], values: Vec<f64>) -> Result<So
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -390,5 +395,39 @@ mod tests {
         for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
             assert!(matches!(result(x), Err(SolveError::Inaccurate { .. })), "{x}");
         }
+    }
+
+    /// Loads can be solved in parallel. A thread that waits for a part of the check then takes another load, and so gets to the same check again.
+    #[test]
+    fn a_check_can_start_within_another_one() {
+        struct Nested {
+            matrix: SymmetricMatrix,
+            held: OnceLock<Result<(), SolveError>>,
+            solutions: AtomicUsize,
+        }
+        impl Factorization for Nested {
+            fn matrix(&self) -> &SymmetricMatrix {
+                &self.matrix
+            }
+            fn solve(&self, load: &[f64]) -> Result<Solution, SolveError> {
+                solve_checked(self, &self.held, load)
+            }
+            fn solve_correction(&self, load: &[f64]) -> Result<Solution, SolveError> {
+                // The second solution is the one of the check.
+                if self.solutions.fetch_add(1, Ordering::Relaxed) == 1 {
+                    self.solve(&[3.0])?;
+                }
+                solve_scaled(&self.matrix, load, |load| Ok((vec![load[0] / 2.0], 0)))
+            }
+        }
+        let mut matrix = SymmetricMatrix::with_pattern(1, [&[0][..]]);
+        matrix.add(&[[0]], |_| Ok::<_, SolveError>([[2.0]])).expect("valid");
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let nested = Nested { matrix, held: OnceLock::new(), solutions: AtomicUsize::new(0) };
+            send.send(nested.solve(&[4.0]).map(|solution| solution.values))
+        });
+        let found = receive.recv_timeout(std::time::Duration::from_secs(10)).expect("no deadlock");
+        assert_eq!(found, Ok(vec![2.0]));
     }
 }
