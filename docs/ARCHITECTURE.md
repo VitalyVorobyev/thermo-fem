@@ -52,7 +52,7 @@ because optical post-processing needs it (`book/src/optics.md`). Zernike fits an
 output time, listed in a PVD file, if transient), a `report.json`, and optionally `nodal.csv`. The VTU also holds mesh tags (`node`, `element`) and the index of each element's `region`; its
 arrays are inline base64, because the raw appended form is not valid XML and `meshio` fails to read it without compression. `nodal.csv` has the
 columns of the reference data (`docs/VERIFICATION.md`), then `case` and `region`; `region` is set only where a node has two values at an
-interface. These formats may still change before release 0.1.
+interface. These formats may still change in 0.x releases.
 
 **Linear response.** `thermo-vision` uses the library to reduce an assembly to the motion of mounting faces and the
 temperature of a few points per unit load. It needs the load cases above, the integral of each shape function over a named
@@ -141,3 +141,13 @@ with `toml` for manifests and `serde_json` for reports, `thiserror` for error ty
 
 The `.msh` reader is our own: `mshio` ignores physical group names, which are the only link between mesh and problem, and gives
 no line numbers.
+
+## Releases
+
+Pushing a tag `v<version>` publishes `thermo-fem` and `thermo-fem-io` to crates.io (`.github/workflows/release.yml`), which cannot be undone. Only the owner decides on that.
+
+1. In a PR, raise `version` in the root `Cargo.toml` at `[workspace.package]`, and for `thermo-fem` and `thermo-fem-io` at `[workspace.dependencies]`. Run `just package`.
+2. After the merge, wait for CI on `main`, then tag that commit and push the tag. The job fails if the tag differs from the version or if CI has not passed for the commit.
+
+There is no stored token: crates.io trusts this repository, workflow file and the environment `release`. It accepts only packages that exist already, so the first version of a new one is published by hand, and its name
+then added to the workflow. `thermo-fem-cli` is not published.
