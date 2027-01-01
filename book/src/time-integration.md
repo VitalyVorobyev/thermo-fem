@@ -51,6 +51,27 @@ continues until only rounding is left, so that the heat balance below holds as w
 The overshoot of TR-BDF2 in [long steps](#long-steps-after-a-sudden-change) is worse with radiation: a body at 3000 K in surroundings of 4 K would get a negative absolute temperature, which is reported as an error. Automatic steps are
 short enough while it cools quickly, and a step whose result is below 0 K by no more than ten times the tolerance is repeated with a shorter one. Backward Euler has no overshoot.
 
+## Heat capacity that depends on temperature
+
+The heat capacity per volume of a region can be a table over temperature, linear in between. The heat in the body is then the integral of the enthalpy $H(T) = \int c \,dT$, and every stage solves
+
+$$ \int_\Omega N_i \left[ H(T) - H(T_n) \right] dV + d\,\Delta t\, \mathbf K(\mathbf T)\, \mathbf T = \text{known terms.} $$
+
+With $\mathbf C(\mathbf T)\, \Delta\mathbf T$ in place of the enthalpy, heat would be lost or gained wherever $c$ varies within a step. The same problem is known from water in soil, whose storage varies with the pressure: only the form with the difference of the stored quantity conserves it exactly {{#cite celia1990general}}.
+The integral of a table between two temperatures is calculated exactly at the same 4 or 14 points per element as for a constant $c$, so the [balance](#heat-over-time) of stored and supplied heat does not depend on the step size. In a test where all nodes leave a peak of 3000 times the usual heat capacity in a single step, it holds within 10⁻¹³.
+
+Each stage takes [Newton's method with GMRES](heat-conduction.md#conductivity-that-depends-on-temperature), as for a variable conductivity. The factorization of an earlier step serves as the preconditioner until it no longer leads to a solution.
+The iteration ends when the properties no longer change and GMRES has reduced the residual to 10⁻¹⁰ of the largest one of the stage, both after the preconditioner. The first condition alone is not enough: where $c$ and $k$ are constant over a range of temperatures, they do not notice a step of any length within it. If no part of a step helps with a new one either,
+automatic steps become shorter, and a calculation with given steps ends with an error.
+
+**Latent heat** is a peak of $c$ over the melting range, whose integral is the latent heat per volume. The front is then spread over the cells within this range. In a slab whose surface is 50 K above the melting temperature, with a peak that is 1 K wide and cells of 1/30 of the melted depth,
+the heat absorbed was 1.3 % above that of the similarity solution for a sharp front. No step can miss a peak, because the enthalpy contains it even if the step passes it.
+
+**The tables must cover every stage**, not only the end of a step. In long steps after a sudden change, the first stage of TR-BDF2 overshoots, and can leave a table although the solution does not. Shorter steps, automatic ones or backward Euler help.
+Next to a surface that suddenly gets hot or cold, temperatures can also [overshoot because of the mesh](#steps-can-also-be-too-small), whatever the steps. Within quadratic elements, whose shape functions are partly negative, this begins with the jump itself: a wall that jumped from 300 K to 400 K
+gave 287.6 K at an integration point, 12 % of the jump below the lowest temperature. So let tables reach beyond both ends of a jump by at least this share.
+Only a very small excess counts as inside, 0.025 % of the absolute temperature or 0.1 K at 400 K: with automatic steps, a body that approaches the temperature of its surroundings passes it by a small part of the tolerance.
+
 ## Heat over time
 
 The last stage writes a step as $\mathbf C (\mathbf T_{n+1} - \mathbf T_n) = \Delta t\, (w\, \mathbf r_n + w\, \mathbf r_\gamma + d\, \mathbf r_{n+1})$. The same weights applied to the
@@ -58,10 +79,10 @@ heat flows through surfaces and from sources therefore give heat amounts that ma
 the equation does not hold by itself; the difference between its two sides is the heat supplied there.
 
 If a prescribed temperature jumps, its nodes take the new value at once and the others keep theirs. The heat for this is
-$\sum_a \Delta T_a \int \rho c_p N_a\, dV$ over the nodes $a$ that jump. It belongs to the finite size of the elements and vanishes as the mesh is refined.
+$\sum_a \Delta T_a \int \bar c\, N_a\, dV$ over the nodes $a$ that jump, where $\bar c = \Delta H / \Delta T$ is the mean heat capacity per volume between the two temperatures at a point. It belongs to the finite size of the elements and vanishes as the mesh is refined.
 
 The heat stored is computed from the temperatures alone. Its difference from the heat that entered shows how much rounding has changed the solution. To
-keep this small, the calculation uses temperatures relative to the mean initial temperature, weighted with the heat capacity: with radiation, this reference follows the temperature. With absolute values, rounding errors of $\mathbf K \mathbf T$ would act
+keep this small, the calculation uses temperatures relative to the mean initial temperature, weighted with the heat capacity: with radiation or tables, this reference follows the temperature. With absolute values, rounding errors of $\mathbf K \mathbf T$ would act
 as heat sources in thin layers with large conductance. In an insulated copper bar with layers of 0.5 µm that warms by 10 K in 1000 steps of one day, the remaining
 error is 2·10⁻⁵ of the warming with TR-BDF2 and 7·10⁻⁴ with backward Euler, and the difference shows the same values.
 A thin part behind a joint with zero conductance warms on its own. Its error is then small compared with the heat in the whole body, so the difference
@@ -90,6 +111,14 @@ otherwise the step is repeated with a smaller size.
 For one mode, $\dot T = -\lambda T$, the estimate starts as $\tfrac{\gamma (1 - \gamma)}{6}\, (\lambda \Delta t)^3\, T \approx 0.04\, (\lambda \Delta t)^3\, T$, like the true error of the step, and is never below it for longer
 steps. The errors of all steps add up, though. They number about $\varepsilon^{-1/3}$ for a tolerance $\varepsilon$, so the error of the result follows $\varepsilon^{2/3}$: a tolerance smaller by a
 factor of 1000 needs 10 times as many steps and reduces the error 100 times. The way to judge a result is to repeat it with a smaller tolerance.
+
+**Within a peak of the heat capacity**, a large error of the heat is a small one of the temperature. It stays in the body, though, and when the body leaves the peak, its temperature is wrong by the error of the heat divided by the lower $c$ there.
+For the latent heat of water over 1 K, this is 300 times as much. So for each element, $\int c\, |E|\, dV / \int c_0\, dV$ must stay below the tolerance as well, where $c_0$ is the heat capacity without its peaks: wherever $c$ has lower values on both sides, the larger of the
+two lowest ones. This is our own addition. In a test with a source that varies in time, a body that melts on the way then ends with the same error as one with constant $c$, 0.06 K for a tolerance of 0.1 K. Without it, the error was 1.7 K.
+Where a front moves through a body, this takes more steps without a visible gain: 1.4 to 1.8 times as many for a peak that is 1 K wide, and 2 to 3 times for narrower ones. So do not make a peak much narrower than the result needs.
+Low values count wherever they are in the table, also at temperatures that do not occur, so leave out parts of a table that are far from the problem.
+
+If $c$ falls for good, as in metals that cool to a few kelvin, the same happens to an error more slowly. It grows by the ratio of the heat capacities, and the tolerance does not contain this: with a 50-fold fall and a tolerance of 0.1 K, the error reached 4 K.
 
 With a direct solver each new step size costs a factorization. Steps are therefore the length of their interval divided by a power of two, and start at multiples of
 themselves. The ends of intervals, where loads may jump and results are needed, are then met exactly, and matrices can be used again. The aim is half the tolerance, which

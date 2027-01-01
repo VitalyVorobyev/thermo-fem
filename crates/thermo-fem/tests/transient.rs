@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use thermo_fem::assembly::SymmetricMatrix;
 use thermo_fem::linsolve::{Analysis, Factorization, LinearSolver, SolveError, SparseCholesky, Structure};
-use thermo_fem::material::Conductivity;
+use thermo_fem::material::{Conductivity, HeatCapacity, MaterialError};
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem::thermal::{
     ConductionModel, HeatBalance, Interval, SteadyConduction, ThermalError, ThermalLoads, TimeMethod,
@@ -26,6 +26,14 @@ const METHODS: [TimeMethod; 2] = [TimeMethod::TrBdf2, TimeMethod::BackwardEuler]
 type Pairs = &'static [(f64, f64)];
 /// Function of the time in s.
 type History<'a> = &'a dyn Fn(f64) -> f64;
+
+/// Heat capacities in J/(m³ K) that do not depend on the temperature.
+fn constant(values: &BTreeMap<String, f64>) -> BTreeMap<String, HeatCapacity> {
+    values
+        .iter()
+        .map(|(name, &value)| (name.clone(), HeatCapacity::constant(value).expect("positive")))
+        .collect()
+}
 
 #[track_caller]
 fn assert_close(found: f64, expected: f64, scale: f64, case: &str) {
@@ -201,7 +209,8 @@ fn one_free_node() -> (ConductionModel, BTreeMap<String, f64>) {
 fn one_step_by_hand() {
     let mesh = one_element();
     let (model, capacities) = one_free_node();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let bottom = |[x, y, _]: [f64; 3]| 300.0 + 10.0 * x + 20.0 * y;
     let loads = ThermalLoads {
         surroundings: BTreeMap::new(),
@@ -264,7 +273,8 @@ fn one_step_by_hand() {
 fn loads_that_depend_on_time() {
     let mesh = one_element();
     let (model, capacities) = one_free_node();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
 
     let rise = |t: f64| if t <= 1.0 { 6.0 * t * t } else { 15.0 + 10.0 * (t - 1.0) };
     let bottom =
@@ -345,8 +355,8 @@ fn insulated_body_warms_by_its_sources() {
     let mesh = two_elements();
     let model = model([("lower", 2.0), ("upper", 8.0)], [], []);
     let capacities = named([("lower", 100.0), ("upper", 400.0)]);
-    let problem =
-        TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("no support needed");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("no support needed");
     let lower = |_: [f64; 3], t: f64| 100.0 * t * t;
     let upper = |_: [f64; 3], t: f64| 400.0 * t * t;
     let loads = ThermalLoads {
@@ -398,7 +408,8 @@ fn uniform_body_with_tables() {
     let mesh = Mesh::new(data).expect("valid mesh");
     let model = model([("body", 7.0)], [("skin", 0.5 / 3.0_f64.sqrt())], []);
     let capacities = named([("body", 3.0)]);
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let ambient: Pairs = &[(1.0, 300.0), (3.0, 340.0), (4.0, 360.0), (4.0, 310.0), (6.0, 330.0)];
     let loads = ThermalLoads {
         ambient: named([("skin", Value::Table(ambient))]),
@@ -465,7 +476,8 @@ fn prescribed_temperature_follows_its_table() {
     let mesh = two_elements();
     let model = model([("lower", 2.0), ("upper", 8.0)], [], ["all"]);
     let capacities = named([("lower", 100.0), ("upper", 400.0)]);
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let table: Pairs = &[(0.0, 310.0), (2.0, 330.0), (2.0, 300.0), (3.0, 320.0)];
     let loads = ThermalLoads { temperatures: named([("all", Value::Table(table))]), ..Default::default() };
     for method in METHODS {
@@ -534,7 +546,8 @@ fn assert_same(found: &[TransientTemperature], expected: &[TransientTemperature]
 fn intervals_and_load_cases_are_independent() {
     let mesh = two_elements();
     let (model, capacities) = valid_model();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let initial = |x: [f64; 3]| 295.0 + 10.0 * x[2];
     let solve = |loads: &ThermalLoads<'_>, intervals: &[Interval], method| {
         integrate(&problem, Value::Function(&initial), loads, intervals, method).expect("valid loads")
@@ -608,7 +621,8 @@ fn each_step_size_is_factorized_once() {
     let (model, capacities) = valid_model();
     for method in METHODS {
         let solver = Counting::default();
-        let problem = TransientConduction::new(&mesh, &model, &capacities, &solver).expect("valid model");
+        let problem =
+            TransientConduction::new(&mesh, &model, &constant(&capacities), &solver).expect("valid model");
         let intervals = [interval(8.0, 4), interval(12.0, 4), interval(16.0, 2)];
         let found = integrate(&problem, Value::Uniform(300.0), &valid_loads(), &intervals, method)
             .expect("valid loads");
@@ -619,7 +633,7 @@ fn each_step_size_is_factorized_once() {
 }
 
 fn model_error(mesh: &Mesh, model: &ConductionModel, capacities: &BTreeMap<String, f64>) -> ThermalError {
-    match TransientConduction::new(mesh, model, capacities, &SparseCholesky) {
+    match TransientConduction::new(mesh, model, &constant(capacities), &SparseCholesky) {
         Ok(_) => panic!("accepted {model:?} with the capacities {capacities:?}"),
         Err(error) => error,
     }
@@ -633,9 +647,7 @@ fn heat_capacities_are_checked() {
     missing.remove("upper");
     assert_eq!(model_error(&mesh, &model, &missing), ThermalError::Capacity("upper".into()));
     for bad in [0.0, -400.0, f64::NAN, f64::INFINITY] {
-        let mut capacities = capacities.clone();
-        capacities.insert("upper".into(), bad);
-        assert_eq!(model_error(&mesh, &model, &capacities), ThermalError::Capacity("upper".into()), "{bad}");
+        assert!(matches!(HeatCapacity::constant(bad), Err(MaterialError::NotPositive { .. })), "{bad}");
     }
     let mut unknown = capacities.clone();
     unknown.insert("nowhere".into(), 100.0);
@@ -657,7 +669,8 @@ fn names_are_checked() {
     let error = model_error(&mesh, &model, &capacities);
     assert!(matches!(&error, ThermalError::UnknownName { name, .. } if name == "nowhere"), "{error:?}");
 
-    let problem = TransientConduction::new(&mesh, &valid, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &valid, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let solve = |loads: &ThermalLoads<'_>| {
         integrate(&problem, Value::Uniform(300.0), loads, &[interval(4.0, 2)], TimeMethod::TrBdf2)
     };
@@ -686,7 +699,8 @@ fn names_are_checked() {
 fn intervals_are_checked() {
     let mesh = two_elements();
     let (model, capacities) = valid_model();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let error = |intervals: &[Interval]| match integrate(
         &problem,
         Value::Uniform(300.0),
@@ -726,7 +740,8 @@ fn with_value(
 ) -> Result<Vec<TransientTemperature>, ThermalError> {
     let mesh = two_elements();
     let (model, capacities) = valid_model();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let mut loads = valid_loads();
     quantity(&mut loads).insert(name.into(), value);
     let intervals = [interval(2.0, 2), interval(4.0, 2)];
@@ -753,7 +768,8 @@ fn tables_are_checked() {
     }
     let mesh = two_elements();
     let (model, capacities) = valid_model();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     for table in bad {
         let mut outputs = 0;
         let intervals = [interval(1.0, 1)];
@@ -815,7 +831,8 @@ fn values_are_checked_at_all_times() {
 
     let mesh = two_elements();
     let (model, capacities) = valid_model();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     for bad in [f64::NAN, f64::INFINITY, 0.0, -20.0] {
         let result =
             integrate(&problem, Value::Uniform(bad), &valid_loads(), &[interval(4.0, 2)], TimeMethod::TrBdf2);
@@ -859,9 +876,13 @@ fn insulated(source: Value<'_>, initial: Value<'_>, intervals: &[Interval]) -> V
     let region = mesh.regions()[0].name().to_owned();
     let mut model = ConductionModel::default();
     model.conductivities.insert(region.clone(), Conductivity::isotropic(1.0).expect("positive"));
-    let problem =
-        TransientConduction::new(&mesh, &model, &BTreeMap::from([(region.clone(), 1.0)]), &SparseCholesky)
-            .expect("valid model");
+    let problem = TransientConduction::new(
+        &mesh,
+        &model,
+        &constant(&BTreeMap::from([(region.clone(), 1.0)])),
+        &SparseCholesky,
+    )
+    .expect("valid model");
     let mut loads = ThermalLoads::default();
     loads.sources.insert(region, source);
     integrate(&problem, initial, &loads, intervals, TimeMethod::TrBdf2).expect("valid loads")
@@ -896,7 +917,8 @@ fn step_sizes_that_differ_by_rounding_share_a_factorization() {
     let mesh = two_elements();
     let (model, capacities) = valid_model();
     let solver = Counting::default();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &solver).expect("valid model");
+    let problem =
+        TransientConduction::new(&mesh, &model, &constant(&capacities), &solver).expect("valid model");
     let intervals = [interval(0.1, 1), interval(0.3, 2)];
     assert_ne!((0.3 - 0.1) / 2.0, 0.1, "the sizes differ by rounding");
     integrate(&problem, Value::Uniform(290.0), &valid_loads(), &intervals, TimeMethod::TrBdf2)
@@ -910,7 +932,8 @@ fn functions_may_convert_the_time_before_they_compare_it() {
     let mesh = one_element();
     let (mut model, capacities) = one_free_node();
     model.film_coefficients.clear();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let name = model.prescribed.first().expect("a prescribed surface").as_str();
     let face = mesh.surface(name).expect("a surface").facets()[0].face;
     let node = mesh.face_nodes(face).next().expect("a prescribed node");
@@ -984,7 +1007,8 @@ fn step_sizes_that_differ_by_more_than_rounding_do_not_share_a_factorization() {
     let mesh = two_elements();
     let (model, capacities) = valid_model();
     let solver = Counting::default();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &solver).expect("valid model");
+    let problem =
+        TransientConduction::new(&mesh, &model, &constant(&capacities), &solver).expect("valid model");
     let intervals = [interval(1.0, 1), interval(2.000_001, 1)];
     integrate(&problem, Value::Uniform(290.0), &valid_loads(), &intervals, TimeMethod::TrBdf2)
         .expect("valid loads");
@@ -1017,7 +1041,8 @@ fn jumps_of_prescribed_functions_stay_valid() {
     let mesh = one_element();
     let (mut model, capacities) = one_free_node();
     model.film_coefficients.clear();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let name = model.prescribed.first().expect("a prescribed surface").as_str();
     let history = |_: [f64; 3], t: f64| if t <= 86400.0 { 300.0 } else { 700.0 };
     let table = [(86400.0, 300.0), (86400.0, 700.0)];
@@ -1055,8 +1080,8 @@ fn a_body_may_return_to_equilibrium_completely() {
     loads.sources.insert(region.clone(), Value::Table(&[(0.0, 200.0), (10.0, 200.0), (10.0, 0.0)]));
     for capacity in [3.0, 6.0, 24.0, 96.0, 100.0, 384.0] {
         let capacities = BTreeMap::from([(region.clone(), capacity)]);
-        let problem =
-            TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+        let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+            .expect("valid model");
         for (method, step) in METHODS.into_iter().flat_map(|m| [1e2, 1e3, 1e4].map(|step| (m, step))) {
             let intervals = [interval(10.0, 1), interval(10.0 + 500.0 * step, 500)];
             let outputs = integrate(&problem, Value::Uniform(300.0), &loads, &intervals, method)

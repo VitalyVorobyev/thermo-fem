@@ -258,7 +258,7 @@ fn transient_problems_have_tables_and_output_times() {
     assert_eq!(transient.output_times, [0.0, 5.0, 60.0]);
     assert_eq!(transient.tolerance, 0.01);
     // 2700 kg/m³ * 900 J/(kg K).
-    assert_eq!(transient.capacities["housing"], 2.43e6);
+    assert_eq!(transient.capacities["housing"].at(300.0), Some(2.43e6));
 
     let (_, case) = &problem.cases[0];
     let Course::Table(ambient) = &case.ambient["sink"] else { panic!("{case:?}") };

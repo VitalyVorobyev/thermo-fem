@@ -1,10 +1,13 @@
 //! Comparison with CalculiX on the same mesh, node by node.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 use thermo_fem::elastic::{ElasticLoads, ElasticModel, Elastostatics, Support, VectorValue};
 use thermo_fem::linsolve::SparseCholesky;
-use thermo_fem::material::{Conductivity, Elasticity, EngineeringConstants, Expansion, Orientation};
+use thermo_fem::material::{
+    Conductivity, Elasticity, EngineeringConstants, Expansion, HeatCapacity, Orientation,
+};
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem::thermal::{
     ConductionModel, Interval, SteadyConduction, SteadyTemperature, ThermalLoads, TimeMethod,
@@ -12,6 +15,14 @@ use thermo_fem::thermal::{
 };
 use thermo_fem_io::read_msh;
 use validation::{read_nodal, reference_path};
+
+/// Heat capacities in J/(m³ K) that do not depend on the temperature.
+fn constant(values: &BTreeMap<String, f64>) -> BTreeMap<String, HeatCapacity> {
+    values
+        .iter()
+        .map(|(name, &value)| (name.clone(), HeatCapacity::constant(value).expect("positive")))
+        .collect()
+}
 
 fn range(values: &[f64]) -> f64 {
     values.iter().fold(f64::MIN, |a, &b| a.max(b)) - values.iter().fold(f64::MAX, |a, &b| a.min(b))
@@ -147,7 +158,8 @@ fn warmup_assembly() {
         sources: [("module".into(), Value::Table(&[(600.0, 1e7), (600.0, 3e6)]))].into(),
         ..Default::default()
     };
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     // States at the output times, with the same number of steps before each.
     let integrate = &|steps: usize| {
         let intervals = ENDS.map(|end| Interval { end, steps });
@@ -232,7 +244,8 @@ fn orbiting_module(steps: [usize; 5]) -> [f64; 5] {
         sources: [("module".into(), Value::Uniform(1.5e6))].into(),
         ..Default::default()
     };
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let intervals: Vec<_> = ENDS.into_iter().zip(steps).map(|(end, steps)| Interval { end, steps }).collect();
     let mut states = Vec::new();
     problem

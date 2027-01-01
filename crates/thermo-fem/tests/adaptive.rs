@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use thermo_fem::assembly::SymmetricMatrix;
 use thermo_fem::linsolve::{Analysis, Factorization, LinearSolver, SolveError, SparseCholesky, Structure};
-use thermo_fem::material::Conductivity;
+use thermo_fem::material::{Conductivity, HeatCapacity};
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem::thermal::{
     ConductionModel, HeatBalance, Interval, StepStatistics, ThermalError, ThermalLoads, TimeMethod,
@@ -29,6 +29,14 @@ const DOUBLINGS: usize = 20;
 
 /// Far more steps than any case here needs, so that a faulty step size ends in a message and not in a long wait.
 const MANY: usize = 20_000;
+
+/// Heat capacities in J/(m³ K) that do not depend on the temperature.
+fn heat_capacities(values: &BTreeMap<String, f64>) -> BTreeMap<String, HeatCapacity> {
+    values
+        .iter()
+        .map(|(name, &value)| (name.clone(), HeatCapacity::constant(value).expect("positive")))
+        .collect()
+}
 
 /// Keeps an output, unless there are too many.
 fn collect(outputs: &mut Vec<TransientTemperature>, output: &TransientTemperature) {
@@ -322,7 +330,8 @@ fn assert_efficient(run: &Run, fewest: usize, case: &str) {
 fn each_step_keeps_its_error_within_the_tolerance() {
     let mesh = one_element();
     let (model, capacities) = one_free_node();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &SparseCholesky)
+        .expect("valid model");
     let ends = [5.0, 25.0];
     let surroundings = [340.0, 400.0];
     let table: Pairs = &[(5.0, 340.0), (5.0, 400.0)];
@@ -397,7 +406,8 @@ fn estimates_include_loads_that_depend_on_time() {
     const AMBIENT: f64 = 320.0;
     let mesh = one_element();
     let (model, capacities) = one_free_node();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &SparseCholesky)
+        .expect("valid model");
     let exact = |t: f64| 330.0 + 20.0 * (1.3 * t).sin();
     let held = |t: f64| 310.0 + 8.0 * (0.7 * t).cos();
     let load = |t: f64| 2.0 * 26.0 * (1.3 * t).cos() - 3.0 * 5.6 * (0.7 * t).sin() + 4.0 * exact(t);
@@ -447,8 +457,9 @@ fn insulated(
 ) -> Result<StepStatistics, ThermalError> {
     let mesh = one_element();
     let model = model([("body", 1.0)], [], []);
-    let problem = TransientConduction::new(&mesh, &model, &named([("body", 1.0)]), &SparseCholesky)
-        .expect("valid model");
+    let problem =
+        TransientConduction::new(&mesh, &model, &heat_capacities(&named([("body", 1.0)])), &SparseCholesky)
+            .expect("valid model");
     let loads = ThermalLoads { sources: named([("body", source)]), ..Default::default() };
     problem.solve_adaptive(Value::Uniform(300.0), &loads, ends, tolerance, |o| output(o))
 }
@@ -522,7 +533,8 @@ const LARGE_HEAT: f64 = 6e4;
 fn every_end_is_met_exactly() {
     let mesh = two_elements();
     let (model, capacities) = valid_model();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &SparseCholesky)
+        .expect("valid model");
     let ends = [0.1, 0.1 + 0.2, 1000.0 / 3.0, 333.4, 86400.1, 86400.101];
     for tolerance in [1.0, 1e-3] {
         let run = adapt(&problem, Value::Uniform(290.0), &valid_loads(), &ends, tolerance, LARGE_HEAT);
@@ -583,7 +595,8 @@ fn rejected_steps_leave_no_trace() {
     let mesh = two_elements();
     let (model, capacities) = valid_model();
     let solver = Counting::default();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &solver).expect("valid model");
+    let problem =
+        TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &solver).expect("valid model");
     let source = |_: [f64; 3], t: f64| 200.0 + pulse(t);
     let mut loads = valid_loads();
     loads.sources.insert("upper".into(), Value::History(&source));
@@ -652,7 +665,8 @@ fn a_long_decay_needs_few_factorizations() {
     let mesh = one_element();
     let (model, capacities) = one_free_node();
     let solver = Counting::default();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &solver).expect("valid model");
+    let problem =
+        TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &solver).expect("valid model");
     let loads = ThermalLoads {
         temperatures: named([("bottom", Value::Uniform(300.0))]),
         ambient: named([("front", Value::Uniform(400.0))]),
@@ -685,8 +699,8 @@ fn equilibrium_takes_few_steps() {
     for (case, model, loads) in
         [("supported", &supported, &constant), ("insulated", &insulated, &ThermalLoads::default())]
     {
-        let problem =
-            TransientConduction::new(&mesh, model, &capacities, &SparseCholesky).expect("valid model");
+        let problem = TransientConduction::new(&mesh, model, &heat_capacities(&capacities), &SparseCholesky)
+            .expect("valid model");
         for ends in [&[1e-3][..], &[10.0, 1e6]] {
             // The tolerance is still far above rounding errors.
             let run = adapt(&problem, Value::Uniform(300.0), loads, ends, 1e-6, LARGE_HEAT);
@@ -710,7 +724,8 @@ fn small_deviations_need_no_small_steps() {
     assert_close(decay(2e6)[1], 4.0 * SQRT_2 / 4.0 / (3.0 - 1.5 * SQRT_2), 1e-5, "limit of the estimate");
     let mesh = one_element();
     let (model, capacities) = one_free_node();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &SparseCholesky)
+        .expect("valid model");
     let loads = ThermalLoads {
         temperatures: named([("bottom", Value::Uniform(300.0))]),
         ambient: named([("front", Value::Uniform(300.03))]),
@@ -727,7 +742,8 @@ fn without_ends_only_time_zero_is_reported() {
     let mesh = two_elements();
     let (model, capacities) = valid_model();
     let solver = Counting::default();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &solver).expect("valid model");
+    let problem =
+        TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &solver).expect("valid model");
     let run = adapt(&problem, Value::Uniform(290.0), &valid_loads(), &[], 1e-2, LARGE_HEAT);
     let mut expected = Vec::new();
     let counted = solver.0.load(Ordering::Relaxed);
@@ -749,7 +765,8 @@ fn failure(
 ) -> (Result<StepStatistics, ThermalError>, usize) {
     let mesh = two_elements();
     let (model, capacities) = valid_model();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &SparseCholesky)
+        .expect("valid model");
     let mut outputs = 0;
     let result = problem.solve_adaptive(initial, loads, ends, tolerance, |o| {
         assert!(outputs < MANY, "still at {} s after {MANY} outputs", o.time);
@@ -970,7 +987,8 @@ fn hold_bottom(
 ) -> (Result<StepStatistics, ThermalError>, Vec<TransientTemperature>) {
     let mesh = one_element();
     let (model, capacities) = one_free_node();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &SparseCholesky)
+        .expect("valid model");
     let loads = ThermalLoads {
         temperatures: named([("bottom", Value::History(history))]),
         ambient: named([("front", Value::History(history))]),
@@ -1020,7 +1038,8 @@ fn a_short_pulse_in_a_table_is_not_skipped() {
 fn a_long_interval_does_not_blur_time_zero() {
     let mesh = one_element();
     let (model, capacities) = one_free_node();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &SparseCholesky)
+        .expect("valid model");
     let history = |_: [f64; 3], t: f64| 300.0 + 100.0 * (1.0 - (-t / 10.0).exp());
     let loads = ThermalLoads {
         temperatures: named([("bottom", Value::History(&history))]),
@@ -1041,7 +1060,8 @@ fn a_year_may_start_with_microseconds() {
     let mesh = one_element();
     let (model, _) = one_free_node();
     let capacities = named([("body", 0.012)]);
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &SparseCholesky)
+        .expect("valid model");
     let loads = ThermalLoads {
         temperatures: named([("bottom", Value::Uniform(300.0))]),
         ambient: named([("front", Value::Uniform(400.0))]),
@@ -1063,7 +1083,8 @@ fn a_year_may_start_with_microseconds() {
 fn short_intervals_do_not_shorten_long_ones() {
     let mesh = one_element();
     let (model, capacities) = one_free_node();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &SparseCholesky)
+        .expect("valid model");
     let loads = ThermalLoads {
         temperatures: named([("bottom", Value::Uniform(300.0))]),
         ambient: named([("front", Value::Uniform(400.0))]),
@@ -1163,7 +1184,8 @@ fn a_continuous_function_is_no_jump_in_the_shortest_steps() {
     let mesh = one_element();
     let (model, _) = one_free_node();
     let capacities = named([("body", 1.2e-5)]);
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &SparseCholesky)
+        .expect("valid model");
     let history = |_: [f64; 3], t: f64| 400.0 + 100.0 * (1.0 - (-t / 1e-3).exp());
     let loads = ThermalLoads {
         temperatures: named([("bottom", Value::History(&history))]),
@@ -1190,8 +1212,13 @@ fn rounded_jumps_of_prescribed_temperatures_stay_at_the_end() {
     // The rate 2·10¹³ 1/s needs steps as short as the time resolves.
     for capacity in [120.0, 1.2e-11] {
         let (model, _) = one_free_node();
-        let problem = TransientConduction::new(&mesh, &model, &named([("body", capacity)]), &SparseCholesky)
-            .expect("valid model");
+        let problem = TransientConduction::new(
+            &mesh,
+            &model,
+            &heat_capacities(&named([("body", capacity)])),
+            &SparseCholesky,
+        )
+        .expect("valid model");
         for times in [[0, 0], [0, 1], [1, 1], [0, 50], [50, 50], [40, 100], [-100, -40], [-30, 30]] {
             let [first, second] = times.map(after);
             let table = [(first, 300.0), (second, 400.0)];
@@ -1218,7 +1245,8 @@ fn rounded_jumps_of_prescribed_temperatures_stay_at_the_end() {
 fn rounded_jumps_stay_at_the_end_with_fixed_steps() {
     let mesh = one_element();
     let (model, capacities) = one_free_node();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &SparseCholesky)
+        .expect("valid model");
     let run = |times: [i32; 2]| {
         let [first, second] = times.map(after);
         let table = [(first, 300.0), (second, 400.0)];
@@ -1256,7 +1284,8 @@ fn a_function_that_jumps_just_after_the_start_is_an_error_for_short_steps() {
     let mesh = one_element();
     let (model, _) = one_free_node();
     let capacities = named([("body", 1.2e-5)]);
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &heat_capacities(&capacities), &SparseCholesky)
+        .expect("valid model");
     let history = |_: [f64; 3], t: f64| if t < 2e-5 { 300.0 } else { 400.0 };
     let loads = ThermalLoads {
         temperatures: named([("bottom", Value::History(&history))]),
@@ -1321,8 +1350,9 @@ fn an_error_of_the_output_function_ends_the_integration() {
     }
     let mesh = one_element();
     let model = model([("body", 1.0)], [], []);
-    let problem = TransientConduction::new(&mesh, &model, &named([("body", 1.0)]), &SparseCholesky)
-        .expect("valid model");
+    let problem =
+        TransientConduction::new(&mesh, &model, &heat_capacities(&named([("body", 1.0)])), &SparseCholesky)
+            .expect("valid model");
     let loads = ThermalLoads { sources: named([("body", Value::Uniform(1.0))]), ..Default::default() };
     let run = |tolerance: f64, last: f64| {
         let mut times = Vec::new();

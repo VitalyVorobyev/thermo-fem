@@ -86,7 +86,7 @@ correct one. So the elements must resolve the temperature range of a steep chang
 discrete one, with the same orders of convergence as for constant conductivity, and the quadrature rules of the [constant case](elements.md#quadrature) suffice {{#cite abdulle2012priori}}. On coarse meshes, several discrete solutions
 can exist {{#cite andre1996uniqueness}}. For tables, whose slope jumps, these results on the discrete solution do not hold as they stand. In our tests with a fine enough mesh, the error still falls with the expected order.
 
-The table must cover every temperature in the region. While the iteration is on its way, it may leave the table, and the value at its end is used. If the solution is outside, this is an error: a conductivity that is
+The table must cover every temperature in the region. While the iteration is on its way, it may leave the table, and the value at its end is used. If the solution is outside, also at a [stage](time-integration.md) within a time step, this is an error: a conductivity that is
 continued without notice would look like a result.
 
 The [linear response](#linear-response) uses the same exact derivative.

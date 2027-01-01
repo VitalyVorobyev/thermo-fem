@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::{
-    Case, Derivative, HeatBalance, Instant, STEFAN_BOLTZMANN, SteadyTemperature, System, TemperatureChange,
-    ThermalError, ThermalLoads, face_array, integrate_surface,
+    Before, Case, Derivative, HeatBalance, Instant, STEFAN_BOLTZMANN, SteadyTemperature, System,
+    TemperatureChange, ThermalError, ThermalLoads, face_array, integrate_surface,
 };
 use crate::assembly::SymmetricMatrix;
 use crate::element::quadrature::TRI_7;
@@ -29,10 +29,10 @@ const FIRST_STAGE: f64 = 0.25;
 const SMALLEST_STAGE: f64 = 1e-3;
 
 /// Relative change after which the next one would be about its square, below the precision of the numbers.
-const CONVERGED_CHANGE: f64 = 1e-8;
+pub(super) const CONVERGED_CHANGE: f64 = 1e-8;
 
 /// Relative change below which a step is not checked, because rounding could decide the check.
-const QUADRATIC_CHANGE: f64 = 1e-4;
+pub(super) const QUADRATIC_CHANGE: f64 = 1e-4;
 
 /// Ratio of two consecutive changes above which a factorization is replaced. A factorization costs as much as tens of solutions.
 const SLOW_RATIO: f64 = 0.1;
@@ -69,6 +69,8 @@ pub(super) struct Equations<'e, 'l> {
     pub matrix: &'e SymmetricMatrix,
     pub load: Cow<'e, [f64]>,
     pub weight: f64,
+    /// For a stage of a time step, the temperature since which heat has been stored where the heat capacity depends on the temperature. Elsewhere, `A` contains the capacity.
+    pub before: Option<Before<'e>>,
 }
 
 /// `temperature + factor * direction`.
@@ -93,7 +95,7 @@ fn slope(emissivity: f64, temperature: f64) -> f64 {
 }
 
 /// Whether the cause can be a matrix that is almost singular, because radiation hardly holds the temperature. A direct solver notices that directly. An iteration may also fail to converge.
-fn is_hardly_held(error: &SolveError) -> bool {
+pub(super) fn is_hardly_held(error: &SolveError) -> bool {
     matches!(
         error,
         SolveError::NotPositiveDefinite { .. }
@@ -367,7 +369,6 @@ impl System<'_> {
         self.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         temperature.iter_mut().for_each(|value| *value += case.reference);
         self.check_result(&temperature, 0.0, &heat)?;
-        self.check_tables(&temperature, 0.0)?;
         let largest = |values: &[f64]| free.iter().fold(0.0, |max: f64, &node| max.max(values[node].abs()));
         let backward_error = match largest(&net) {
             0.0 => 0.0,
@@ -383,7 +384,13 @@ impl System<'_> {
 
     /// Whether what the equations lack at the nodes is no more than rounding errors can cause: a sum of `n` products has an error of up to about `n ε` times the
     /// sum of their absolute values. Then the size of a step says nothing about the distance from the solution.
-    fn is_rounding(&self, matrix: &SymmetricMatrix, load: &[f64], temperature: &[f64], net: &[f64]) -> bool {
+    pub(super) fn is_rounding(
+        &self,
+        matrix: &SymmetricMatrix,
+        load: &[f64],
+        temperature: &[f64],
+        net: &[f64],
+    ) -> bool {
         self.elimination.free().iter().all(|&node| {
             let (count, size) =
                 matrix.row(node).fold((1.0, load[node].abs()), |(count, size), (column, value)| {
@@ -411,7 +418,14 @@ impl System<'_> {
     }
 
     fn steady_equations<'e, 'l>(&'e self, case: Case<'l>, load: &'e [f64]) -> Equations<'e, 'l> {
-        Equations { case, time: Instant::Steady, matrix: &self.matrix, load: load.into(), weight: 1.0 }
+        Equations {
+            case,
+            time: Instant::Steady,
+            matrix: &self.matrix,
+            load: load.into(),
+            weight: 1.0,
+            before: None,
+        }
     }
 
     /// Solves the equations of one stage of a time step from `temperature`, which has the prescribed values. Returns the number of
@@ -441,10 +455,7 @@ impl System<'_> {
         let mut is_second_attempt = false;
         let mut correction = 0.0;
         for _ in 0..MAX_ITERATIONS {
-            let shift = self.middle(temperature);
-            stage.case.reference += shift;
-            temperature.iter_mut().for_each(|value| *value -= shift);
-            stage.load.to_mut().iter_mut().zip(uniform).for_each(|(load, uniform)| *load -= shift * uniform);
+            self.recentre(stage, uniform, temperature);
 
             let net = self.net(stage, temperature)?;
             let is_new = factorization.is_none();
@@ -523,10 +534,23 @@ impl System<'_> {
         Err(ThermalError::NoConvergence { iterations: MAX_ITERATIONS, correction })
     }
 
+    /// Counts the temperatures of a stage from the middle of the present ones.
+    pub(super) fn recentre(&self, stage: &mut Equations<'_, '_>, uniform: &[f64], temperature: &mut [f64]) {
+        let shift = self.middle(temperature);
+        stage.case.reference += shift;
+        temperature.iter_mut().for_each(|value| *value -= shift);
+        stage.load.to_mut().iter_mut().zip(uniform).for_each(|(load, uniform)| *load -= shift * uniform);
+    }
+
     /// Uniform temperature relative to the reference of `case` at which radiation holds the temperature of every part about as strongly as at the
     /// solution. None is hotter than all surroundings and all of `temperature`, unless it has to emit heat supplied. In the second stage of a step of TR-BDF2,
     /// the heat flow at its start counts again, so the solution can be 2^(1/4) times as high.
-    fn warm_start(&self, case: Case<'_>, time: Instant, temperature: &[f64]) -> Result<f64, ThermalError> {
+    pub(super) fn warm_start(
+        &self,
+        case: Case<'_>,
+        time: Instant,
+        temperature: &[f64],
+    ) -> Result<f64, ThermalError> {
         let mut highest = temperature.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         for (name, value) in &case.loads.surroundings {
             integrate_surface(self.mesh, self.radiators[name].0, |point| {
@@ -556,12 +580,16 @@ impl System<'_> {
         equations: &Equations<'_, '_>,
         temperature: &[f64],
     ) -> Result<Vec<f64>, ThermalError> {
-        let Equations { case, time, matrix, load, weight } = equations;
+        let Equations { case, time, matrix, load, weight, before } = equations;
         let mut net = vec![0.0; load.len()];
         self.add_radiation(*case, *time, temperature, &mut net, &mut BTreeMap::new())?;
         let matrix = self.with_conduction(matrix, *weight, temperature, case.reference);
         for ((net, load), conducted) in net.iter_mut().zip(load.iter()).zip(matrix.multiply(temperature)) {
             *net = load - conducted + weight * *net;
+        }
+        if let Some(before) = before {
+            let stored = self.variable_stored(temperature, case.reference, *before);
+            net.iter_mut().zip(stored).for_each(|(net, stored)| *net -= stored);
         }
         Ok(net)
     }
@@ -590,15 +618,15 @@ impl System<'_> {
     }
 
     /// Largest change by a full step relative to the temperature, or to that of the surroundings if this is higher, over
-    /// all points of radiating surfaces, and largest relative change of a conductivity. Where there is neither, one step solves the equations.
-    fn relative_change(
+    /// all points of radiating surfaces, and largest relative change of a conductivity or heat capacity. Where there is neither, one step solves the equations.
+    pub(super) fn relative_change(
         &self,
         case: Case<'_>,
         time: Instant,
         temperature: &[f64],
         direction: &[f64],
     ) -> Result<f64, ThermalError> {
-        let mut largest = self.conductivity_change(temperature, direction, case.reference);
+        let mut largest = self.property_change(temperature, direction, case.reference);
         for (name, value) in &case.loads.surroundings {
             integrate_surface(self.mesh, self.radiators[name].0, |point| {
                 let at = point.position;

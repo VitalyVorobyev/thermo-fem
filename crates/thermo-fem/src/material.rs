@@ -25,6 +25,12 @@ pub struct Conductivity {
     tensors: Table<3, 3>,
 }
 
+/// Heat capacity per volume `ρ c` in J/(m³ K), which can depend on the temperature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeatCapacity {
+    values: Table<1, 1>,
+}
+
 /// Elasticity tensor in global coordinates, in Pa.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Elasticity {
@@ -181,6 +187,41 @@ impl Conductivity {
 
     pub(crate) fn tensors(&self) -> &Table<3, 3> {
         &self.tensors
+    }
+}
+
+impl HeatCapacity {
+    /// The same heat capacity at all temperatures.
+    ///
+    /// # Errors
+    /// If it is not positive and finite.
+    pub fn constant(value: f64) -> Result<Self, MaterialError> {
+        if value > 0.0 && value.is_finite() {
+            Ok(Self { values: Table::constant([[value]]) })
+        } else {
+            Err(MaterialError::NotPositive { property: "heat capacity", value })
+        }
+    }
+
+    /// Heat capacities in J/(m³ K) at ascending absolute temperatures in K, linear in between.
+    ///
+    /// The table must cover all temperatures that occur: a solution outside it is an error. To describe the latent heat of a phase change, give a peak whose integral is this heat.
+    ///
+    /// # Errors
+    /// If there are fewer than two temperatures, they do not ascend, or a heat capacity is not positive and finite.
+    pub fn table(points: impl IntoIterator<Item = (f64, f64)>) -> Result<Self, MaterialError> {
+        let point = |(temperature, value)| Ok((temperature, Self::constant(value)?.values));
+        let points = points.into_iter().map(point).collect::<Result<Vec<_>, MaterialError>>()?;
+        Ok(Self { values: Table::join(points)? })
+    }
+
+    /// Value at an absolute temperature in K, or nothing outside the table. Without a table, the temperature does not matter.
+    pub fn at(&self, temperature: f64) -> Option<f64> {
+        self.values.covers(temperature).then(|| self.values.at(temperature).0[0][0])
+    }
+
+    pub(crate) fn values(&self) -> &Table<1, 1> {
+        &self.values
     }
 }
 

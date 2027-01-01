@@ -17,11 +17,11 @@ use crate::element::quadrature::{QuadratureRule, TET_1, TET_4, TRI_7};
 use crate::element::{ReferenceElement, TET4_FACES, Tet4, Tet10, Tri3, Tri6, map_surface, map_volume};
 use crate::integrate::{self, Point, dot, face_array, length};
 use crate::linsolve::{Analysis, Factorization, LinearSolver, SolveError, Structure, Unknown};
-use crate::material::Conductivity;
+use crate::material::{Conductivity, HeatCapacity};
 use crate::mesh::{Elements, Face, Facet, LookupError, Mesh, Region, Surface};
 use crate::table::Table;
 use radiation::Equations;
-use variable::{Derivative, Variable};
+use variable::{Before, Derivative, Variable};
 
 /// Stefan-Boltzmann constant σ in W/(m² K⁴), exact in the SI since 2019 up to the digits given.
 pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
@@ -395,11 +395,6 @@ pub enum ThermalError {
         /// Temperatures given.
         found: usize,
     },
-    /// Transient problems need constant properties.
-    #[error(
-        "the conductivity of region `{0}` depends on the temperature, which transient problems do not support"
-    )]
-    TransientTable(String),
     /// The solution has a temperature for which a property is not known.
     #[error(
         "region `{region}` reaches {temperature} K, but the table of its {property} only covers {} K to {} K",
@@ -464,8 +459,8 @@ pub enum ThermalError {
         /// Name concerned.
         name: String,
     },
-    /// The heat capacity of a region is missing, or not positive and finite.
-    #[error("the heat capacity of region `{0}` must be given, positive and finite")]
+    /// The heat capacity of a region is missing.
+    #[error("the heat capacity of region `{0}` must be given")]
     Capacity(String),
     /// The intervals do not divide the time axis. Counted from 0.
     #[error("interval {0} must end clearly later than it starts and have at least one step")]
@@ -589,7 +584,7 @@ impl<'a> SteadyConduction<'a> {
         model: &ConductionModel,
         solver: &dyn LinearSolver,
     ) -> Result<Self, ThermalError> {
-        let system = System::new(mesh, model)?;
+        let system = System::new(mesh, model, None)?;
         check_connected(&system, &model.prescribed)?;
         let reduced = system.elimination.reduce_matrix(&system.matrix);
         let analysis = system.analyse(&reduced, solver)?;
@@ -682,8 +677,13 @@ impl<'a> SteadyConduction<'a> {
 
 impl<'a> System<'a> {
     /// Checks the model and assembles the matrix.
-    fn new(mesh: &'a Mesh, model: &ConductionModel) -> Result<Self, ThermalError> {
-        for name in model.conductivities.keys() {
+    fn new(
+        mesh: &'a Mesh,
+        model: &ConductionModel,
+        capacities: Option<&BTreeMap<String, HeatCapacity>>,
+    ) -> Result<Self, ThermalError> {
+        for name in model.conductivities.keys().chain(capacities.into_iter().flatten().map(|(name, _)| name))
+        {
             mesh.find_region(name)?;
         }
         let conductivity = |region: &Region| match model.conductivities.get(region.name()) {
@@ -691,6 +691,17 @@ impl<'a> System<'a> {
             None => Err(ThermalError::MissingConductivity(region.name().into())),
         };
         let conductivities = mesh.regions().iter().map(conductivity).collect::<Result<Vec<_>, _>>()?;
+
+        let capacity = |capacities: &BTreeMap<String, HeatCapacity>, region: &Region| {
+            let capacity = capacities.get(region.name()).map(|capacity| capacity.values().clone());
+            capacity.ok_or_else(|| ThermalError::Capacity(region.name().into()))
+        };
+        let capacities = match capacities {
+            Some(all) => {
+                mesh.regions().iter().map(|region| capacity(all, region)).collect::<Result<Vec<_>, _>>()?
+            }
+            None => Vec::new(),
+        };
 
         let mut films = BTreeMap::new();
         for (name, &value) in &model.film_coefficients {
@@ -750,7 +761,7 @@ impl<'a> System<'a> {
 
         let constant = |table: &Table<3, 3>| table.as_constant().unwrap_or_default();
         let (constant, variable): (Vec<_>, _) =
-            (conductivities.iter().map(constant).collect(), Variable::new(mesh, conductivities));
+            (conductivities.iter().map(constant).collect(), Variable::new(mesh, conductivities, capacities));
         let matrix = match mesh.elements() {
             Elements::Tet4(elements) => {
                 assemble::<Tet4, Tri3, 4, 3, 6>(mesh, elements, &TET_1, &constant, &films, &interfaces)
@@ -940,7 +951,7 @@ impl<'a> System<'a> {
         Ok(())
     }
 
-    /// Checks that all temperatures, given relative to `reference`, are above absolute zero, and that no number has overflowed.
+    /// Checks that all temperatures, given relative to `reference`, are above absolute zero and inside the tables of the properties, and that no number has overflowed.
     fn check_result(
         &self,
         temperature: &[f64],
@@ -956,7 +967,7 @@ impl<'a> System<'a> {
                 temperature: lowest + reference,
                 at: self.mesh.nodes()[node],
             }),
-            _ => Ok(()),
+            _ => self.check_tables(temperature, reference),
         }
     }
 

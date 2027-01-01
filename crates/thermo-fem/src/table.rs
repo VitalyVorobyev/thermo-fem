@@ -2,9 +2,9 @@
 
 use crate::material::MaterialError;
 
-/// Part of an absolute temperature by which a value may lie outside a table. Rounding leaves about 1e-15, for example where a prescribed temperature is the end
-/// of the table.
-const MARGIN: f64 = 1e-9;
+/// Part of an absolute temperature by which a value may lie outside a table, 0.1 K at 400 K. Calculated temperatures pass those of the surroundings by a small part of the
+/// tolerance, and a table may end there. A property that grows with the third power of the temperature, as some do at a few kelvin, changes by less than 0.1 % over this.
+const MARGIN: f64 = 2.5e-4;
 
 /// Property that is a matrix, constant or linear between given temperatures.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +56,29 @@ impl<const R: usize, const C: usize> Table<R, C> {
     pub(crate) fn covers(&self, temperature: f64) -> bool {
         let margin = MARGIN * temperature.abs();
         self.range().is_none_or(|[low, high]| temperature >= low - margin && temperature <= high + margin)
+    }
+
+    /// Integral from `start` to `start + difference`. Passing the difference keeps its digits if it is small.
+    pub(crate) fn integral(&self, start: f64, difference: f64) -> [[f64; C]; R] {
+        let end = start + difference;
+        let [low, high] = [start.min(end), start.max(end)];
+        let mut sum = [[0.0; C]; R];
+        let mut add = |length: f64, a: [[f64; C]; R], b: [[f64; C]; R]| {
+            for (sum, (a, b)) in
+                sum.as_flattened_mut().iter_mut().zip(a.as_flattened().iter().zip(b.as_flattened()))
+            {
+                *sum += 0.5 * length * (a + b);
+            }
+        };
+        // The values are linear between the temperatures of the table, so the trapezoidal rule is exact there.
+        let mut from = (low, self.at(low).0);
+        for &(temperature, value) in self.points.iter().filter(|(given, _)| *given > low && *given < high) {
+            add(difference.signum() * (temperature - from.0), from.1, value);
+            from = (temperature, value);
+        }
+        let last = if from.0 == low { difference } else { difference.signum() * (high - from.0) };
+        add(last, from.1, self.at(high).0);
+        sum
     }
 
     /// Value and its derivative. Beyond the ends, where an iteration can pass through, the value stays the same. At a given temperature, the derivative is that above it.
@@ -113,6 +136,17 @@ impl Table<3, 3> {
 }
 
 impl Table<1, 1> {
+    /// The same values, but where there are lower ones on both sides, the larger of the lowest ones on each side. A rise or fall stays as it is.
+    pub(crate) fn without_peaks(&self) -> Self {
+        let lowest = |points: &[(f64, [[f64; 1]; 1])]| {
+            points.iter().map(|&(_, [[value]])| value).fold(f64::INFINITY, f64::min)
+        };
+        let cut = |(i, &(temperature, _)): (usize, &(f64, _))| {
+            (temperature, [[lowest(&self.points[..=i]).max(lowest(&self.points[i..]))]])
+        };
+        Self { points: self.points.iter().enumerate().map(cut).collect() }
+    }
+
     /// The change `d` of the temperature for which `∫ k dT` from `start` to `start + d` is `k(start) step`. All values must be positive.
     pub(crate) fn advance(&self, start: f64, step: f64) -> f64 {
         let sign = step.signum();
@@ -142,6 +176,25 @@ impl Table<1, 1> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peaks_are_cut_to_the_higher_side() {
+        let table = |values: &[f64]| {
+            let points = values.iter().enumerate();
+            Table::join(points.map(|(i, &value)| (i as f64 + 1.0, Table::constant([[value]]))))
+                .expect("ascending")
+        };
+        for (given, expected) in [
+            (&[1.0, 9.0, 2.0][..], &[1.0, 2.0, 2.0][..]),
+            (&[3.0, 9.0, 5.0, 8.0, 1.0, 4.0], &[3.0, 3.0, 3.0, 3.0, 1.0, 4.0]),
+            (&[1.0, 2.0, 5.0], &[1.0, 2.0, 5.0]),
+            (&[5.0, 2.0, 1.0], &[5.0, 2.0, 1.0]),
+            (&[2.0, 1.0, 3.0], &[2.0, 1.0, 3.0]),
+        ] {
+            assert_eq!(table(given).without_peaks(), table(expected), "{given:?}");
+        }
+        assert_eq!(Table::constant([[3.0]]).without_peaks(), Table::constant([[3.0]]));
+    }
 
     /// Values 1 up to 10 K, then 1 to 5 at 12 K: the integral from 9 K is 1 at 10 K, `1 + x + x²` up to 12 K, where it is 7, and grows by 5 for each kelvin above.
     #[test]
