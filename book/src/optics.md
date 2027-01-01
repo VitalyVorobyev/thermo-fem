@@ -22,7 +22,7 @@ is usually fitted with Zernike polynomials or interpolated to a regular grid. Kn
   error {{#cite doyle2005optical}}. Always report the residual.
 
 Fits need area weights, because nodes are denser where the mesh is finer. The natural weight of a node is the integral of its
-shape function over the surface. On flat six-node triangles, this is zero for corners and a third of the area for mid-edge nodes.
+shape function over the surface. On flat six-node triangles with straight edges, this is zero for corners and a third of the area for mid-edge nodes.
 Such weights are sufficient for the mean and for a rigid-body fit. Fits of higher order should sample the surface at quadrature
 points instead.
 
