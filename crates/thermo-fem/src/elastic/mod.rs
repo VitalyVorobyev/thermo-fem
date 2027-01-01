@@ -184,12 +184,13 @@ pub enum ElasticError {
         /// Position in m.
         at: [f64; 3],
     },
-    /// Two supports hold a node in almost the same direction. Together they would hold it at right angles to these, too, by huge opposite forces.
-    #[error("the directions of the supports `{first}` and `{second}` differ by less than 1e-3 rad at ({}, {}, {}); make them equal", at[0], at[1], at[2])]
+    /// A support holds a node almost, but not exactly, in the line or plane that others hold already. Together they would hold it at right angles to that, too, by
+    /// huge opposite forces.
+    #[error("a direction of the support `{second}` is off those that other supports, such as `{first}`, hold at ({}, {}, {}) by less than 1e-3 rad; use exactly the same line or plane", at[0], at[1], at[2])]
     NearlyParallel {
-        /// First name.
+        /// The one of the other supports with the most similar direction.
         first: String,
-        /// Second name.
+        /// The support that deviates.
         second: String,
         /// Position in m.
         at: [f64; 3],

@@ -51,7 +51,7 @@ A support holds each of its nodes in one to three directions, which need not fol
 matrix $\mathbf Q$ of these axes, $\mathbf u = \mathbf Q^T \mathbf u'$ and the element matrices become $\mathbf Q \mathbf K \mathbf Q^T$. The unknowns held are then eliminated like prescribed temperatures, and the matrix stays symmetric and positive definite. Where supports meet, a node is held in the
 directions of all of them. If they prescribe different displacements for a common direction, this is an error.
 
-Two directions that differ by a small angle $\theta$ would also hold the node at right angles to them, with opposite forces that grow as $1/\theta$. This usually comes from rounded numbers. Directions of different supports at a common node therefore count as equal below $10^{-5}$ rad, and are an error between that and $10^{-3}$ rad. Supports without a common node are used as given. If only a small angle between them holds a body, its displacement can be very large.
+Two directions that differ by a small angle $\theta$ would also hold the node at right angles to them, with opposite forces that grow as $1/\theta$. This usually comes from rounded numbers. Directions of different supports at a common node therefore count as equal below $10^{-5}$ rad, and are an error between that and $10^{-3}$ rad. Close to these limits, it can depend on the order of the names whether there is an error. Supports without a common node are used as given. If only a small angle between them holds a body, its displacement can be very large.
 
 The reaction at a node follows from $\mathbf K \mathbf u - \mathbf f$. Every support pushes only along its own directions, like a guide without friction. This divides the reaction at a node between up to three independent directions. Any further ones are redundant and get no force.
 
@@ -69,7 +69,7 @@ It must vanish along every direction held at a node, and parts must agree at com
 reported for the first part that has any, as translations, rotations about an axis, or screws.
 
 Of all conditions, the library first selects the few that decide, at most six for each part: always the one that the motions still possible violate most. Motions whose largest displacement along any direction held is below $10^{-5}$ of their size count as free. The result therefore does not depend on the number of nodes. In very slender bodies, two short
-lever arms can multiply, so that a motion counts as free although each of them is above this limit.
+lever arms can multiply, so that a motion counts as free although each of them is above this limit. The same is possible in long chains of parts that only hold each other.
 
 Parts that are held on their own are taken as fixed for their neighbours. Up to 500 of the others can hold each other, for example in a closed loop of hinges. More are an error.
 

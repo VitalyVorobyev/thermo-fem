@@ -641,6 +641,46 @@ fn octants_hold_each_other() {
     }
 }
 
+/// Bridges and blocks in a row, each joined to the next by three edges that are not parallel, which hold it. Only the first part is supported, so each part is
+/// held by the one before. Without one of the three directions at the start, the whole row moves.
+#[test]
+fn parts_hold_each_other_in_a_row() {
+    const PARTS: usize = 12;
+    const CELL: f64 = 0.01;
+    for degree in DEGREES {
+        let mut data = block(degree, [CELL * PARTS as f64, 3.0 * CELL, 2.0 * CELL], [PARTS, 3, 2], 0.0);
+        data.surfaces.clear();
+        let mut data = only(data, |c| {
+            let [x, y, z] = c.map(|c| (c / CELL).floor() as usize);
+            if x % 2 == 0 { y != 1 || z == 1 } else { y == 1 && z == 0 }
+        });
+        let start = (0..data.nodes.len()).filter(|&n| data.nodes[n][0] == 0.0).collect();
+        data.node_sets.push(("start".into(), start));
+        let mesh = Mesh::new(data).expect("valid mesh");
+        assert_eq!(check(&mesh, named([("start", Support::fixed())])), Ok(()), "{degree:?}");
+        let free = free_motions(check(&mesh, named([("start", along(&[X, Y]))])), "row");
+        assert_eq!(free.len(), 1, "{degree:?}: {free:?}");
+        assert_translation(&free[0], Z, "row");
+    }
+}
+
+/// A plate whose lower face is held along y and z at thousands of nodes needs just one more support along x, at the first node or at the last one.
+#[test]
+fn one_of_many_constraints_can_decide() {
+    let size = [0.1, 0.08, 0.01];
+    for decisive in [[0.0; 3], size] {
+        let mut data = block(Degree::Linear, size, [80, 80, 1], 0.0);
+        add_point(&mut data, "point", decisive);
+        let mesh = Mesh::new(data).expect("valid mesh");
+        let plane = || along(&[Y, Z]);
+        let result = check(&mesh, named([("z0", plane()), ("point", along(&[X]))]));
+        assert_eq!(result, Ok(()), "{decisive:?}");
+        let free = free_motions(check(&mesh, named([("z0", plane())])), "without the point");
+        assert_eq!(free.len(), 1, "{free:?}");
+        assert_translation(&free[0], X, "without the point");
+    }
+}
+
 /// A checkerboard of 800 cubes that touch at edges. Cubes that are held on their own need no common check, others do, which has a limit.
 #[test]
 fn very_many_dependent_parts_are_an_error() {
