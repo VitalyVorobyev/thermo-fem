@@ -22,7 +22,7 @@ state °C explicitly; `thermo-fem-io` converts.
 - Stress is positive in tension. Pressure is positive when it **pushes on** the surface.
 - Surface normals point out of the body.
 - Thermal strain is `α (T - T_ref)`, where `T_ref` is the stress-free temperature: one global value, with an optional
-  override per material region.
+  override per material region. The Rust interface takes a value for every region.
 
 ## Node and face ordering
 

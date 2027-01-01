@@ -7,7 +7,7 @@ around and the reasons for choosing them; a method is available only if it appea
 |---|---|
 | Mesh input | Gmsh `.msh` 4.1, ASCII and binary, see [below](#mesh-files) |
 | Heat conduction | Linear, [steady](#steady-heat-conduction) or [transient](#transient-heat-conduction) |
-| Elasticity | Linear, static, with [mechanical loads](#elasticity), from Rust only. No thermal expansion yet |
+| Elasticity | Linear, static, with [mechanical loads and thermal expansion](#elasticity), from Rust only |
 | Result output | VTU files with node and element fields; nodal values as CSV; collections of output times for ParaView, see [below](#result-files) |
 
 The library is in early development and has no stable release. Its interface will change.
@@ -85,12 +85,13 @@ Loads may jump where two parts of the time axis meet; in a problem file, jumps a
 
 ## Elasticity
 
-Used from Rust only. Problem files cannot describe elastic problems, and temperature does not deform a body yet.
+Used from Rust only. Problem files cannot describe elastic problems yet.
 
 - Isotropic or orthotropic elasticity per region, orthotropic with any orientation of the material axes. Impossible constants are rejected.
 - [Supports](thermo-elasticity.md#supports) on surfaces and node sets in one to three directions at any angle, with zero or given displacement, which may depend on position.
 - Pressure and traction on surfaces, forces on nodes, volume forces and gravity. Values may depend on position, but not on time.
-- Any number of load cases that differ in loads and given displacements share one factorization.
+- [Thermal expansion](thermo-elasticity.md#interpolation-of-the-thermal-strain), isotropic or orthotropic, by an absolute temperature at every node, such as a result of heat conduction on the same mesh. Every region has its own stress-free temperature. The coefficients do not depend on temperature. On both sides of a [joint](#joints), each part expands with its own temperature.
+- Any number of load cases that differ in loads, temperatures and given displacements share one factorization.
 - Displacement at every node, and stress at four points in each element. Stress is not extrapolated to the nodes.
 - Every result reports the force on each support and the resultant of each load. Their sum is zero up to rounding.
 - Parts that share faces are bonded, also where a [joint](#joints) resists heat.

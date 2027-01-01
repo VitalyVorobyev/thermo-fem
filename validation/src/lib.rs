@@ -2,6 +2,7 @@
 //!
 //! Case inputs live in `cases/`, committed reference data in `reference/`.
 
+pub mod elasticity;
 pub mod meshes;
 pub mod quadrature;
 

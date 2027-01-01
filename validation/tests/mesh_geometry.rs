@@ -3,7 +3,7 @@
 use std::f64::consts::PI;
 
 use thermo_fem::mesh::{Elements, Mesh, MeshData, MeshError};
-use validation::meshes::{Degree, ball, block};
+use validation::meshes::{Degree, ball, block, elliptic_plate, hollow_cylinder, tapered_cylinder};
 
 #[track_caller]
 fn assert_close(actual: f64, expected: f64, scale: f64) {
@@ -67,6 +67,66 @@ fn ball_volume_and_area_converge() {
         for observed in orders[orders.len() - 1] {
             assert!((observed - order).abs() < 0.15, "{degree:?}: orders {orders:?}");
         }
+    }
+}
+
+/// Volumes, flat areas and points of curved bodies. Straight pieces in the section of the tapered body are `r = r₀ + m z`, and the spheres of radius R are cut by planes
+/// through horizontal circles, so that the volume below a surface is `∫ r² dz` times π/4 for a quarter:
+///
+/// ```text
+/// inside:   ∫ (1 - z²) dz from 0 to √½, and ½ (1.79 - √½)
+/// outside:  ∫ (1.96 - z²) dz from 0 to 0.7, (r₁² + r₁ + 1) / 3 (1.39 - 0.7) with r₁ = 1.4 cos 30°, and 1.79 - 1.39
+/// ```
+///
+/// Every face lies on a smooth piece of the surface, and the position of its nodes is exact, so the error of volumes has order 3 at least.
+#[test]
+fn curved_bodies_have_the_right_volume_and_faces() {
+    let below = |radius: f64, z: f64| radius * radius * z - z.powi(3) / 3.0;
+    let half = 0.5_f64.sqrt();
+    let r = 1.4 * 0.75_f64.sqrt();
+    let inside = below(1.0, half) + 0.5 * (1.79 - half);
+    let outside = below(1.4, 0.7) + (r * r + r + 1.0) / 3.0 * 0.69 + 0.4;
+    /// Name, mesh, volume, and flat faces with their areas.
+    type Body = (&'static str, fn(usize) -> MeshData, f64, [(&'static str, f64); 2]);
+    let quarter = 0.25 * PI;
+    let bodies: [Body; 3] = [
+        (
+            "cylinder",
+            |n| hollow_cylinder(Degree::Quadratic, [0.5, 1.5], 0.4, [n, 2 * n, 1]),
+            quarter * 2.0 * 0.4,
+            [("x0", 0.4), ("top", quarter * 2.0)],
+        ),
+        (
+            "plate",
+            |n| elliptic_plate(Degree::Quadratic, [n, 2 * n, 2], 3.0),
+            quarter * (3.25 * 2.75 - 2.0) * 0.6,
+            [("x0", 1.75 * 0.6), ("y0", 1.25 * 0.6)],
+        ),
+        (
+            "tapered",
+            |n| tapered_cylinder(Degree::Quadratic, [n, 2 * n, n], 3.0),
+            quarter * (outside - inside),
+            [("top", quarter * 0.5), ("bottom", quarter * 0.96)],
+        ),
+    ];
+    for (name, body, volume, areas) in bodies {
+        let errors = [2, 4].map(|n| {
+            let mesh = Mesh::new(body(n)).expect("valid mesh");
+            let area_errors = areas
+                .map(|(face, area)| (mesh.area(mesh.surface(face).expect("surface")) / area - 1.0).abs());
+            let volume = mesh.volume(mesh.region("body").expect("region")) / volume - 1.0;
+            area_errors.into_iter().fold(volume.abs(), f64::max)
+        });
+        println!("{name}: relative errors {errors:?}");
+        assert!(errors[1] < 1e-3 && errors[1] < errors[0] / 2.0_f64.powf(2.85), "{name}: {errors:?}");
+    }
+
+    let plate = elliptic_plate(Degree::Quadratic, [2, 3, 2], 3.0);
+    let (_, rim) = plate.node_sets.iter().find(|(name, _)| name == "rim").expect("node set");
+    assert_eq!(rim.len(), 7, "corners and middles of three edges");
+    for x in rim.iter().map(|&n| plate.nodes[n]) {
+        assert_close((x[0] / 3.25).powi(2) + (x[1] / 2.75).powi(2), 1.0, 1.0);
+        assert_close(x[2], 0.3, 1.0);
     }
 }
 

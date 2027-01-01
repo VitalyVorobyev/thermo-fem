@@ -14,7 +14,8 @@ prevent rigid motion. It stays free of stress and deforms by
 $$ \mathbf u = \alpha g \left( \tfrac12 (x^2 - y^2 - z^2),\; x y,\; x z \right) . $$
 
 With $g$ = 200 K/m and $\alpha$ = 23·10⁻⁶ 1/K, CalculiX reproduces this on a Tet10 mesh to a relative accuracy of
-4·10⁻⁸ in displacement and 8·10⁻⁷ in temperature, the resolution of its single-precision output.
+4·10⁻⁸ in displacement and 8·10⁻⁷ in temperature, the resolution of its single-precision output. `thermo-fem` calculates the temperature and then the displacement, with errors of 2·10⁻¹² in displacement and
+10⁻¹² of $E \alpha\, \Delta T$ in stress.
 
 ### Hollow cylinder with radial heat flow
 
@@ -25,7 +26,7 @@ $$ \sigma_\theta = \frac{E \alpha \Delta T}{2(1-\nu) \ln(b/a)} \left[ 1 - \ln\fr
 
 Thermal stresses of this kind are treated by Hetnarski and Eslami {{#cite hetnarski2019thermal}}. For $b = 2a$ and
 $\nu = 0.3$, $\sigma_\theta$ is $-0.8743\, E\alpha\Delta T$ at the inner and $+0.5543\, E\alpha\Delta T$ at the outer surface. The case
-covers conduction, coupling and stress in one problem.
+covers conduction, coupling and stress in one problem. With 12 cells of Tet10 through the wall, the largest error of $\sigma_\theta$ at the stress points of `thermo-fem` is 0.27 % of $E \alpha\, \Delta T$, a quarter of that with 6 cells.
 
 ### Pressurized thick cylinder
 
@@ -45,7 +46,7 @@ $$ \kappa = \frac{6 (\alpha_2 - \alpha_1) \Delta T\, (1+m)^2}{h \left[ 3(1+m)^2 
 
 This is beam theory. A three-dimensional strip has the same curvature at mid-length if both layers have the *same* Poisson's
 ratio. Different ratios change it by an amount that grows with width, and preventing lateral strain multiplies it by $1 + \nu$. The ends
-bend differently over about one thickness, so curvature, not tip deflection, is the quantity to compare.
+bend differently over about one thickness, so curvature, not tip deflection, is the quantity to compare. `thermo-fem` agrees with the formula to 10⁻⁶, also with the factor $1 + \nu$.
 
 ### Cantilever
 
@@ -170,7 +171,7 @@ between the ellipses $(x/2)^2 + y^2 = 1$ and $(x/3.25)^2 + (y/2.75)^2 = 1$ (metr
 symmetry conditions. On the outer curved face $u_x = u_y = 0$, and $u_z = 0$ only along its middle line.
 
 Target: $\sigma_{yy} = -5.38$ MPa at (2, 0) on the upper face. Some documentation prints the target without its sign. The line support is singular,
-so results next to it do not converge.
+so results next to it do not converge. On two Tet10 meshes, `thermo-fem` gives −5.51 and −5.37 MPa.
 
 **[LE11](https://docs.software.vt.edu/abaqusv2025/English/SIMACAEBMKRefMap/simabmk-c-le11.htm), solid cylinder, taper and sphere under temperature.** A quarter of a body of
 revolution with the meridian section below, $\alpha$ = 2.3·10⁻⁴ 1/K and the temperature $\sqrt{x^2 + y^2} + z$ °C (coordinates in metres).
@@ -182,4 +183,6 @@ revolution with the meridian section below, $\alpha$ = 2.3·10⁻⁴ 1/K and the
 
 Symmetry conditions hold on the cut faces, and $u_z = 0$ on the bottom **and** the top face. Target: $\sigma_{zz} = -105$ MPa at (1, 0).
 
-The temperature must be prescribed at all nodes: it does not satisfy the heat equation without sources.
+The temperature must be prescribed at all nodes: it does not satisfy the heat equation without sources. On two Tet10 meshes that are finer towards the inner edge, `thermo-fem` gives −103.7 and −105.5 MPa. Further refinement leads to about −105.7 MPa, 0.7 % from the rounded target.
+
+Stress at a point of the surface is extrapolated linearly from the four points of each element there, and averaged over these elements.
