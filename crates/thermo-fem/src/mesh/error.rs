@@ -228,7 +228,7 @@ pub enum MeshError {
     },
     /// No faces of the two surfaces lie opposite each other.
     #[error(
-        "tie `{tie}`: no part of surface `{}` lies opposite surface `{}` within a tenth of the size of the larger elements",
+        "tie `{tie}`: no part of surface `{}` lies opposite surface `{}` within a tenth of the size of the smaller elements, or what the curvature of the surfaces explains",
         .surfaces[0], .surfaces[1]
     )]
     TieDoesNotTouch {

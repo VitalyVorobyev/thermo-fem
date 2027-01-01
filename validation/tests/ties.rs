@@ -1976,37 +1976,35 @@ fn separate_contacts_do_not_share_multipliers() {
     }
 }
 
+/// Body of a wide pad and a rib 4 mm wide from `start` to x = 65 mm, which lies on a plate with faces of 10 mm.
+fn plate_with_rib(degree: Degree, start: f64, cells: usize) -> MeshData {
+    let inner = |low: f64, high: f64, cells: usize| -> Vec<f64> {
+        (0..=cells).map(|i| low + (high - low) * i as f64 / cells as f64).collect()
+    };
+    let x = [inner(start, 0.065, cells), inner(0.065, 0.105, 12)[1..].to_vec()].concat();
+    let y =
+        [inner(0.01, 0.023, 4), inner(0.023, 0.027, 2)[1..].to_vec(), inner(0.027, 0.05, 7)[1..].to_vec()];
+    let mut body = grid(degree, [&x, &y.concat(), &[0.0, 0.003, 0.006]]);
+    // Elements beside the rib are left out, and with them their nodes.
+    let corners: Vec<[usize; 4]> = match &body.elements {
+        Elements::Tet4(all) => all.clone(),
+        Elements::Tet10(all) => all.iter().map(|nodes| [nodes[0], nodes[1], nodes[2], nodes[3]]).collect(),
+    };
+    let centre = |e: usize, d: usize| corners[e].iter().map(|&node| body.nodes[node][d]).sum::<f64>() / 4.0;
+    let is_rib = |e: usize| centre(e, 0) < 0.065;
+    let is_kept = |e: usize| !is_rib(e) || (0.023..0.027).contains(&centre(e, 1));
+    let kept: Vec<usize> = (0..corners.len()).filter(|&e| is_kept(e)).collect();
+    body.regions = vec![("body".into(), kept)];
+    let plate = cuboid(degree, "plate", [0.0, 0.0, -0.01], [0.12, 0.06, 0.0], [12, 6, 2]);
+    join([plate, separate(&body)])
+}
+
 /// A wide pad with a rib of 4 x 50 mm in one body, whose rib releases 40 W into a plate at 300 K below. Under the rib, no vertex of a plate with faces of 10 mm is covered well, and the flux there does not follow from
 /// that under the pad.
 #[test]
 fn a_rib_thinner_than_the_faces_is_not_guessed() {
     for degree in DEGREES {
-        let inner = |low: f64, high: f64, cells: usize| -> Vec<f64> {
-            (0..=cells).map(|i| low + (high - low) * i as f64 / cells as f64).collect()
-        };
-        let x = [inner(0.015, 0.065, 15), inner(0.065, 0.105, 12)[1..].to_vec()].concat();
-        let y = [
-            inner(0.01, 0.023, 4),
-            inner(0.023, 0.027, 2)[1..].to_vec(),
-            inner(0.027, 0.05, 7)[1..].to_vec(),
-        ];
-        let mut body = grid(degree, [&x, &y.concat(), &[0.0, 0.003, 0.006]]);
-        // Elements beside the rib are left out, and with them their nodes.
-        let corners: Vec<[usize; 4]> = match &body.elements {
-            Elements::Tet4(all) => all.clone(),
-            Elements::Tet10(all) => {
-                all.iter().map(|nodes| [nodes[0], nodes[1], nodes[2], nodes[3]]).collect()
-            }
-        };
-        let centre =
-            |e: usize, d: usize| corners[e].iter().map(|&node| body.nodes[node][d]).sum::<f64>() / 4.0;
-        let is_rib = |e: usize| centre(e, 0) < 0.065;
-        let is_kept = |e: usize| !is_rib(e) || (0.023..0.027).contains(&centre(e, 1));
-        let kept: Vec<usize> = (0..corners.len()).filter(|&e| is_kept(e)).collect();
-        body.regions = vec![("body".into(), kept)];
-        let plate = cuboid(degree, "plate", [0.0, 0.0, -0.01], [0.12, 0.06, 0.0], [12, 6, 2]);
-        let data = join([plate, separate(&body)]);
-
+        let data = plate_with_rib(degree, 0.015, 15);
         let error = Mesh::with_ties(data.clone(), &[tie("glue", "plate_z1", "body_z0")]);
         let error = error.map(|_| ()).expect_err("too coarse");
         assert_eq!(error, MeshError::TieTooCoarse("glue".into()), "{degree:?}");
@@ -2061,6 +2059,169 @@ fn gaps_over_part_of_a_surface_close_without_distortion() {
         println!("{degree:?}: {refused} of 80 refused, farthest move {:.3} gaps", farthest / GAP);
         assert!(farthest <= 2.0 * GAP, "{degree:?}: moved by {farthest} m");
         assert!(refused <= 8, "{degree:?}: {refused} of 80 refused");
+    }
+}
+
+/// A rib as in [`a_rib_thinner_than_the_faces_is_not_guessed`], but only 20 mm long, with its heat at the far end. The plate depends on it, and its vertices beside the pad stand for the rib. The calculation cannot know where
+/// heat will enter, but the result shows that both sides differ. With the body as the dependent side, they agree much better.
+#[test]
+fn the_difference_at_a_tie_shows_faces_that_are_too_large() {
+    let data = plate_with_rib(Degree::Linear, 0.045, 6);
+    let model = ConductionModel {
+        conductivities: named([("plate", isotropic(20.0)), ("body", isotropic(5.0))]),
+        prescribed: ["plate_z0".to_owned()].into(),
+        ..Default::default()
+    };
+    // Weak enough that the temperatures stay above absolute zero.
+    let source = |x: Vector| if x[0] < 0.055 { 4.0 / (0.01 * 0.004 * 0.006) } else { 0.0 };
+    let loads = ThermalLoads {
+        temperatures: named([("plate_z0", Value::Uniform(300.0))]),
+        sources: named([("body", Value::Function(&source))]),
+        ..Default::default()
+    };
+    let [coarse, fine] =
+        [("plate_z1", "body_z0"), ("body_z0", "plate_z1")].map(|(dependent, independent)| {
+            let mesh = tied(data.clone(), &[tie("glue", dependent, independent)]);
+            let found = solve(&mesh, &model, &loads).values;
+            let range = |values: &[f64]| {
+                let [low, high] =
+                    [f64::min, f64::max].map(|better| values.iter().copied().reduce(better).expect("nodes"));
+                high - low
+            };
+            let share = mesh.ties()[0].largest_difference(&mesh, &found) / range(&found);
+            println!("{dependent} depends: difference {share:.3} of the range {:.1} K", range(&found));
+            share
+        });
+    assert!(coarse > 0.3 && fine < 0.1, "{coarse}, {fine}");
+}
+
+/// The difference between both sides is the mean over common parts of faces, here of a field with a step of 5 K and a slope.
+#[test]
+fn the_difference_at_a_tie_is_that_of_both_sides() {
+    for degree in DEGREES {
+        let data = stacked(degree, [0.02; 2], [0.01; 2], [[3, 3, 2], [4, 4, 2]], &Affine::IDENTITY);
+        let mesh = tied(data, &[tie("tie", "lower_z1", "upper_z0")]);
+        let upper: Vec<_> = mesh.regions().iter().filter(|region| region.name() == "upper").collect();
+        let mut values: Vec<_> = mesh.nodes().iter().map(|x| 300.0 + 1e3 * x[0]).collect();
+        assert!(mesh.ties()[0].largest_difference(&mesh, &values) < 1e-10);
+        let nodes: std::collections::BTreeSet<_> =
+            upper[0].elements().iter().flat_map(|&e| mesh.elements().nodes(e)).copied().collect();
+        nodes.into_iter().for_each(|node| values[node] += 5.0);
+        let found = mesh.ties()[0].largest_difference(&mesh, &values);
+        assert!((found - 5.0).abs() < 1e-10, "{degree:?}: {found}");
+    }
+}
+
+/// Many small tiles on a plate whose faces are as large as the tiles. All of its vertices are covered, but each serves several tiles and would only control their mean.
+#[test]
+fn tiles_as_small_as_the_faces_are_refused() {
+    for degree in DEGREES {
+        let plate = cuboid(degree, "plate", [0.0, 0.0, -0.01], [0.06, 0.04, 0.0], [6, 4, 2]);
+        let mut names = Vec::new();
+        let mut parts = vec![plate];
+        for (i, j) in (0..6).flat_map(|i| (0..4).map(move |j| (i, j))) {
+            let low = [0.01 * f64::from(i) + 0.0002, 0.01 * f64::from(j) + 0.0002];
+            let name = format!("tile{i}{j}");
+            parts.push(cuboid(
+                degree,
+                &name,
+                [low[0], low[1], 0.0],
+                [low[0] + 0.0096, low[1] + 0.0096, 0.002],
+                [3, 3, 1],
+            ));
+            names.push(format!("{name}_z0"));
+        }
+        let mut data = join(parts);
+        let mut tiles: Option<Triangles> = None;
+        for (_, faces) in data.surfaces.iter().filter(|(name, _)| names.contains(name)) {
+            tiles = Some(match (tiles, faces) {
+                (Some(Triangles::Tri3(a)), Triangles::Tri3(b)) => Triangles::Tri3([a, b.clone()].concat()),
+                (Some(Triangles::Tri6(a)), Triangles::Tri6(b)) => Triangles::Tri6([a, b.clone()].concat()),
+                (_, first) => first.clone(),
+            });
+        }
+        data.surfaces.push(("tiles".into(), tiles.expect("tiles")));
+        let error = Mesh::with_ties(data.clone(), &[tie("glue", "plate_z1", "tiles")]);
+        assert_eq!(error.expect_err("too coarse"), MeshError::TieTooCoarse("glue".into()), "{degree:?}");
+        tied(data, &[tie("glue", "tiles", "plate_z1")]);
+    }
+}
+
+/// Two blocks that meet at a paraboloid with a radius of curvature like that of a small lens. Faces beside each other lie in different planes, and have to divide their common edge alike, so that nothing is covered twice.
+#[test]
+fn surfaces_curved_in_two_directions_are_covered_once() {
+    for radius in [0.015, 0.02, 0.03] {
+        for (coarse, fine) in [(2, 3), (2, 5), (3, 8), (4, 11), (5, 20)] {
+            let data = stacked(
+                Degree::Quadratic,
+                [0.02; 2],
+                [0.01; 2],
+                [[coarse, coarse, 2], [fine, fine, 2]],
+                &Affine::IDENTITY,
+            );
+            let bent = moved(data, |[x, y, z]| {
+                let [dx, dy] = [x - 0.01, y - 0.01];
+                [x, y, z + 0.5 * (dx * dx + dy * dy) / radius]
+            });
+            for ties in both_ways("lower_z1", "upper_z0") {
+                let mesh = Mesh::with_ties(bent.clone(), std::slice::from_ref(&ties));
+                let mesh =
+                    mesh.unwrap_or_else(|error| panic!("{radius}, {coarse}:{fine}, {ties:?}: {error}"));
+                // Area of the paraboloid, by the midpoint rule with 200 x 200 cells of 0.1 mm.
+                let cell = 1e-4;
+                let slope = |i: usize| ((i as f64 + 0.5) * cell - 0.01) / radius;
+                let area: f64 = (0..200)
+                    .flat_map(|i| (0..200).map(move |j| (i, j)))
+                    .map(|(i, j)| (1.0 + slope(i).powi(2) + slope(j).powi(2)).sqrt() * cell * cell)
+                    .sum();
+                let covered = mesh.ties()[0].covered_area() / area;
+                println!("{radius}, {coarse}:{fine}, {} depends: covered {covered:.5}", ties.dependent);
+                assert!((covered - 1.0).abs() < 0.02, "{covered}");
+            }
+        }
+    }
+}
+
+/// A step whose foot touches a base and whose shelf lies 1.5 mm above it, with a slit between both. The gap is real, however large the faces of the flat base are.
+#[test]
+fn large_flat_faces_do_not_close_a_real_gap() {
+    for degree in DEGREES {
+        for cells in [1, 2, 8] {
+            let base = cuboid(degree, "base", [0.0, 0.0, -0.01], [0.04, 0.04, 0.0], [cells, cells, 1]);
+            let foot = cuboid(degree, "foot", [0.0, 0.0, 0.0], [0.02, 0.04, 0.01], [8, 16, 4]);
+            let shelf = cuboid(degree, "shelf", [0.0201, 0.0, 0.0015], [0.04, 0.04, 0.01], [8, 16, 4]);
+            let mut data = join([base, foot, shelf]);
+            let under =
+                |name: &str| &data.surfaces.iter().find(|(surface, _)| surface == name).expect("surface").1;
+            let both = match (under("foot_z0"), under("shelf_z0")) {
+                (Triangles::Tri3(a), Triangles::Tri3(b)) => Triangles::Tri3([&a[..], b].concat()),
+                (Triangles::Tri6(a), Triangles::Tri6(b)) => Triangles::Tri6([&a[..], b].concat()),
+                _ => unreachable!("one degree"),
+            };
+            data.surfaces.push(("step".into(), both));
+            for ties in both_ways("step", "base_z1") {
+                let mesh = match Mesh::with_ties(data.clone(), std::slice::from_ref(&ties)) {
+                    Ok(mesh) => mesh,
+                    Err(error) => {
+                        // A base this coarse cannot depend on the foot.
+                        let is_expected = ties.dependent == "base_z1" && cells < 8;
+                        assert!(
+                            is_expected,
+                            "{degree:?}, {cells} cells, {} depends: {error}",
+                            ties.dependent
+                        );
+                        continue;
+                    }
+                };
+                let tie = &mesh.ties()[0];
+                assert!(
+                    (tie.covered_area() / 0.0008 - 1.0).abs() < 1e-9,
+                    "{degree:?}: {} m²",
+                    tie.covered_area()
+                );
+                assert!(tie.largest_gap() < 1e-15, "{degree:?}: {} m", tie.largest_gap());
+            }
+        }
     }
 }
 

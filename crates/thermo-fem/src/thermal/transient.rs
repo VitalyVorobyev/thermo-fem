@@ -612,7 +612,7 @@ impl<'a> TransientConduction<'a> {
         }
         state.heat.add_prescribed(&owners, &heat);
         self.even_out(state, case, time, (&values, &owners))?;
-        self.system.check_tables(&state.values, case.reference)?;
+        self.system.check_temperatures(&state.values, case.reference)?;
         let (load, heat) = self.system.load(case, time)?;
         self.flows(case, time, &state.values, &load, heat)
     }

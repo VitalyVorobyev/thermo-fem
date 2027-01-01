@@ -1047,6 +1047,11 @@ impl<'a> System<'a> {
         if !temperature.iter().copied().chain(heat.flows()).all(f64::is_finite) {
             return Err(SolveError::NotFinite("the solution").into());
         }
+        self.check_temperatures(temperature, reference)
+    }
+
+    /// Checks that all temperatures, given relative to `reference`, are above absolute zero and inside the tables of the properties.
+    fn check_temperatures(&self, temperature: &[f64], reference: f64) -> Result<(), ThermalError> {
         let lowest = temperature.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1));
         match lowest {
             Some((node, &lowest)) if lowest + reference <= 0.0 => Err(ThermalError::BelowAbsoluteZero {

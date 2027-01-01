@@ -220,11 +220,14 @@ impl Weights {
         // Farther from the next one, an extrapolation would be a guess.
         const FIRST_RING: usize = 3;
         let mut result = self.clone();
-        // Contacts that a vertex can lose need one that belongs to them alone.
+        // A vertex that serves several contacts only controls their mean, so each of them needs one of its own.
         let (mut needed, mut held) = (BTreeSet::<usize>::new(), BTreeSet::<usize>::new());
         for (i, multiplier) in self.multipliers.iter().enumerate() {
             if kept[i] && multiplier.contacts.len() == 1 {
                 held.extend(&multiplier.contacts);
+            }
+            if kept[i] {
+                needed.extend(&multiplier.contacts);
             }
             if !lost(i) {
                 continue;

@@ -24,9 +24,9 @@ One dependent value per multiplier is eliminated from the system, so that the ma
 the flux. Therefore only the vertices get a multiplier, the continuous linear function $\lambda_i$, as proposed by {{#cite lamichhane2006higher}}. The mid-edge values stay unknowns. The function of a vertex becomes
 
 $$
-\tilde\varphi_i = \varphi_i + \sum_e c_{ie} \, \varphi_e ,
+\Phi_i = \varphi_i + \sum_e c_{ie} \, \varphi_e ,
 \qquad
-\int_\Gamma \tilde\varphi_i \, \lambda_j \, dA = 0 \quad (j \neq i)
+\int_\Gamma \Phi_i \, \lambda_j \, dA = 0 \quad (j \neq i)
 $$
 
 with the functions $\varphi_e$ of the edges at the vertex. On flat faces that are covered entirely, $c_{ie} = 1/12$. The library solves the small system for $c_{ie}$ at each vertex, so that the matrix is diagonal on curved and partly covered faces too. The nodal value at a mid-edge node is
@@ -38,9 +38,9 @@ With the matrix $T$ that gives all nodal values $u = T x$ from the remaining unk
 
 The integrands have kinks along the edges of both meshes. Ignoring this fails for partly covered faces, however many points the rule has {{#cite farah2015segment}}. So each pair of faces is projected along the normal of the dependent face, the
 common part of both triangles is divided into triangles, and a rule of degree 5 is used on each. Both sides use the same points. On curved faces, the points are found on the real faces. Edges that are curved within
-the surface, as at the rim of a disc, are replaced by up to ten chords each. For a uniform flux between two rings with four and six elements per quarter, single chords would cause an error of 1.4 % of the temperature range. With up to ten it is 0.03 % and falls with the third power of the element size.
+the surface, as at the rim of a disc, are replaced by up to ten chords each. For a uniform flux between two rings with four and six elements per quarter, single chords would cause an error of 1.4 % of the temperature range. With up to ten it is 0.03 %, and falls quickly with the element size.
 
-Two faces belong together if they are closer than a tenth of the longest edge of both and the angle between their normals is above 120°. Farther faces are left out without an error, because a surface may leave the other one. So compare the covered area that the library reports with the expected one. A face that lies opposite several layers is an error.
+Two faces belong together if they are closer than a tenth of the edges of the smaller one and the angle between their normals is above 120°. Where the surface bends from face to face, the distance may be as large as this bend explains, up to a tenth of the edges of the larger face. So fine faces stay tied to a coarse polygon, but a real gap above a large flat face stays open. Farther faces are left out without an error, because a surface may leave the other one. So compare the covered area that the library reports with the expected one. A face that lies opposite several layers is an error.
 
 ## Edges of the tie
 
@@ -48,8 +48,12 @@ Some vertices of the dependent surface cannot have a multiplier: those with a pr
 neighbours with the weights that extrapolate linear functions to the vertex {{#cite lamichhane2006higher}}. So several ties can meet at an edge, and a tie can end at a surface with a prescribed temperature. A flux that varies linearly passes exactly if two rows of
 vertices without such a restriction are left, and a uniform one if there is one vertex.
 
-A multiplier is only given to vertices of the same contact, at most three faces away: the flux through one contact says nothing about another. If there is none, such as under a chip or a rib smaller than the faces of the dependent surface, the mesh is refused.
-Then exchange the surfaces.
+A multiplier is only given to vertices of the same contact, at most three faces away: the flux through one contact says nothing about another. If there is none, such as under a long rib narrower than the faces of the dependent surface, the mesh is refused. The same holds for a contact without any vertex that belongs to it alone,
+such as one of many small tiles on a coarse plate: otherwise only the mean temperature of several tiles would follow the plate. Then exchange the surfaces.
+
+**Check the result.** No rule for meshes can tell where heat will enter. If it does so next to a contact edge, in an area not larger than the faces of the dependent surface, the two sides can differ by much more than the
+mesh suggests. `Tie::largest_difference` gives the largest mean difference over a common part of two faces. For a rib of 4 × 20 mm on dependent faces of 10 mm, with its heat at the far end, it is 63 % of the whole temperature range, and 0.2 % if the rib depends on the plate.
+Give each contact several dependent faces in both directions.
 
 ## Curved surfaces and gaps
 
@@ -60,7 +64,7 @@ $$
 $$
 
 holds for all multipliers. Moving nodes for this purpose goes back to {{#cite puso2004mortar}}. The library first moves the surface by a field that is linear on each face, which keeps it smooth, and then the vertices by the small rest. If a node would have to move much farther than the gap is wide, the mesh is refused. Mid-edge nodes of the adjacent edges go along, so that straight edges stay straight.
-This also closes a uniform gap, for example where the thickness of an adhesive was left out.
+This also closes a uniform gap within the limit above, for example where the thickness of an adhesive was left out.
 
 A uniform flux does not pass a curved interface exactly, because the integrals on both sides differ slightly. This error vanishes with refinement.
 
@@ -69,7 +73,7 @@ A uniform flux does not pass a curved interface exactly, because the integrals o
 A prescribed temperature can jump, and parts can start with different temperatures. Just after that, the nodal values $u^*$ contradict the tie. The solution starts from the values $u = T x$ closest to them in the norm of the heat capacity $C$, which satisfy $T^T C \, (u - u^*) = 0$
 at all unknowns that are not prescribed. This is a time step without duration, so no heat is lost: what the nodes of one side release passes through the tie or comes from the prescribed temperature.
 
-If only one side of the tie has the prescribed temperature, values near its edge can lie beyond the given ones at first, in tests by 20 % to 80 % of the jump. The values even out during the first steps. Prescribe the temperature on both sides, or let it rise within a short time, if these first moments matter.
+If only one side of the tie has the prescribed temperature, values near its edge can lie beyond the given ones at first, in tests by 20 % to 80 % of the jump. The values even out during the first steps. Prescribe the temperature on both sides, or let it rise within a short time, if these first moments matter. After a very large jump, they can lie below absolute zero or outside a table of a property, which is an error.
 
 ## Ties with a conductance
 
