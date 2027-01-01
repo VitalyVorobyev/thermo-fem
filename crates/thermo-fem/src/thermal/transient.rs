@@ -180,7 +180,7 @@ impl<'a> TransientConduction<'a> {
     /// Unlike in a steady problem, nothing has to hold the temperature of a part.
     ///
     /// # Errors
-    /// If a name is not in the mesh, a region has no conductivity or heat capacity, or a value is not valid.
+    /// If a name is not in the mesh, a region has no conductivity or heat capacity, a value is not valid, or a conductivity depends on the temperature.
     pub fn new(
         mesh: &'a Mesh,
         model: &ConductionModel,
@@ -196,6 +196,9 @@ impl<'a> TransientConduction<'a> {
         };
         let by_region = mesh.regions().iter().map(by_region).collect::<Result<Vec<_>, _>>()?;
         let system = System::new(mesh, model)?;
+        if let Some(region) = system.variable.region(mesh) {
+            return Err(ThermalError::TransientTable(region.into()));
+        }
         let mut capacity = system.matrix.zeroed();
         // Products of shape functions have degree 2 and 4 in straight elements.
         match mesh.elements() {

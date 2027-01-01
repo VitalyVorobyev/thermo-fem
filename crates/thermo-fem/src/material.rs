@@ -1,5 +1,7 @@
 //! Material tensors and their orientation.
 
+use crate::table::Table;
+
 /// Largest accepted deviation from perpendicular unit axes.
 const ROTATION_TOLERANCE: f64 = 1e-5;
 
@@ -17,10 +19,10 @@ pub struct Orientation {
     matrix: [[f64; 3]; 3],
 }
 
-/// Thermal conductivity tensor in global coordinates, in W/(m K).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Thermal conductivity tensor in global coordinates, in W/(m K), which can depend on the temperature.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Conductivity {
-    tensor: [[f64; 3]; 3],
+    tensors: Table<3, 3>,
 }
 
 /// Elasticity tensor in global coordinates, in Pa.
@@ -74,6 +76,12 @@ pub enum MaterialError {
         "the orientation matrix is not a rotation: its columns must be perpendicular unit vectors, right-handed"
     )]
     NotARotation,
+    /// The temperatures of a table are not usable.
+    #[error("a table needs at least two absolute temperatures in K, in ascending order")]
+    Temperatures,
+    /// A value in a table is a table itself.
+    #[error("the values of a table must not depend on the temperature themselves")]
+    NestedTable,
 }
 
 impl Orientation {
@@ -138,12 +146,41 @@ impl Conductivity {
         if let Some(&value) = values.iter().find(|v| !(**v > 0.0 && v.is_finite())) {
             return Err(MaterialError::NotPositive { property: "conductivity", value });
         }
-        Ok(Self { tensor: orientation.rotate(values) })
+        Ok(Self { tensors: Table::constant(orientation.rotate(values)) })
     }
 
-    /// The symmetric tensor in global coordinates.
-    pub fn tensor(&self) -> [[f64; 3]; 3] {
-        self.tensor
+    /// Conductivities at ascending absolute temperatures in K, linear in between.
+    ///
+    /// The table must cover all temperatures that occur: a solution outside it is an error.
+    ///
+    /// ```
+    /// use thermo_fem::material::Conductivity;
+    ///
+    /// let copper = Conductivity::table([
+    ///     (200.0, Conductivity::isotropic(413.0)?),
+    ///     (300.0, Conductivity::isotropic(401.0)?),
+    ///     (400.0, Conductivity::isotropic(393.0)?),
+    /// ])?;
+    /// assert_eq!(copper.tensor(250.0).map(|k| k[0][0]), Some(407.0));
+    /// assert_eq!(copper.tensor(500.0), None);
+    /// # Ok::<_, thermo_fem::material::MaterialError>(())
+    /// ```
+    ///
+    /// # Errors
+    /// If there are fewer than two temperatures, they do not ascend, or a conductivity depends on the temperature itself.
+    pub fn table(points: impl IntoIterator<Item = (f64, Self)>) -> Result<Self, MaterialError> {
+        let points =
+            points.into_iter().map(|(temperature, conductivity)| (temperature, conductivity.tensors));
+        Ok(Self { tensors: Table::join(points)? })
+    }
+
+    /// The symmetric tensor in global coordinates at an absolute temperature in K, or nothing outside the table. Without a table, the temperature does not matter.
+    pub fn tensor(&self, temperature: f64) -> Option<[[f64; 3]; 3]> {
+        self.tensors.covers(temperature).then(|| self.tensors.at(temperature).0)
+    }
+
+    pub(crate) fn tensors(&self) -> &Table<3, 3> {
+        &self.tensors
     }
 }
 
