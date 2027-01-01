@@ -49,7 +49,7 @@ pub enum MeshError {
         /// Node tag.
         node: u64,
     },
-    /// An element is flat, inverted or folded at one of its nodes or quadrature points.
+    /// An element is flat, inverted or folded somewhere.
     #[error("element {element} in region `{region}`: {source}")]
     BadElement {
         /// Element tag.

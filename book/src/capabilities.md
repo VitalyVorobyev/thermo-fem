@@ -26,7 +26,7 @@ Meshes consist of linear (Tet4) or quadratic (Tet10) tetrahedra, not both, with 
 Neighbouring parts must share their nodes, which in Gmsh takes `BooleanFragments` or `Coherence`. The mesh is checked when it is read.
 Reported with their line, tag or name are:
 
-- inverted, flat or folded elements, and neighbours that overlap at a common face;
+- inverted, flat or folded elements, also if a curved element folds only between its nodes, and neighbours that overlap at a common face;
 - unconnected nodes at the same place;
 - volumes without a physical group or without elements, and unnamed or empty groups;
 - damaged files.

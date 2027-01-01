@@ -1,6 +1,6 @@
 //! Construction checks of the mesh on two tetrahedra that share a face.
 
-use thermo_fem::element::GeometryError;
+use thermo_fem::element::{GeometryError, ReferenceElement, Tet10};
 use thermo_fem::mesh::{Elements, Face, GroupKind, Mesh, MeshData, MeshError, Triangles};
 
 /// Elements 101 (volume 1/6) and 102 (volume 1/3) share the face with node tags 20, 30, 40.
@@ -298,6 +298,190 @@ fn folds_at_a_node_are_rejected() {
         }
         other => panic!("fold not found: {other:?}"),
     }
+}
+
+/// One quadratic element with the corners of the reference element, whose mid-edge nodes are moved.
+fn bent(shifts: [[f64; 3]; 6]) -> MeshData {
+    let mut nodes = Tet10::NODES.to_vec();
+    for (node, shift) in nodes[4..].iter_mut().zip(shifts) {
+        node.iter_mut().zip(shift).for_each(|(x, shift)| *x += shift);
+    }
+    MeshData {
+        nodes,
+        node_tags: (1..=10).collect(),
+        elements: Elements::Tet10(vec![[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]]),
+        element_tags: vec![1],
+        regions: vec![("body".into(), vec![0])],
+        surfaces: vec![],
+        node_sets: vec![],
+    }
+}
+
+/// Determinant of the Jacobian, from the definition.
+fn determinant(nodes: &[[f64; 3]], xi: [f64; 3]) -> f64 {
+    let gradients = Tet10::gradients(xi);
+    let [a, b, c]: [[f64; 3]; 3] = std::array::from_fn(|d| {
+        std::array::from_fn(|i| nodes.iter().zip(&gradients).map(|(x, g)| x[i] * g[d]).sum())
+    });
+    a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])
+}
+
+/// The middle nodes of the face z = 0 are moved within its plane. The determinant is positive at all nodes and quadrature points, but
+/// not in a part of the face, where the normal would point into the element.
+#[test]
+fn folds_between_the_nodes_are_rejected() {
+    let data =
+        bent([[0.18, -0.043, 0.0], [-0.062, -0.202, 0.0], [-0.16, 0.227, 0.0], [0.0; 3], [0.0; 3], [0.0; 3]]);
+    assert!(Tet10::NODES.iter().all(|&xi| determinant(&data.nodes, xi) > 0.0));
+    assert!(determinant(&data.nodes, [0.68, 0.32, 0.0]) < 0.0);
+    assert!(matches!(Mesh::new(data), Err(MeshError::BadElement { element: 1, .. })));
+}
+
+/// The corners of a [`bent`] element in another order of the same orientation, with the middle nodes of the same edges.
+fn renumbered(data: &MeshData, corners: [usize; 4]) -> MeshData {
+    const EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [0, 2], [0, 3], [1, 3], [2, 3]];
+    let middle = |edge: [usize; 2]| {
+        let [a, b] = edge.map(|corner| corners[corner]);
+        4 + EDGES.iter().position(|e| *e == [a.min(b), a.max(b)]).expect("an edge")
+    };
+    let order: Vec<_> = corners.into_iter().chain(EDGES.map(middle)).collect();
+    MeshData { nodes: order.iter().map(|&node| data.nodes[node]).collect(), ..data.clone() }
+}
+
+/// Folds that only some of the coefficients or parts of the element show, in all numberings. In the first one, the determinant is -0.19 at the
+/// given point, and negative only between the middles of the edges. All values at nodes are positive.
+#[test]
+fn folds_are_found_in_every_part_of_an_element() {
+    let folded = [
+        [
+            [0.29, -0.28, 0.33],
+            [-0.19, -0.18, -0.35],
+            [-0.23, 0.25, 0.19],
+            [-0.27, -0.27, 0.18],
+            [-0.16, 0.21, -0.06],
+            [0.13, -0.02, 0.16],
+        ],
+        [
+            [-0.12, -0.4, 0.01],
+            [0.06, -0.39, 0.01],
+            [0.2, -0.26, -0.26],
+            [-0.4, 0.33, 0.22],
+            [0.06, -0.22, -0.23],
+            [0.11, -0.34, 0.39],
+        ],
+        [
+            [-0.06, 0.06, 0.14],
+            [-0.04, -0.18, 0.13],
+            [0.18, -0.16, 0.19],
+            [-0.01, -0.05, -0.14],
+            [0.13, -0.03, -0.15],
+            [0.01, 0.19, -0.15],
+        ],
+    ];
+    let value = determinant(&bent(folded[0]).nodes, [0.375, 0.3125, 0.0]);
+    assert!((value + 0.19).abs() < 0.01, "{value}");
+    let even = [
+        [0, 1, 2, 3],
+        [0, 2, 3, 1],
+        [0, 3, 1, 2],
+        [1, 0, 3, 2],
+        [1, 2, 0, 3],
+        [1, 3, 2, 0],
+        [2, 0, 1, 3],
+        [2, 1, 3, 0],
+        [2, 3, 0, 1],
+        [3, 0, 2, 1],
+        [3, 1, 0, 2],
+        [3, 2, 1, 0],
+    ];
+    for shifts in folded {
+        let data = bent(shifts);
+        assert!(Tet10::NODES.iter().all(|&xi| determinant(&data.nodes, xi) > 0.0));
+        for corners in even {
+            let result = Mesh::new(renumbered(&data, corners));
+            assert!(
+                matches!(result, Err(MeshError::BadElement { element: 1, .. })),
+                "{corners:?}: {shifts:?}"
+            );
+        }
+    }
+}
+
+/// The mapping `x = (ξ - c)²/2 - δ η, y = (ξ - c) η + ξ, z = ζ` has the determinant `(ξ - c)² + δ (η + 1)`, which is as small as δ along a whole plane.
+#[test]
+fn small_determinants_are_told_from_folds() {
+    let valley = |c: f64, depth: f64| {
+        let mut data = bent([[0.0; 3]; 6]);
+        for node in &mut data.nodes {
+            let [xi, eta, zeta] = *node;
+            *node = [(xi - c).powi(2) / 2.0 - depth * eta, (xi - c) * eta + xi, zeta];
+        }
+        data
+    };
+    let data = valley(1.0 / 3.0, 0.01);
+    assert!((determinant(&data.nodes, [0.5, 0.25, 0.1]) - 1.0 / 36.0 - 0.0125).abs() < 1e-15);
+    assert!(Mesh::new(valley(1.0 / 3.0, 1e-5)).is_ok());
+    for depth in [1e-8, -1e-8] {
+        assert!(matches!(Mesh::new(valley(1.0 / 3.0, depth)), Err(MeshError::BadElement { .. })), "{depth}");
+    }
+}
+
+/// Flat elements of 1 mm at 1 m from the origin. Rounding of the coordinates gives them a determinant that is not zero, of either sign.
+#[test]
+fn flat_elements_are_rejected_in_any_orientation() {
+    let corners = [[0.0, 0.0], [1e-3, 0.0], [0.2e-3, 1e-3], [0.9e-3, 0.8e-3]];
+    let mut positive = 0;
+    for i in 0..200 {
+        // Two perpendicular unit vectors.
+        let (a, b) = (0.1 + 0.03 * f64::from(i), 0.2 + 0.07 * f64::from(i));
+        let u = [a.cos() * b.cos(), a.sin() * b.cos(), b.sin()];
+        let v = [-a.sin(), a.cos(), 0.0];
+        let mut data = bent([[0.0; 3]; 6]);
+        for node in &mut data.nodes {
+            let l = [1.0 - node.iter().sum::<f64>(), node[0], node[1], node[2]];
+            let [s, t] = [0, 1].map(|k| l.iter().zip(corners).map(|(l, corner)| l * corner[k]).sum::<f64>());
+            *node = [0, 1, 2].map(|k| 1.0 + s * u[k] + t * v[k]);
+        }
+        positive += usize::from(determinant(&data.nodes, [0.25; 3]) > 0.0);
+        assert!(matches!(Mesh::new(data), Err(MeshError::BadElement { .. })), "{i}");
+    }
+    assert!(positive > 50, "{positive}");
+}
+
+/// Elements with random middle nodes against the determinant at 2925 points each.
+#[test]
+fn elements_are_accepted_if_they_fold_nowhere() {
+    const DIVISIONS: usize = 24;
+    let grid = (0..=DIVISIONS).flat_map(|i| {
+        (0..=DIVISIONS - i).flat_map(move |j| {
+            (0..=DIVISIONS - i - j).map(move |k| [i, j, k].map(|n| n as f64 / DIVISIONS as f64))
+        })
+    });
+    let grid: Vec<_> = grid.collect();
+    let mut state = 1_u64;
+    let mut random = || {
+        // Linear congruential generator of Knuth's MMIX.
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 11) as f64 / (1_u64 << 53) as f64 - 0.5
+    };
+    let (mut accepted, mut only_between_nodes) = (0, 0);
+    for _ in 0..6000 {
+        let size = 0.6 * (random() + 0.5);
+        let data = bent(std::array::from_fn(|_| std::array::from_fn(|_| size * random())));
+        let nodes = data.nodes.clone();
+        let smallest = grid.iter().map(|&xi| determinant(&nodes, xi)).fold(f64::INFINITY, f64::min);
+        if Mesh::new(data).is_ok() {
+            accepted += 1;
+            assert!(smallest > 0.0, "accepted with {smallest}: {nodes:?}");
+        } else {
+            // The smallest value can lie between the points of the grid.
+            assert!(smallest < 0.01, "rejected with {smallest}: {nodes:?}");
+            let at_nodes = Tet10::NODES.iter().map(|&xi| determinant(&nodes, xi));
+            only_between_nodes += usize::from(at_nodes.fold(f64::INFINITY, f64::min) > 0.0);
+        }
+    }
+    assert!(accepted > 1000 && only_between_nodes > 20, "{accepted} accepted, {only_between_nodes}");
 }
 
 /// Mid-edge nodes read in the wrong order give elements that fold over.

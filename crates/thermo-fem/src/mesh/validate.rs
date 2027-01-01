@@ -5,10 +5,7 @@ use std::collections::{HashMap, HashSet};
 use super::{
     Elements, Face, Facet, GroupKind, Mesh, MeshData, MeshError, NodeSet, Region, Surface, Triangles,
 };
-use crate::element::{
-    ReferenceElement, TET4_FACES, Tet4, Tet10, map_volume,
-    quadrature::{TET_4, TET_14},
-};
+use crate::element::{GeometryError, TET4_FACES, Tet4, check_everywhere, map_volume};
 
 /// Corners joined by the mid-edge nodes 4 to 9.
 const EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [0, 2], [0, 3], [1, 3], [2, 3]];
@@ -156,29 +153,22 @@ fn assign_regions(regions: &[(String, Vec<usize>)], element_tags: &[u64]) -> Res
     regions.map(|(r, &element)| r.ok_or(MeshError::NoRegion { element })).collect()
 }
 
-/// Positive Jacobian at all nodes and quadrature points; returns the first bad element.
-fn check_shapes(
-    nodes: &[[f64; 3]],
-    elements: &Elements,
-) -> Result<(), (usize, crate::element::GeometryError)> {
-    fn check<E: ReferenceElement<3, N>, const N: usize>(
+/// Positive Jacobian everywhere; returns the first bad element.
+fn check_shapes(nodes: &[[f64; 3]], elements: &Elements) -> Result<(), (usize, GeometryError)> {
+    fn check<const N: usize>(
         nodes: &[[f64; 3]],
         elements: &[[usize; N]],
-    ) -> Result<(), (usize, crate::element::GeometryError)> {
-        let rules = TET_4.points.iter().chain(TET_14.points).map(|p| p.xi);
-        let points: Vec<_> = E::NODES.into_iter().chain(rules).collect();
-        for (e, element) in elements.iter().enumerate() {
-            let x = element.map(|n| nodes[n]);
-            for &xi in &points {
-                map_volume::<E, N>(&x, xi).map_err(|source| (e, source))?;
-            }
-        }
-        Ok(())
+        is_valid: impl Fn(&[[f64; 3]; N]) -> Result<(), GeometryError>,
+    ) -> Result<(), (usize, GeometryError)> {
+        let check = |(e, element): (usize, &[usize; N])| {
+            is_valid(&element.map(|n| nodes[n])).map_err(|error| (e, error))
+        };
+        elements.iter().enumerate().try_for_each(check)
     }
     match elements {
-        // Constant Jacobian, but checking every point is cheap enough to share the code.
-        Elements::Tet4(all) => check::<Tet4, 4>(nodes, all),
-        Elements::Tet10(all) => check::<Tet10, 10>(nodes, all),
+        // The Jacobian is constant.
+        Elements::Tet4(all) => check(nodes, all, |x| map_volume::<Tet4, 4>(x, [0.25; 3]).map(|_| ())),
+        Elements::Tet10(all) => check(nodes, all, check_everywhere),
     }
 }
 
