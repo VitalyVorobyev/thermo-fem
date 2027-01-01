@@ -51,9 +51,11 @@ arrangement is its own mirror image, both directions have the same error. As lon
 From a large triangle next to a tiny one, the few places that matter are hard to find. This shows too, because the points then also miss the known value without shadows. So after a few divisions, the result from one triangle is enough if the other one is known to be
 inaccurate. A mean of both can be wrong by a factor of two: this was the case for a chip of 1 % of the size of a coarse floor.
 
+If all 7 points see everything or nothing, six more next to the corners and edges of the triangle look for a shadow or a gap that they missed, and the triangle is divided if they find one. This is done for pairs with a factor above 0.1 %.
+
 Dividing stops at 400 parts. Thin fins between large faces can need more. What then remains uncertain is added up for every face and available as `largest_uncertainty`.
 
-If many faces are between two small triangles, whose factor is below 1 % without them, three points on each are checked first. If these see nothing of the other triangle, the pair counts as hidden. This can miss a narrow gap. The same holds for a gap that none of the first points sees, for example between two walls that meet at a corner, past a body that almost fills it.
+If many faces are between two small triangles, whose factor is below 1 % without them, three points on each are checked first. If these see nothing of the other triangle, the pair counts as hidden. This can miss a narrow gap. Gaps and shadows of less than about 1 % of the size of a face can also be missed at its edges, for example between two walls that meet at a corner, past a body that almost fills it. Nothing reports this in an enclosure with an opening. Smaller faces help there.
 
 ## Use
 
@@ -70,7 +72,8 @@ let uncertain = factors.largest_uncertainty();
 Time and memory grow with the square of the number of faces. A box in a room, 10 000 faces together, takes 15 to 20 s on an Apple M4 Pro, and the factors need 0.4 GB. Curved faces take up to 16 times as long, because each one counts as four. Many shadows take longer as well: eight thin fins in a room with 780 faces need about as long as the 10 000 faces above. More than 30 000 faces are refused.
 
 - The surfaces must be at the outside of the parts. Faces between two parts, for example at a joint, have no empty space in front of them.
-- The covered area is exact where flat faces lie on each other. Where the flat triangles of curved faces cut through each other, for example at a shaft in a bore, it is accurate to about 1 % of the face.
+- The covered area is exact where flat faces lie on each other. Where parts cut into each other, as the flat triangles of a shaft in a bore do, points decide, and it is accurate to about 1 % of the faces concerned.
+- Parts only cover each other if they touch. If a gap remains, even one of a nanometre, the faces on both sides must belong to the surfaces. Otherwise, the radiation into the gap counts as leaving the enclosure.
 - Radiation that arrives at a face outside of the given surfaces counts as leaving the enclosure, just like radiation through an opening.
 
 The [benchmarks](benchmarks.md#view-factors) compare the factors with exact values.

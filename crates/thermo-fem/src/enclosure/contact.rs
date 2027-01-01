@@ -38,6 +38,11 @@ pub(super) fn covered_area(triangle: &Triangle, outer: &[Triangle], tolerance: f
         if heights.iter().all(|&height| height >= -tolerance)
             || heights.iter().all(|&height| height <= tolerance)
         {
+            // Another part can also end at an edge that lies in the plane.
+            let mut ends = other.corners.iter().zip(heights).filter(|(_, height)| height.abs() <= tolerance);
+            if let (Some((&a, _)), Some((&b, _))) = (ends.next(), ends.next()) {
+                is_cut |= passes_through(&sides, a, b, tolerance);
+            }
             continue;
         }
         let above =
@@ -65,6 +70,24 @@ pub(super) fn covered_area(triangle: &Triangle, outer: &[Triangle], tolerance: f
         };
     }
     (triangle.area - area + hidden).clamp(0.0, triangle.area)
+}
+
+/// Whether the line from `a` to `b` has points inside all of the planes.
+fn passes_through(planes: &[Plane; 3], a: [f64; 3], b: [f64; 3], tolerance: f64) -> bool {
+    let (mut first, mut last) = (0.0_f64, 1.0_f64);
+    for plane in planes {
+        let [start, end] = [a, b].map(|x| plane.height(x) - tolerance);
+        if start <= 0.0 && end <= 0.0 {
+            return false;
+        }
+        let crossing = start / (start - end);
+        if start < 0.0 {
+            first = first.max(crossing);
+        } else if end < 0.0 {
+            last = last.min(crossing);
+        }
+    }
+    first < last
 }
 
 fn hidden_area(triangle: &Triangle, is_covered: &impl Fn([f64; 3]) -> bool, division: usize) -> f64 {

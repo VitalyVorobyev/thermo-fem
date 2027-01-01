@@ -518,6 +518,38 @@ fn box_sunk_into_a_plate() {
     }
 }
 
+/// This box has a row of nodes exactly in the plane of the plate. Its faces only touch the plane there, and none cuts through it.
+#[test]
+fn box_with_edges_in_the_plane_of_a_plate() {
+    for degree in DEGREES {
+        for cells in [1, 3, 8] {
+            let case = format!("box with edges in the plane, {degree:?}, {cells} cells");
+            let standing = grid(degree, [&[0.22, 0.72], &[0.27, 0.77], &[-0.1, 0.0, 0.4]]);
+            let lower = cuboid(degree, "lower", [0.0, 0.0, -0.2], [1.0, 1.0, 0.0], [cells, cells, 1]);
+            let mesh = mesh(join([lower, part(standing, "box")]));
+            let factors = view_factors(&mesh, &["lower_z1", "box_x0"], &case);
+            check(&case, covered(&factors, "lower_z1"), 0.25, 5e-3);
+            check(&case, covered(&factors, "box_x0"), 0.2, 5e-3);
+        }
+    }
+}
+
+/// A shield between two plates leaves only a strip of 0.03 open at their edges. In large faces, no point of the integration rule is so close to an edge, and the result was 0. The expected values come from separate
+/// ray casting with 8e7 rays and have a standard error of 3e-5.
+#[test]
+fn gaps_beside_a_shield() {
+    for (distance, expected) in [(0.1, 0.030_47), (0.02, 0.081_93)] {
+        for cells in [1, 2, 8] {
+            let case = format!("shield, distance {distance}, {cells} cells");
+            let [low, high] = [0.5 * distance - 0.0005, 0.5 * distance + 0.0005];
+            let shield = cuboid(Degree::Linear, "shield", [0.03, 0.03, low], [0.97, 0.97, high], [1; 3]);
+            let mesh = facing(Degree::Linear, [UNIT; 2], distance, [cells; 2], vec![shield]);
+            let factors = view_factors(&mesh, &FACING, &case);
+            check(&case, between(&factors, "lower_z1", "upper_z0"), expected, SHADOWED);
+        }
+    }
+}
+
 /// Room of 1 x 1 x `height` with walls of 0.2 and their surfaces `room_x0` to `room_z1`.
 fn room(height: f64, cells: usize) -> MeshData {
     let size = [1.0, 1.0, height];

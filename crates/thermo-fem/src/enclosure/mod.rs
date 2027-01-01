@@ -203,7 +203,7 @@ impl ViewFactors {
 
     /// Share of the surface `from` that lies on or inside another part. Nothing can be seen from there, so this share is missing in the sum of its factors. Without a surface of this name, nothing.
     ///
-    /// Where flat faces lie on each other, it is exact.
+    /// Where flat faces lie on each other, it is exact. Where parts cut into each other, it is accurate to about 1 % of the faces concerned. Parts with a gap between them, however small, do not cover each other.
     pub fn covered(&self, from: &str) -> Option<f64> {
         let rows = self.surfaces.get(from)?;
         let [area, covered] =
@@ -221,7 +221,7 @@ impl ViewFactors {
     }
 
     /// Largest sum, over the other faces, of the errors of the factors of a face that the calculation could not reduce to 1e-5 per factor, as it estimates them. The actual errors mostly compensate each other.
-    /// It is zero if all of them met this limit. Unlike the [deficit](Self::largest_deficit), it also says something about enclosures with an opening.
+    /// It is zero if all of them met this limit. Unlike the [deficit](Self::largest_deficit), it also says something about enclosures with an opening, but it does not include gaps and shadows at the edges of large faces that no point has seen.
     pub fn largest_uncertainty(&self) -> f64 {
         self.uncertainty
     }
