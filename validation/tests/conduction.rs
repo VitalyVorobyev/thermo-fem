@@ -79,7 +79,7 @@ fn assert_field(mesh: &Mesh, found: &SteadyTemperature, exact: impl Fn(Vector) -
 /// Checks that the heat flows balance, and returns the total inflow as the scale of their errors.
 #[track_caller]
 fn assert_balanced(found: &SteadyTemperature, case: &str) -> f64 {
-    let (imbalance, inflow) = (found.heat.imbalance(), found.heat.total_inflow());
+    let (imbalance, inflow) = (found.heat.net_flow(), found.heat.total_inflow());
     println!("{case}: imbalance {:.1e} of {inflow:.4} W", imbalance / inflow);
     assert!(inflow > 0.0 && imbalance.abs() <= BALANCE * inflow, "{case}: {imbalance:e} W of {inflow} W");
     assert!(found.backward_error <= MAX_BACKWARD_ERROR, "{case}: {:e}", found.backward_error);

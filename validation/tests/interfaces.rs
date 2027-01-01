@@ -432,7 +432,7 @@ fn varying_flux_through_a_flat_interface() {
             assert!(error <= SOLVER_PRECISION, "{case}: temperature error {error:e}");
 
             let inflow = found.heat.total_inflow();
-            assert!(found.heat.imbalance().abs() <= 1e-9 * inflow, "{case}: {:e}", found.heat.imbalance());
+            assert!(found.heat.net_flow().abs() <= 1e-9 * inflow, "{case}: {:e}", found.heat.net_flow());
             // The normal flux is linear on both ends and on the interface.
             let area = BLOCK[1] * BLOCK[2];
             let centre = |x: f64| [x, 0.5 * BLOCK[1], 0.5 * BLOCK[2]];

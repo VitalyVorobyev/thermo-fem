@@ -23,6 +23,8 @@ use crate::mesh::{Elements, Face, Facet, LookupError, Mesh, Region, Surface};
 pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
 
 /// Everything that determines the matrix, and that all load cases share. Keys are names in the mesh.
+///
+/// Later versions may add fields. To be prepared, create it with `..Default::default()`.
 #[derive(Debug, Clone, Default)]
 pub struct ConductionModel {
     /// Conductivity of every region.
@@ -41,7 +43,11 @@ pub struct ConductionModel {
 }
 
 /// Value that may depend on the position in m and, for transient problems, on the time in s.
+///
+/// Functions are borrowed, so a closure that captures variables needs a name that lives as long as the loads:
+/// `let warmer = |x: [f64; 3]| base + 10.0 * x[2];` and then `Value::Function(&warmer)`.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum Value<'a> {
     /// The same everywhere.
     Uniform(f64),
@@ -59,6 +65,8 @@ pub enum Value<'a> {
 }
 
 /// Loads and prescribed values of one case. Keys are names in the mesh.
+///
+/// Later versions may add fields. To be prepared, create it with `..Default::default()`.
 #[derive(Debug, Clone, Default)]
 pub struct ThermalLoads<'a> {
     /// Temperature in K for exactly the names in [`ConductionModel::prescribed`].
@@ -241,6 +249,7 @@ enum Instant {
 
 /// Temperature field of one load case.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SteadyTemperature {
     /// Temperature in K at every node of the mesh.
     pub values: Vec<f64>,
@@ -251,8 +260,20 @@ pub struct SteadyTemperature {
     pub backward_error: f64,
     /// Largest change of any nodal temperature in K in each step of Newton's method. Empty without radiation. Close to the
     /// solution, each entry is proportional to the square of the one before, until rounding dominates. The last corrections, which
-    /// only remove rounding errors, are not listed. Empty also for a [linear response](SteadyConduction::respond).
+    /// only remove rounding errors, are not listed.
     pub corrections: Vec<f64>,
+}
+
+/// Small change of a steady state, see [`SteadyConduction::respond`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct TemperatureChange {
+    /// Change of the temperature in K at every node of the mesh.
+    pub values: Vec<f64>,
+    /// Change of the heat flows.
+    pub heat: HeatBalance,
+    /// See [`crate::linsolve::Solution::backward_error`].
+    pub backward_error: f64,
 }
 
 /// Net heat that enters the body, negative where it leaves. Keys are names in the mesh. In W for steady problems, and
@@ -261,6 +282,7 @@ pub struct SteadyTemperature {
 /// The flows of a discrete steady solution always balance up to rounding. A larger imbalance reveals a failed solution, but
 /// a small one says nothing about the mesh or the input.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct HeatBalance {
     /// Through surfaces and nodes with a prescribed temperature. A node with several names counts for the first
     /// one in alphabetical order, so the division between adjacent surfaces is accurate only to the size of the
@@ -478,10 +500,10 @@ impl std::fmt::Debug for Value<'_> {
 }
 
 impl HeatBalance {
-    /// Sum of all entries. For steady problems it is zero up to rounding, which grows with the stiffness of the
+    /// Net heat that enters the body: the sum of all entries. For steady problems it is zero up to rounding, which grows with the stiffness of the
     /// conductors: for metals cooled by weak convection it can exceed 1e-9 of the heat flow. For transient problems
     /// it is the heat stored.
-    pub fn imbalance(&self) -> f64 {
+    pub fn net_flow(&self) -> f64 {
         self.flows().sum()
     }
 
@@ -521,6 +543,12 @@ impl HeatBalance {
             .into_iter()
             .flat_map(|m| m.values())
             .copied()
+    }
+}
+
+impl std::fmt::Debug for SteadyConduction<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SteadyConduction").field("solver", &self.solver_name).finish_non_exhaustive()
     }
 }
 
@@ -589,28 +617,28 @@ impl<'a> SteadyConduction<'a> {
     /// of the change: temperatures, ambient temperatures and surroundings in K, fluxes in W/m² and sources in W/m³. Every name of
     /// the model must have a value, which can be zero or negative.
     ///
-    /// `state` is the solution for `loads` on the same mesh. Without radiation the response does not depend on it. With radiation it is the derivative at this
+    /// `state` is the temperature in K at every node of the mesh that solves `loads`, such as [`SteadyTemperature::values`]. Without radiation the response does not depend on it. With radiation it is the derivative at this
     /// state, `∫ 4 ε σ T³ N N dA` being the conductance to the surroundings.
     pub fn respond(
         &self,
         loads: &ThermalLoads<'_>,
-        state: &SteadyTemperature,
+        state: &[f64],
         change: &ThermalLoads<'_>,
-    ) -> Result<SteadyTemperature, ThermalError> {
+    ) -> Result<TemperatureChange, ThermalError> {
         self.system.check_names(loads)?;
         self.system.check_names(change)?;
-        let (expected, found) = (self.system.mesh.nodes().len(), state.values.len());
+        let (expected, found) = (self.system.mesh.nodes().len(), state.len());
         if found != expected {
             return Err(ThermalError::StateSize { expected, found });
         }
         match &self.solver {
             SteadySolver::Linear(factorization) => {
                 let case = Case { loads: change, reference: 0.0, is_change: true };
-                self.solve_linear(case, factorization.as_ref())
+                let SteadyTemperature { values, heat, backward_error, .. } =
+                    self.solve_linear(case, factorization.as_ref())?;
+                Ok(TemperatureChange { values, heat, backward_error })
             }
-            SteadySolver::Newton(analysis) => {
-                self.system.respond(loads, &state.values, change, analysis.as_ref())
-            }
+            SteadySolver::Newton(analysis) => self.system.respond(loads, state, change, analysis.as_ref()),
         }
     }
 }

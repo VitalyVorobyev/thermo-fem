@@ -34,6 +34,8 @@ pub(crate) enum LookupError {
 
 /// Node indices of all volume elements. One mesh has one element type, because a linear and a
 /// quadratic element cannot share an edge conformingly.
+///
+/// Another element type would be a breaking change on purpose: code that handles elements has to know it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Elements {
     /// Linear tetrahedra.

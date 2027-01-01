@@ -736,7 +736,8 @@ fn without_ends_only_time_zero_is_reported() {
         .expect("valid loads");
     assert_eq!(run.outputs, expected);
     assert_eq!(run.outputs[0].values, [300.0, 300.0, 300.0, 290.0, 290.0]);
-    assert_eq!(run.statistics, StepStatistics { accepted: 0, rejected: 0, factorizations: counted });
+    let StepStatistics { accepted, rejected, factorizations, .. } = run.statistics;
+    assert_eq!((accepted, rejected, factorizations), (0, 0, counted));
 }
 
 /// Result for [`two_elements`] with [`valid_model`], and the number of outputs.
@@ -1088,7 +1089,8 @@ fn step_size_carries_over_to_the_next_interval() {
     let run = |ends: &[f64]| insulated(Value::History(&source), ends, 1e-3, |_| ()).expect("solvable");
     let [first, all] = [run(&ends[..1]), run(&ends)];
     assert_eq!(first.accepted, 32);
-    assert_eq!(all, StepStatistics { accepted: 5 * 32, ..first });
+    assert_eq!((all.accepted, all.rejected), (5 * 32, first.rejected));
+    assert_eq!(all.factorizations, first.factorizations);
 }
 
 /// A pulse of nanoseconds next to an end of an interval of 10 s is not skipped either. The triangle brings

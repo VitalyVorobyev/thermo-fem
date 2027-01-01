@@ -132,6 +132,7 @@ impl Scalar<'_> {
                     Stage { duration: d * step, time: end, temperature: load / matrix },
                 ]
             }
+            _ => panic!("no formulas for {method:?}"),
         }
     }
 }

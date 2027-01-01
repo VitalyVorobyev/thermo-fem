@@ -276,14 +276,14 @@ impl SymmetricMatrix {
     ///
     /// # Panics
     /// If the matrices have different patterns.
-    pub fn plus_scaled(&self, factor: f64, other: &Self) -> Self {
+    pub(crate) fn plus_scaled(&self, factor: f64, other: &Self) -> Self {
         assert!(self.pattern == other.pattern, "patterns of the matrices");
         let values = self.values.iter().zip(&other.values).map(|(a, b)| a + factor * b).collect();
         Self { pattern: Arc::clone(&self.pattern), values }
     }
 
     /// Zero matrix with the same pattern.
-    pub fn zeroed(&self) -> Self {
+    pub(crate) fn zeroed(&self) -> Self {
         Self { pattern: Arc::clone(&self.pattern), values: vec![0.0; self.values.len()] }
     }
 

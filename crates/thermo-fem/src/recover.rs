@@ -22,12 +22,13 @@ pub struct RegionStress {
 impl RegionStress {
     /// Stress at a node of the mesh, or `None` if it does not belong to the region.
     pub fn at(&self, node: usize) -> Option<[f64; 6]> {
-        self.nodes.binary_search(&node).ok().map(|i| self.values[i])
+        self.nodes.binary_search(&node).ok().and_then(|i| self.values.get(i).copied())
     }
 }
 
 /// The stress cannot be recovered.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum RecoveryError {
     /// The stress belongs to another mesh.
     #[error("expected the stress of {expected} elements, found {found}")]

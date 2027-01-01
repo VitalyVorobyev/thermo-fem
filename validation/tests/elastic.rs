@@ -112,8 +112,10 @@ fn rigid_motions_cause_no_stress_and_no_force() {
                 let force = material.constants.young[0] * largest(values.iter().copied()) * size;
                 let stress = force / (size * size);
                 let largest_stress = |values: &[Vector]| {
+                    let mut given = Displacement::default();
+                    given.values = values.to_vec();
                     problem
-                        .stresses(&Displacement { values: values.to_vec(), ..Default::default() }, None)
+                        .stresses(&given, None)
                         .expect("a value per node")
                         .iter()
                         .flatten()
@@ -775,7 +777,7 @@ fn results_turn_with_the_body() {
         );
 
         let all = |forces: &ForceBalance| {
-            let ForceBalance { supports, pressures, tractions, forces, body_forces, gravity } =
+            let ForceBalance { supports, pressures, tractions, forces, body_forces, gravity, .. } =
                 forces.clone();
             [supports, pressures, tractions, forces, body_forces, gravity]
         };
@@ -862,7 +864,8 @@ fn reactions_of_three_nodes_follow_from_statics() {
             };
             let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
             let found = problem.solve(&loads).expect("valid loads");
-            let ForceBalance { supports, pressures, tractions, forces, body_forces, gravity } = &found.forces;
+            let ForceBalance { supports, pressures, tractions, forces, body_forces, gravity, .. } =
+                &found.forces;
             let scale = largest([pressure_force, traction_force, weight, volume_force, NODE_FORCE]);
             assert_force(pressures["z1"], pressure_force, scale, &format!("{case}: pressure"));
             assert_force(tractions["x1"], traction_force, scale, &format!("{case}: traction"));

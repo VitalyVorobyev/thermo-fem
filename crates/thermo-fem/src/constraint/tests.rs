@@ -3,8 +3,8 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use thermo_fem::assembly::SymmetricMatrix;
-use thermo_fem::constraint::Elimination;
+use super::Elimination;
+use crate::assembly::SymmetricMatrix;
 
 /// Reproducible pseudo-random bits from a key (SplitMix64).
 fn bits(key: usize) -> u64 {
@@ -212,4 +212,31 @@ fn misuse_panics() {
             "reactions, size {size}"
         );
     }
+}
+
+/// Patterns of vector problems share the structure of a block of rows, which the reduced matrix must not rely on.
+#[test]
+fn single_components_of_a_block_can_be_prescribed() {
+    let groups = [[0, 1, 2], [1, 2, 4], [2, 3, 4]];
+    let mut full = SymmetricMatrix::with_block_pattern(5, 3, groups.iter().map(|group| group.as_slice()));
+    let unknowns = groups.map(|group| std::array::from_fn::<_, 9, _>(|i| 3 * group[i / 3] + i % 3));
+    let value = |i: usize, j: usize| integer(100 * i.min(j) + i.max(j), 9);
+    full.add(&unknowns, |k| Ok::<_, ()>(unknowns[k].map(|i| unknowns[k].map(|j| value(i, j)))))
+        .expect("no local matrix fails");
+
+    // One, two and three components of a node.
+    let elimination = Elimination::new(15, &[1, 3, 5, 6, 7, 8]);
+    let reduced = elimination.reduce_matrix(&full);
+    let free = elimination.free();
+    assert_eq!(free, [0, 2, 4, 9, 10, 11, 12, 13, 14]);
+    let mut kept = Vec::new();
+    for (row, &i) in free.iter().enumerate() {
+        for (column, &j) in free.iter().enumerate().skip(row) {
+            let shared = groups.iter().filter(|g| g.contains(&(i / 3)) && g.contains(&(j / 3))).count();
+            if shared > 0 {
+                kept.push((row, column, shared as f64 * value(i, j)));
+            }
+        }
+    }
+    assert!(reduced == matrix(free.len(), &kept));
 }

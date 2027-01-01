@@ -43,7 +43,7 @@ impl<'a> Structure<'a> {
 }
 
 /// Linear solver for symmetric positive definite matrices.
-pub trait LinearSolver {
+pub trait LinearSolver: Send + Sync {
     /// Prepares for all matrices with the pattern of `matrix`.
     fn analyse(
         &self,
@@ -95,8 +95,6 @@ pub struct Solution {
     /// `‖f - K x‖ / (‖K‖ ‖x‖ + ‖f‖)` in the maximum norm: the relative change of matrix and load for which `values`
     /// is the exact solution. Zero if the load is zero.
     pub backward_error: f64,
-    /// `‖f - K x‖ / ‖f‖` in the Euclidean norm, for information. Zero if the load is zero.
-    pub relative_residual: f64,
 }
 
 /// A linear system could not be solved.
@@ -122,7 +120,10 @@ pub enum SolveError {
     /// The matrix is not positive definite, or so close to a singular one that rounding decides the solution. The
     /// usual cause is a body whose temperature or position nothing fixes. Rounding can hide such a case, so it
     /// must also be excluded before solving.
-    #[error("the matrix is not positive definite, found at unknown {unknown}")]
+    #[error(
+        "the matrix is not positive definite: a temperature or position is not held, or so weakly that rounding \
+         decides the solution"
+    )]
     NotPositiveDefinite {
         /// Unknown whose elimination failed. The cause may lie elsewhere in the same connected part.
         unknown: usize,
@@ -204,20 +205,16 @@ fn solve_scaled(
 
 /// Computes how well `values` solve the system, and rejects them if that is not good enough.
 fn accept(matrix: &SymmetricMatrix, load: &[f64], values: Vec<f64>) -> Result<Solution, SolveError> {
-    // Squares of the unscaled values could overflow.
-    let euclidean =
-        |values: &[f64], scale: f64| values.iter().map(|value| (value / scale).powi(2)).sum::<f64>().sqrt();
     let load_size = largest(load);
     if load_size == 0.0 && largest(&values) == 0.0 {
-        return Ok(Solution { values, backward_error: 0.0, relative_residual: 0.0 });
+        return Ok(Solution { values, backward_error: 0.0 });
     }
     let residual: Vec<_> = load.iter().zip(matrix.multiply(&values)).map(|(f, kx)| f - kx).collect();
     // `f64::max` would drop NaN.
     let is_finite = values.iter().chain(&residual).all(|value| value.is_finite());
     let backward_error = largest(&residual) / (matrix.norm() * largest(&values) + load_size);
     if is_finite && backward_error <= MAX_BACKWARD_ERROR {
-        let relative_residual = euclidean(&residual, load_size) / euclidean(load, load_size);
-        Ok(Solution { values, backward_error, relative_residual })
+        Ok(Solution { values, backward_error })
     } else {
         let backward_error = if is_finite { backward_error } else { f64::INFINITY };
         Err(SolveError::Inaccurate { backward_error })
@@ -239,7 +236,6 @@ mod tests {
         let e = 2_f64.powi(-47);
         let solution = result(1.0 + e).expect("3.6e-15 is accepted");
         assert!((solution.backward_error / (e / 2.0) - 1.0).abs() < 1e-9);
-        assert!((solution.relative_residual / (e * 2.5_f64.sqrt()) - 1.0).abs() < 1e-9);
         let e = 2_f64.powi(-45);
         match result(1.0 + e) {
             Err(SolveError::Inaccurate { backward_error }) => {
@@ -251,7 +247,8 @@ mod tests {
             let load = [scale, scale];
             let solution =
                 accept(&matrix, &load, vec![scale * (1.0 + 2_f64.powi(-47)), scale]).expect("accurate");
-            assert!((1e-15..1e-13).contains(&solution.relative_residual), "{:e}", solution.relative_residual);
+            // The scale is no power of two, so a few errors of 2⁻⁵³ add to the one of 2⁻⁴⁷.
+            assert!((solution.backward_error * 2_f64.powi(48) - 1.0).abs() < 0.05, "{scale:e}");
         }
         for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
             assert!(matches!(result(x), Err(SolveError::Inaccurate { .. })), "{x}");

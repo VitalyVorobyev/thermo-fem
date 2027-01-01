@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::{
-    Case, HeatBalance, Instant, STEFAN_BOLTZMANN, SteadyTemperature, System, ThermalError, ThermalLoads,
-    face_array, integrate_surface,
+    Case, HeatBalance, Instant, STEFAN_BOLTZMANN, SteadyTemperature, System, TemperatureChange, ThermalError,
+    ThermalLoads, face_array, integrate_surface,
 };
 use crate::assembly::SymmetricMatrix;
 use crate::element::quadrature::TRI_7;
@@ -481,7 +481,7 @@ impl System<'_> {
         state: &[f64],
         change: &ThermalLoads<'_>,
         analysis: &dyn Analysis,
-    ) -> Result<SteadyTemperature, ThermalError> {
+    ) -> Result<TemperatureChange, ThermalError> {
         let case = Case { loads: change, reference: 0.0, is_change: true };
         let (mut load, mut heat) = self.load(case, Instant::Steady)?;
         let (values, owners) = self.prescribed_values(case, Instant::Steady)?;
@@ -522,7 +522,7 @@ impl System<'_> {
         heat.add_prescribed(&owners, &self.elimination.reactions(&tangent, &load, &response));
         self.add_exchange(case, Instant::Steady, &response, &mut heat)?;
         let backward_error = solution.backward_error;
-        Ok(SteadyTemperature { values: response, heat, backward_error, corrections: Vec::new() })
+        Ok(TemperatureChange { values: response, heat, backward_error })
     }
 }
 

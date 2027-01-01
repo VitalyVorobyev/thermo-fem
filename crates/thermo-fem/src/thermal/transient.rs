@@ -17,6 +17,7 @@ use crate::mesh::{Elements, Mesh, Region};
 
 /// Method of time integration. Both damp the fastest modes and need one matrix per step size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum TimeMethod {
     /// Trapezoidal rule followed by a second-order backward difference: second order.
     #[default]
@@ -36,6 +37,7 @@ pub struct Interval {
 
 /// Effort of an integration with automatic steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct StepStatistics {
     /// Steps of the result.
     pub accepted: usize,
@@ -59,6 +61,7 @@ pub struct TransientConduction<'a> {
 
 /// Temperature at one point in time.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct TransientTemperature {
     /// Time in s.
     pub time: f64,
@@ -164,6 +167,12 @@ fn is_same_step(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * b
 }
 
+impl std::fmt::Debug for TransientConduction<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransientConduction").field("solver", &self.solver_name()).finish_non_exhaustive()
+    }
+}
+
 impl<'a> TransientConduction<'a> {
     /// Checks the model and assembles its matrices. `capacities` holds the heat capacity per volume `ρ c` in
     /// J/(m³ K) of every region.
@@ -227,13 +236,31 @@ impl<'a> TransientConduction<'a> {
         method: TimeMethod,
         mut output: impl FnMut(&TransientTemperature),
     ) -> Result<(), ThermalError> {
+        self.try_solve(initial, loads, intervals, method, |state| {
+            output(state);
+            Ok(())
+        })
+    }
+
+    /// Like [`solve`](Self::solve), but ends as soon as `output` returns an error, for example because a result cannot be stored.
+    ///
+    /// # Errors
+    /// Those of `solve` and that of `output`.
+    pub fn try_solve<E: From<ThermalError>>(
+        &self,
+        initial: Value<'_>,
+        loads: &ThermalLoads<'_>,
+        intervals: &[Interval],
+        method: TimeMethod,
+        mut output: impl FnMut(&TransientTemperature) -> Result<(), E>,
+    ) -> Result<(), E> {
         let method = match method {
             TimeMethod::TrBdf2 => TR_BDF2,
             TimeMethod::BackwardEuler => BACKWARD_EULER,
         };
         for (index, interval) in intervals.iter().enumerate() {
             if interval.steps == 0 {
-                return Err(ThermalError::Interval(index));
+                return Err(ThermalError::Interval(index).into());
             }
         }
         let ends: Vec<f64> = intervals.iter().map(|interval| interval.end).collect();
@@ -253,7 +280,7 @@ impl<'a> TransientConduction<'a> {
         let first_step = step_sizes.first().copied().unwrap_or(1.0);
         let mut flows = self.begin_interval(&mut state, case, jump_distance(0.0, first_step))?;
         state.stored = self.stored(&state.values, case, &initial);
-        output(&state, case);
+        output(&state, case)?;
 
         let mut matrices: Vec<StepMatrix> = Vec::new();
         for (index, interval) in intervals.iter().enumerate() {
@@ -288,7 +315,7 @@ impl<'a> TransientConduction<'a> {
                 flows = self.accept(&mut state, &mut case, attempt, time, step, &method);
                 self.system.check_result(&state.values, case.reference, &state.heat)?;
                 state.stored = self.stored(&state.values, case, &initial);
-                output(&state, case);
+                output(&state, case)?;
             }
         }
         Ok(())

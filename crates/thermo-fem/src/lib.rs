@@ -2,9 +2,12 @@
 //! thermo-elasticity on tetrahedral meshes.
 //!
 //! All quantities are in SI units and temperatures are absolute (kelvin).
+//!
+//! Most programs need only [`mesh`], [`material`], [`thermal`], [`elastic`], [`recover`] and [`surface`], and a solver from [`linsolve`]. The
+//! modules [`assembly`] and [`element`] and the traits in [`linsolve`] are for solvers and evaluations of your own. They change more often between versions.
 
 pub mod assembly;
-pub mod constraint;
+mod constraint;
 pub mod elastic;
 pub mod element;
 mod integrate;

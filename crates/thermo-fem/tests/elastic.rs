@@ -421,12 +421,12 @@ fn solve(mesh: &Mesh, model: &ElasticModel, loads: &ElasticLoads<'_>) -> Result<
 }
 
 fn model_error(mesh: &Mesh, model: &ElasticModel) -> ElasticError {
-    Elastostatics::new(mesh, model, &SparseCholesky).err().expect("invalid model")
+    Elastostatics::new(mesh, model, &SparseCholesky).expect_err("invalid model")
 }
 
 /// Largest component of the forces in a balance, as the scale of their errors.
 fn largest_force(forces: &ForceBalance) -> f64 {
-    let ForceBalance { supports, pressures, tractions, forces, body_forces, gravity } = forces;
+    let ForceBalance { supports, pressures, tractions, forces, body_forces, gravity, .. } = forces;
     let all = [supports, pressures, tractions, forces, body_forces, gravity];
     all.into_iter().flat_map(|f| f.values()).flatten().fold(0.0, |max: f64, v| max.max(v.abs()))
 }
@@ -791,14 +791,13 @@ fn every_region_has_its_own_weight() {
 /// Every map has its own decimal digit, so that a missing or repeated one shows.
 #[test]
 fn balance_adds_all_forces() {
-    let forces = ForceBalance {
-        supports: named([("a", [-1.0, 1.0, 2.0]), ("b", [3.0, 1.0, 0.0])]),
-        pressures: named([("a", [30.0, -20.0, 10.0])]),
-        tractions: named([("c", [400.0, 500.0, -600.0])]),
-        forces: named([("a", [7e3, -8e3, 9e3])]),
-        body_forces: named([("body", [2e4, 3e4, 4e4])]),
-        gravity: named([("body", [0.0, 0.0, -1e5]), ("other", [0.0, 5e5, -2e5])]),
-    };
+    let mut forces = ForceBalance::default();
+    forces.supports = named([("a", [-1.0, 1.0, 2.0]), ("b", [3.0, 1.0, 0.0])]);
+    forces.pressures = named([("a", [30.0, -20.0, 10.0])]);
+    forces.tractions = named([("c", [400.0, 500.0, -600.0])]);
+    forces.forces = named([("a", [7e3, -8e3, 9e3])]);
+    forces.body_forces = named([("body", [2e4, 3e4, 4e4])]);
+    forces.gravity = named([("body", [0.0, 0.0, -1e5]), ("other", [0.0, 5e5, -2e5])]);
     assert_eq!(forces.imbalance(), [27432.0, 522482.0, -251588.0]);
     assert_eq!(ForceBalance::default().imbalance(), [0.0; 3]);
 }
@@ -1304,7 +1303,9 @@ fn loads_do_not_depend_on_time() {
 
 /// Displacement given by its values at the nodes alone.
 fn nodal(values: Vec<[f64; 3]>) -> Displacement {
-    Displacement { values, ..Default::default() }
+    let mut displacement = Displacement::default();
+    displacement.values = values;
+    displacement
 }
 
 #[test]

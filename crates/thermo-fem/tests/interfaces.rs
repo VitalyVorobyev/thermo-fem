@@ -171,7 +171,7 @@ fn matrix_of_an_interface_by_hand() {
                 assert_eq!(found.heat.interfaces.keys().collect::<Vec<_>>(), ["joint"]);
                 let expected = if reversed { -through } else { through };
                 assert_close(found.heat.interfaces["joint"], expected, 100.0, &format!("{case}: interface"));
-                assert_close(found.heat.imbalance(), 0.0, found.heat.total_inflow().max(100.0), &case);
+                assert_close(found.heat.net_flow(), 0.0, found.heat.total_inflow().max(100.0), &case);
             }
         }
     }
@@ -210,7 +210,7 @@ fn resistances_in_series() {
         assert_close(found.heat.interfaces["joint"], through, 50.0, "interface");
         // The heat through the interface stays in the body.
         assert_close(found.heat.total_inflow(), 50.0, 50.0, "total inflow");
-        assert_close(found.heat.imbalance(), 0.0, 50.0, "imbalance");
+        assert_close(found.heat.net_flow(), 0.0, 50.0, "imbalance");
     }
 }
 
@@ -321,6 +321,7 @@ fn step(method: TimeMethod, h: f64, start: [f64; 2]) -> ([f64; 2], f64) {
             );
             (end, h * (w * (jump(start) + jump(middle)) + d * jump(end)))
         }
+        _ => panic!("no formulas for {method:?}"),
     }
 }
 
@@ -338,7 +339,7 @@ fn assert_state(mesh: &Mesh, found: &TransientTemperature, case: &str) {
     assert_close(heat.prescribed["origin"] - through, stored[0], 2000.0, &format!("{case}: lower part"));
     assert_close(heat.prescribed["tip"] + through, stored[1], 2000.0, &format!("{case}: upper part"));
     assert_close(found.stored, stored[0] + stored[1], 2000.0, &format!("{case}: stored"));
-    assert_close(heat.imbalance(), found.stored, 2000.0, &format!("{case}: all heat"));
+    assert_close(heat.net_flow(), found.stored, 2000.0, &format!("{case}: all heat"));
 }
 
 /// Every step against the formulas of both methods, over two intervals with different steps. The steps are long, so that
@@ -455,7 +456,7 @@ fn insulated_parts_reach_a_common_temperature() {
 }
 
 fn model_error(mesh: &Mesh, model: &ConductionModel) -> ThermalError {
-    SteadyConduction::new(mesh, model, &SparseCholesky).err().expect("invalid model")
+    SteadyConduction::new(mesh, model, &SparseCholesky).expect_err("invalid model")
 }
 
 /// Every split surface needs a conductance, and no other one can have it.

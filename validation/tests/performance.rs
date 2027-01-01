@@ -2,7 +2,7 @@
 
 #![allow(clippy::print_stdout, reason = "measured sizes, shown with --nocapture")]
 
-use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use thermo_fem::assembly::SymmetricMatrix;
 use thermo_fem::elastic::{ElasticModel, Elastostatics};
@@ -16,8 +16,8 @@ use validation::reference_path;
 /// Analyses a matrix but does not factorize it.
 #[derive(Default)]
 struct Predict {
-    unknowns: Cell<usize>,
-    bytes: Cell<usize>,
+    unknowns: AtomicUsize,
+    bytes: AtomicUsize,
 }
 
 impl LinearSolver for Predict {
@@ -26,9 +26,10 @@ impl LinearSolver for Predict {
         matrix: &SymmetricMatrix,
         structure: &Structure<'_>,
     ) -> Result<Box<dyn Analysis>, SolveError> {
-        self.unknowns.set(matrix.size());
-        self.bytes.set(SparseCholesky.analyse(matrix, structure)?.factor_bytes());
-        Err(SolveError::OutOfMemory { bytes: self.bytes.get() })
+        let bytes = SparseCholesky.analyse(matrix, structure)?.factor_bytes();
+        self.unknowns.store(matrix.size(), Ordering::Relaxed);
+        self.bytes.store(bytes, Ordering::Relaxed);
+        Err(SolveError::OutOfMemory { bytes })
     }
 }
 
@@ -42,7 +43,7 @@ fn predicted(mesh: &Mesh, held: &'static str) -> (usize, usize) {
     };
     let solver = Predict::default();
     assert!(Elastostatics::new(mesh, &model, &solver).is_err(), "nothing is factorized");
-    (solver.unknowns.get(), solver.bytes.get())
+    (solver.unknowns.into_inner(), solver.bytes.into_inner())
 }
 
 /// The limits are 5 % above the sizes measured when the order of elimination was chosen, so that a worse order is noticed. For the cube and the plate, a prototype of

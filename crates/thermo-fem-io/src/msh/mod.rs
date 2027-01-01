@@ -8,7 +8,7 @@ mod cursor;
 mod sections;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cursor::Cursor;
 use sections::{Contents, ElementBlock, Shape};
@@ -40,7 +40,7 @@ pub enum MshError {
     #[error("cannot read {path}: {source}")]
     Io {
         /// Path as given.
-        path: String,
+        path: PathBuf,
         /// Cause.
         source: std::io::Error,
     },
@@ -126,8 +126,7 @@ const KINDS: [&str; 4] = ["point", "curve", "surface", "volume"];
 /// Reads a `.msh` 4.1 file. Coordinates are taken as metres.
 pub fn read_msh(path: impl AsRef<Path>) -> Result<Mesh, MshError> {
     let path = path.as_ref();
-    let bytes =
-        std::fs::read(path).map_err(|source| MshError::Io { path: path.display().to_string(), source })?;
+    let bytes = std::fs::read(path).map_err(|source| MshError::Io { path: path.into(), source })?;
     parse_msh(&bytes)
 }
 

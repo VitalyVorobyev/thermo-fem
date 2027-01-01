@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use thermo_fem::linsolve::{ConjugateGradients, LinearSolver, SparseCholesky};
+use thermo_fem::linsolve::{ConjugateGradients, LinearSolver, SolveError, SparseCholesky};
 use thermo_fem::material::Conductivity;
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem::thermal::{
@@ -43,7 +43,7 @@ fn solve(
 }
 
 fn model_error(mesh: &Mesh, model: &ConductionModel) -> ThermalError {
-    SteadyConduction::new(mesh, model, &SparseCholesky).err().expect("invalid model")
+    SteadyConduction::new(mesh, model, &SparseCholesky).expect_err("invalid model")
 }
 
 /// The constant follows from the defining constants of the SI: Planck, Boltzmann and the speed of light.
@@ -195,7 +195,7 @@ fn one_linear_element_by_hand() {
     assert_close(found.heat.radiation["front"], radiation, source, "radiation");
     assert_close(found.heat.sources["body"], source, source, "source");
     assert_close(found.heat.prescribed["bottom"], -source - radiation, source, "bottom");
-    assert!(found.heat.imbalance().abs() <= 1e-9 * found.heat.total_inflow(), "{:?}", found.heat);
+    assert!(found.heat.net_flow().abs() <= 1e-9 * found.heat.total_inflow(), "{:?}", found.heat);
 
     let slope = RadiatingElement::LINK
         + 4.0 * e * SIGMA * area * sum(3, RadiatingElement::FRONT, |[_, _, c]| (c + 1.0) * (c + 2.0)) / 420.0;
@@ -268,7 +268,7 @@ fn response_of_one_linear_element_by_hand() {
         let top = load / (link + with_3);
         let radiation = from_surroundings * s - row[0] * b[0] - row[1] * b[1] - row[2] * top;
 
-        let found = problem.respond(&loads, &state, &change).expect("valid change");
+        let found = problem.respond(&loads, &state.values, &change).expect("valid change");
         assert_eq!(found.values[..3], b, "{case}: prescribed changes are kept as they are");
         assert_close(found.values[3], top, top.abs(), &case);
         let scale = radiation.abs().max((p / 6.0).abs());
@@ -281,7 +281,7 @@ fn response_of_one_linear_element_by_hand() {
             scale,
             &format!("{case}: bottom"),
         );
-        assert!(found.heat.imbalance().abs() <= 1e-9 * scale, "{case}: {:?}", found.heat);
+        assert!(found.heat.net_flow().abs() <= 1e-9 * scale, "{case}: {:?}", found.heat);
     }
     // The state is an input, so it is the same before and after.
     assert_eq!(state, problem.solve(&loads).expect("valid loads"));
@@ -352,7 +352,7 @@ fn uniform_body_with_radiation_and_convection() {
             if let Some(expected) = convection {
                 assert_close(found.heat.convection["skin"], expected, scale, &format!("{case}: convection"));
             }
-            assert_close(found.heat.imbalance(), 0.0, scale, &format!("{case}: balance"));
+            assert_close(found.heat.net_flow(), 0.0, scale, &format!("{case}: balance"));
             assert!(!found.corrections.is_empty(), "{case}: Newton's method was used");
         }
     }
@@ -440,18 +440,16 @@ fn radiation_of_a_quadratic_element() {
     let error = (found.heat.radiation["front"] - expected).abs() / (0.7 * SIGMA * emitted);
     assert!(error <= LIMIT, "{error:e}: {} instead of {expected}", found.heat.radiation["front"]);
     let inflow = found.heat.total_inflow();
-    assert!(found.heat.imbalance().abs() <= 1e-9 * inflow, "{:?}", found.heat);
+    assert!(found.heat.net_flow().abs() <= 1e-9 * inflow, "{:?}", found.heat);
 }
 
 #[test]
 fn balance_includes_radiation() {
-    let heat = HeatBalance {
-        prescribed: named([("a", -7.0)]),
-        radiation: named([("a", -4.0), ("b", 2.0)]),
-        sources: named([("body", 8.0)]),
-        ..Default::default()
-    };
-    assert_eq!((heat.imbalance(), heat.total_inflow()), (-1.0, 10.0));
+    let mut heat = HeatBalance::default();
+    heat.prescribed = named([("a", -7.0)]);
+    heat.radiation = named([("a", -4.0), ("b", 2.0)]);
+    heat.sources = named([("body", 8.0)]);
+    assert_eq!((heat.net_flow(), heat.total_inflow()), (-1.0, 10.0));
 }
 
 /// Elements 101 and 102 share the face `joint` with the node tags 20, 30, 40. `front` and `back` are faces of the first
@@ -556,10 +554,11 @@ fn surroundings_belong_to_radiating_surfaces() {
     for (loads, expected) in
         [(without, ("back", missing)), (more, ("bottom", extra)), (elsewhere, ("nowhere", extra))]
     {
-        let results = [problem.solve(&loads), problem.respond(&valid_loads(), &state, &loads)];
+        let results =
+            [problem.solve(&loads).err(), problem.respond(&valid_loads(), &state.values, &loads).err()];
         for result in results {
             match result {
-                Err(ThermalError::Mismatch { name, problem, .. }) => {
+                Some(ThermalError::Mismatch { name, problem, .. }) => {
                     assert_eq!((name.as_str(), problem), expected);
                 }
                 other => panic!("{expected:?}: {other:?}"),
@@ -569,15 +568,21 @@ fn surroundings_belong_to_radiating_surfaces() {
     // The other quantities of a change are checked as well.
     let mut change = valid_loads();
     change.ambient.clear();
-    let result = problem.respond(&valid_loads(), &state, &change);
+    let result = problem.respond(&valid_loads(), &state.values, &change);
     assert!(matches!(&result, Err(ThermalError::Mismatch { name, .. }) if name == "front"), "{result:?}");
     let mut change = valid_loads();
     change.sources.insert("nowhere".into(), value);
-    let result = problem.respond(&valid_loads(), &state, &change);
+    let result = problem.respond(&valid_loads(), &state.values, &change);
     assert!(
         matches!(&result, Err(ThermalError::UnknownName { name, .. }) if name == "nowhere"),
         "{result:?}"
     );
+    // The state can come from elsewhere.
+    let change = valid_loads();
+    let result = problem.respond(&valid_loads(), &state.values[1..], &change);
+    assert!(matches!(&result, Err(ThermalError::StateSize { expected: 5, found: 4 })), "{result:?}");
+    let result = problem.respond(&valid_loads(), &[f64::NAN; 5], &change);
+    assert!(matches!(&result, Err(ThermalError::Solve(SolveError::NotFinite(_)))), "{result:?}");
 }
 
 /// The surroundings have an absolute temperature. Its change can be zero or negative, but has to be a number.
@@ -592,16 +597,16 @@ fn surroundings_have_a_positive_temperature() {
         for value in [Value::Uniform(bad), Value::Function(&partly)] {
             let mut loads = valid_loads();
             loads.surroundings.insert("front".into(), value);
-            let mut results = vec![problem.solve(&loads)];
-            let response = problem.respond(&valid_loads(), &state, &loads);
+            let mut results = vec![problem.solve(&loads).err()];
+            let response = problem.respond(&valid_loads(), &state.values, &loads);
             if bad.is_finite() {
                 assert!(response.is_ok(), "a change by {bad} K: {response:?}");
             } else {
-                results.push(response);
+                results.push(response.err());
             }
             for result in results {
                 match result {
-                    Err(ThermalError::InvalidValue { name, value: reported, at, .. }) => {
+                    Some(ThermalError::InvalidValue { name, value: reported, at, .. }) => {
                         assert_eq!((name.as_str(), reported.to_bits()), ("front", bad.to_bits()));
                         if let Value::Function(f) = value {
                             assert_eq!(f(at).to_bits(), bad.to_bits(), "not the value at {at:?}");
@@ -644,9 +649,11 @@ fn steady_surroundings_do_not_depend_on_time() {
     for value in [Value::Table(&[(0.0, 300.0), (1.0, 310.0)]), Value::History(&history)] {
         let mut loads = valid_loads();
         loads.surroundings.insert("back".into(), value);
-        for result in [problem.solve(&loads), problem.respond(&valid_loads(), &state, &loads)] {
+        for result in
+            [problem.solve(&loads).err(), problem.respond(&valid_loads(), &state.values, &loads).err()]
+        {
             match result {
-                Err(ThermalError::TimeDependent { name, .. }) => assert_eq!(name, "back"),
+                Some(ThermalError::TimeDependent { name, .. }) => assert_eq!(name, "back"),
                 other => panic!("{value:?}: {other:?}"),
             }
         }
@@ -666,7 +673,7 @@ fn changes_at_shared_nodes_need_to_be_equal() {
     let change = |bottom: f64, back: f64| {
         let mut change = valid_loads();
         change.temperatures = named([("bottom", Value::Uniform(bottom)), ("back", Value::Uniform(back))]);
-        problem.respond(&loads, &state, &change)
+        problem.respond(&loads, &state.values, &change)
     };
     for equal in [0.0, 1.0, -1.0] {
         assert!(change(equal, equal).is_ok(), "{equal}");
@@ -696,7 +703,7 @@ fn changes_at_shared_nodes_may_differ_by_rounding() {
     assert!(wave([1.0, 0.0, 0.0]) != 0.0);
     let mut change = valid_loads();
     change.temperatures = named([("bottom", Value::Uniform(0.0)), ("back", Value::Function(&wave))]);
-    let response = problem.respond(&loads, &state, &change).expect("equal up to rounding");
+    let response = problem.respond(&loads, &state.values, &change).expect("equal up to rounding");
     assert_close(response.values[4], 1.0, 1.0, "at the third node");
 }
 
@@ -839,9 +846,9 @@ fn load_cases_do_not_influence_each_other() {
         let change = valid_loads();
         let other = problem.solve(&cases[(case + 1) % 3]).expect("valid loads");
         let [here, elsewhere] = [(&cases[case], &found), (&cases[(case + 1) % 3], &other)]
-            .map(|(loads, state)| problem.respond(loads, state, &change).expect("valid change"));
+            .map(|(loads, state)| problem.respond(loads, &state.values, &change).expect("valid change"));
         let fresh = SteadyConduction::new(&mesh, &model, &SparseCholesky).expect("valid model");
-        let expected = fresh.respond(&cases[case], expected, &change).expect("valid change");
+        let expected = fresh.respond(&cases[case], &expected.values, &change).expect("valid change");
         for (a, b) in here.values.iter().zip(&expected.values) {
             assert!((a - b).abs() <= 1e-10 * 300.0, "step {step}, case {case}: {a} instead of {b}");
         }

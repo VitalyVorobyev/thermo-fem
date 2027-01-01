@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use thermo_fem::mesh::{Elements, Mesh};
 use thermo_fem::recover::{RegionStress, von_mises};
 
 /// Values of a field, one per node or element in mesh order.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum FieldValues<'a> {
     /// One number each.
     Scalar(&'a [f64]),
@@ -40,7 +41,7 @@ pub enum VtuError {
     #[error("cannot write {path}: {source}")]
     Io {
         /// Path as given.
-        path: String,
+        path: PathBuf,
         /// Cause.
         source: std::io::Error,
     },
@@ -95,7 +96,7 @@ pub fn write_vtu(
         write_grid(&mut out, mesh, node_fields, element_fields)?;
         out.flush()
     };
-    write().map_err(|source| VtuError::Io { path: path.display().to_string(), source })
+    write().map_err(|source| VtuError::Io { path: path.into(), source })
 }
 
 /// Writes a ParaView collection (PVD): the times in s of several result files, which then open as one animation.
@@ -109,7 +110,7 @@ pub fn write_collection(path: impl AsRef<Path>, files: &[(f64, String)]) -> Resu
     }
     xml += "</Collection>\n</VTKFile>\n";
     let path = path.as_ref();
-    std::fs::write(path, xml).map_err(|source| VtuError::Io { path: path.display().to_string(), source })
+    std::fs::write(path, xml).map_err(|source| VtuError::Io { path: path.into(), source })
 }
 
 fn check(
