@@ -57,7 +57,7 @@ parts must match at their interface.
 | `thermo-fem-io` | Gmsh meshes, problem files, VTU and CSV results |
 | `thermo-fem-cli` | The program `thermo-fem`, which solves a problem file |
 
-From a copy of this repository, `cargo install --path crates/thermo-fem-cli` installs the program. They need Rust 1.90 or newer and nothing else.
+`cargo add thermo-fem thermo-fem-io` adds the libraries to a Rust program. From a copy of this repository, `cargo install --path crates/thermo-fem-cli` installs the program. They need Rust 1.90 or newer and nothing else.
 
 ## Documentation
 
