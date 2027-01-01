@@ -1,8 +1,8 @@
 //! Conditions of a tie as weights of nodes, and the unknowns that they eliminate (book chapter "Ties").
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::{Mesh, Pair, TiedFace, add, cross, dot, length, scaled, sub, tangents};
+use super::{Face, Mesh, Pair, TiedFace, add, cross, dot, length, scaled, sub, tangents};
 use crate::element::{ReferenceElement, Tri3};
 use crate::integrate::face_array;
 
@@ -14,6 +14,8 @@ const MIN_CONTACT: f64 = 1e-3;
 const MIN_PIVOT: f64 = 0.3;
 /// Largest coefficient of a mid-edge function in a vertex function. It is 1/12 on flat faces that are covered entirely.
 const MAX_COEFFICIENT: f64 = 0.35;
+/// Smallest share of a face that has to be covered for conditions at its edges, because the functions `ψ` grow as the common part shrinks.
+const MIN_EDGE_SHARE: f64 = 0.5;
 /// Largest number of rings of neighbours around a vertex that take over its multiplier.
 const MAX_RINGS: usize = 6;
 /// Vertices that move less than this, relative to the longest edge there, stay where they are.
@@ -28,6 +30,8 @@ pub(crate) struct Multiplier {
     pub weights: BTreeMap<usize, f64>,
     /// `∫ μ dA` in m².
     pub area: f64,
+    /// Functions of vertices that `μ` consists of, and their factors. More than one if the vertex has taken over multipliers of others.
+    pub functions: BTreeMap<usize, f64>,
     /// `∫ μ φ dA` with the function `φ` of this vertex after the change of unknowns at mid-edge nodes. None if the vertex has no multiplier.
     pub pivot: Option<f64>,
     /// Separate patches of the other surface that the faces around the vertex touch.
@@ -42,6 +46,9 @@ impl Multiplier {
             *self.weights.entry(node).or_default() += factor * weight;
         }
         self.area += factor * other.area;
+        for (&vertex, share) in &other.functions {
+            *self.functions.entry(vertex).or_default() += factor * share;
+        }
     }
 }
 
@@ -51,6 +58,21 @@ pub(crate) struct Edge {
     pub node: usize,
     /// Ends and their coefficients `c`, which are zero for vertices without a multiplier.
     pub ends: [(usize, f64); 2],
+    /// Gives `x` from the other side. None if no face at the edge is covered entirely, or the value is known. Then `x` stays an unknown.
+    pub condition: Option<EdgeCondition>,
+}
+
+/// Condition `∫ ψ (u_d - u_i) dA = 0` with a function `ψ` that is orthogonal to the functions of all vertices and of other edges.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EdgeCondition {
+    /// `∫ ψ N dA` in m² by node, negative on the independent side.
+    pub weights: BTreeMap<usize, f64>,
+    /// `∫ ψ φ_e dA` with the function `φ_e` of the edge.
+    pub pivot: f64,
+    /// `∫ ψ dA` in m².
+    pub area: f64,
+    /// Faces on which `ψ` is not zero, with its factors of their six shape functions.
+    pub functions: Vec<(Face, [f64; 6])>,
 }
 
 /// Conditions of a tie with everything that depends on the numbers of the nodes.
@@ -81,6 +103,7 @@ impl Weights {
                 node,
                 weights: BTreeMap::new(),
                 area: 0.0,
+                functions: BTreeMap::from([(node, 1.0)]),
                 pivot: None,
                 contacts: BTreeSet::new(),
                 normal: [0.0; 3],
@@ -107,14 +130,18 @@ impl Weights {
         }
         let patches = patches(mesh, pairs);
         let mut pivots = vec![0.0; vertices.len()];
+        // `∫ N_k N dA` of each covered face with its own shape functions and those of the faces opposite.
+        let mut quadratic = Vec::new();
         for face in dependent {
             let Some(pairs) = pairs_of.get(&(face.face.element, face.face.local)) else { continue };
             // `∫ λ_i N dA` of the dependent nodes and of each independent face, and `∫ λ_i λ_j dA`.
             let mut own = [[0.0; N]; 3];
             let mut mass = [[0.0; 3]; 3];
             let mut others = Vec::new();
+            let (mut shapes, mut opposite) = ([[0.0; N]; N], Vec::new());
             for Pair { faces: [_, other], points } in pairs.iter().copied() {
                 let mut sums = [[0.0; N]; 3];
+                let mut products = [[0.0; N]; N];
                 for point in points {
                     let [xi, other_xi] = point.xi;
                     let (linear, shape, other) = (Tri3::values(xi), S::values(xi), S::values(other_xi));
@@ -124,8 +151,17 @@ impl Weights {
                         (0..N).for_each(|n| sums[i][n] += weight * other[n]);
                         (0..3).for_each(|j| mass[i][j] += weight * linear[j]);
                     }
+                    for k in 0..if N > 3 { N } else { 0 } {
+                        let weight = shape[k] * point.measure;
+                        (0..N).for_each(|n| shapes[k][n] += weight * shape[n]);
+                        (0..N).for_each(|n| products[k][n] += weight * other[n]);
+                    }
                 }
                 others.push((face_array::<N>(mesh, *other), sums));
+                opposite.push((face_array::<N>(mesh, *other), products));
+            }
+            if N > 3 {
+                quadratic.push((face, shapes, opposite));
             }
             let areas: [f64; 3] = mass.map(|row| row.iter().sum());
             if areas.iter().sum::<f64>() < MIN_SHARE * face.area {
@@ -182,7 +218,8 @@ impl Weights {
             for face in dependent {
                 for (i, ends) in [[0, 1], [1, 2], [0, 2]].into_iter().enumerate() {
                     let node = face.nodes[3 + i];
-                    edges.entry(node).or_insert(Edge { node, ends: ends.map(|end| (face.nodes[end], 0.0)) });
+                    let ends = ends.map(|end| (face.nodes[end], 0.0));
+                    edges.entry(node).or_insert(Edge { node, ends, condition: None });
                 }
             }
         }
@@ -214,6 +251,7 @@ impl Weights {
                 ends.filter(|(end, _)| *end == vertices[i]).for_each(|(_, slot)| *slot = coefficient);
             }
         }
+        add_edge_conditions(&mut edges, &quadratic);
         let neighbours = neighbours.into_iter().map(|near| near.into_iter().collect()).collect();
         Self { multipliers, edges: edges.into_values().collect(), neighbours }
     }
@@ -234,38 +272,67 @@ impl Weights {
         kept: &[bool],
         is_known: impl Fn(usize) -> bool,
     ) -> Option<Self> {
-        // Farther from the next one, an extrapolation would be a guess.
-        const FIRST_RING: usize = 3;
+        let alone = self.alone(kept);
         let mut result = self.clone();
-        // A vertex that serves several contacts only controls their mean, so each of them needs one of its own.
-        let (mut needed, mut held) = (BTreeSet::<usize>::new(), BTreeSet::<usize>::new());
-        for (i, multiplier) in self.multipliers.iter().enumerate() {
-            if kept[i] && multiplier.contacts.len() == 1 {
-                held.extend(&multiplier.contacts);
-            }
-            if kept[i] {
-                needed.extend(&multiplier.contacts);
-            }
-            if !lost(i) {
-                continue;
-            }
-            // Then the other values do not depend on it, only how the heat is counted.
-            let is_known = multiplier.weights.keys().all(|&node| is_known(node));
-            let distance = if is_known { MAX_RINGS } else { FIRST_RING };
-            match self.extrapolation(i, nodes, kept, distance) {
-                Some(others) => {
-                    for (other, factor) in others {
-                        result.multipliers[other].add(factor, multiplier);
-                    }
-                }
-                None if is_known => {}
-                None => return None,
-            }
-            if !is_known {
-                needed.extend(&multiplier.contacts);
+        if !self.controls_contacts(kept, &alone) {
+            return None;
+        }
+        for (i, multiplier) in self.multipliers.iter().enumerate().filter(|(i, _)| lost(*i)) {
+            for (other, factor) in self.heirs(i, nodes, kept, &alone, &is_known)? {
+                result.multipliers[other].add(factor, multiplier);
             }
         }
-        needed.is_subset(&held).then_some(result)
+        Some(result)
+    }
+
+    /// Contacts to which at least one of the vertices that are `kept` belongs alone.
+    pub(crate) fn alone(&self, kept: &[bool]) -> BTreeSet<usize> {
+        let kept = self.multipliers.iter().zip(kept).filter(|(_, kept)| **kept);
+        kept.filter(|(vertex, _)| vertex.contacts.len() == 1)
+            .flat_map(|(v, _)| &v.contacts)
+            .copied()
+            .collect()
+    }
+
+    /// Whether each contact of the vertices that are `kept` is one of those in [`alone`](Self::alone). A vertex that serves several contacts only controls their mean, so each of them needs one of its own.
+    pub(crate) fn controls_contacts(&self, kept: &[bool], alone: &BTreeSet<usize>) -> bool {
+        let mut serving = self.multipliers.iter().zip(kept).filter(|(_, kept)| **kept);
+        serving.all(|(vertex, _)| vertex.contacts.is_subset(alone))
+    }
+
+    /// Largest number of nodes that the value at one vertex depends on, with those that the conditions of edges around it add.
+    pub(super) fn most_coupled(&self) -> usize {
+        let of_edge: HashMap<_, _> = self
+            .edges
+            .iter()
+            .filter_map(|edge| Some((edge.node, &edge.condition.as_ref()?.weights)))
+            .collect();
+        let count = |multiplier: &Multiplier| {
+            let nodes = multiplier.weights.keys();
+            let added = nodes.clone().filter_map(|node| of_edge.get(node)).flat_map(|weights| weights.keys());
+            nodes.chain(added).collect::<HashSet<_>>().len()
+        };
+        self.multipliers.iter().map(count).max().unwrap_or(0)
+    }
+
+    /// Vertices that are `kept` and take over the multiplier of vertex `i`, with their factors. None if there are none near, or a contact of this vertex is not
+    /// in `alone`. If `is_known` accepts all nodes of the condition, nothing is left to determine there, and nobody has to take it over.
+    pub(crate) fn heirs(
+        &self,
+        i: usize,
+        nodes: &[[f64; 3]],
+        kept: &[bool],
+        alone: &BTreeSet<usize>,
+        is_known: impl Fn(usize) -> bool,
+    ) -> Option<Vec<(usize, f64)>> {
+        // Farther from the next one, an extrapolation would be a guess.
+        const FIRST_RING: usize = 3;
+        let vertex = &self.multipliers[i];
+        if vertex.weights.keys().all(|&node| is_known(node)) {
+            // Then the other values do not depend on it, only how the heat or force is counted.
+            return Some(self.extrapolation(i, nodes, kept, MAX_RINGS).unwrap_or_default());
+        }
+        self.extrapolation(i, nodes, kept, FIRST_RING).filter(|_| vertex.contacts.is_subset(alone))
     }
 
     /// Multipliers that are left if those of the vertices that `is_fixed` accepts are spread over their neighbours. Without others near, a condition
@@ -296,13 +363,14 @@ impl Weights {
                 *coefficient = 0.0;
             }
         }
+        result.edges.iter_mut().filter(|edge| is_fixed(edge.node)).for_each(|edge| edge.condition = None);
         Some(result)
     }
 
     /// Weights of vertices near vertex `i` that give the value of every linear function at `i`. In a single row of vertices, they give it
     /// for constants and along the row. None if none of the vertices that are `kept` is within `first` rings. Only common parts of the surfaces connect vertices, because the flux
     /// through one contact says nothing about another.
-    pub(crate) fn extrapolation(
+    fn extrapolation(
         &self,
         i: usize,
         nodes: &[[f64; 3]],
@@ -333,6 +401,55 @@ impl Weights {
         }
         let (weights, _) = linear_weights(&at, SPREAD);
         (!near.is_empty()).then(|| near.into_iter().zip(weights).collect())
+    }
+}
+
+/// Integrals of a dependent face: with its own shape functions, and with those of each face opposite.
+type Integrals<'a, const N: usize> = (&'a TiedFace<N>, [[f64; N]; N], Vec<([usize; N], [[f64; N]; N])>);
+
+/// Gives every edge at a face that is covered a condition (book chapter "Ties").
+///
+/// On each face, `ψ = θ_e - Σ c θ_i` with the functions `θ` that are biorthogonal to the shape functions, `∫ θ_k N_n dA = δ_kn`. So `∫ ψ u_d dA` is the unknown `x` of the edge alone.
+fn add_edge_conditions<const N: usize>(edges: &mut BTreeMap<usize, Edge>, integrals: &[Integrals<'_, N>]) {
+    for (face, shapes, opposite) in integrals {
+        // The shape functions add up to one.
+        if shapes.iter().flatten().sum::<f64>() < MIN_EDGE_SHARE * face.area {
+            continue;
+        }
+        for e in 3..N {
+            let Some(edge) = edges.get_mut(&face.nodes[e]) else { continue };
+            let mut target = [0.0; N];
+            target[e] = 1.0;
+            for (end, coefficient) in edge.ends {
+                face.nodes.iter().position(|&n| n == end).into_iter().for_each(|i| target[i] = -coefficient);
+            }
+            let mut system: Vec<Vec<f64>> = shapes
+                .iter()
+                .zip(target)
+                .map(|(row, target)| row.iter().copied().chain([target]).collect())
+                .collect();
+            let Some(psi) = solve(&mut system) else { continue };
+            // Any factors of the faces would do. Their size makes the function continuous in the mean.
+            let size = face.area / 3.0;
+            let condition = edge.condition.get_or_insert_with(|| EdgeCondition {
+                weights: BTreeMap::new(),
+                pivot: 0.0,
+                area: 0.0,
+                functions: Vec::new(),
+            });
+            condition.pivot += size;
+            for (&n, target) in face.nodes.iter().zip(target).filter(|(_, target)| *target != 0.0) {
+                *condition.weights.entry(n).or_default() += size * target;
+            }
+            for (nodes, products) in opposite {
+                for (n, &other) in nodes.iter().enumerate() {
+                    let integral: f64 = psi.iter().zip(products).map(|(psi, row)| psi * row[n]).sum();
+                    *condition.weights.entry(other).or_default() -= size * integral;
+                }
+            }
+            condition.area += size * target.iter().sum::<f64>();
+            condition.functions.push((face.face, std::array::from_fn(|k| size * psi[k])));
+        }
     }
 }
 
@@ -368,7 +485,8 @@ pub(super) fn close_gaps(
     tie: &Weights,
     is_fixed: impl Fn(usize) -> bool,
 ) {
-    const ITERATIONS: usize = 50;
+    const ITERATIONS: usize = 100;
+    const ACCURACY: f64 = 1e-14;
     let vertices = &tie.multipliers;
     let position = |node: usize| vertices.binary_search_by_key(&node, |multiplier| multiplier.node).ok();
     let given: Vec<_> = vertices.iter().map(|vertex| nodes[vertex.node]).collect();
@@ -377,8 +495,15 @@ pub(super) fn close_gaps(
         length(shift) <= ROUNDING * edges.fold(0.0, f64::max)
     };
     // `∫ μ (x_d - x_i) dA`.
-    let gap = |nodes: &[[f64; 3]], multiplier: &Multiplier| {
-        multiplier.weights.iter().fold([0.0; 3], |sum, (&node, &weight)| add(sum, weight, nodes[node]))
+    let sum = |nodes: &[[f64; 3]], weights: &BTreeMap<usize, f64>| {
+        weights.iter().fold([0.0; 3], |sum, (&node, &weight)| add(sum, weight, nodes[node]))
+    };
+    let gap = |nodes: &[[f64; 3]], multiplier: &Multiplier| sum(nodes, &multiplier.weights);
+    let rest = |nodes: &[[f64; 3]], vertex: &Multiplier| {
+        vertex.pivot.map_or([0.0; 3], |pivot| scaled(-1.0 / pivot, gap(nodes, vertex)))
+    };
+    let rest_of_edge = |nodes: &[[f64; 3]], edge: &Edge| {
+        edge.condition.as_ref().map_or([0.0; 3], |c| scaled(-1.0 / c.pivot, sum(nodes, &c.weights)))
     };
     let shift_all = |nodes: &mut [[f64; 3]], shifts: &[[f64; 3]], along_edge: &dyn Fn(f64) -> f64| {
         for (vertex, &shift) in vertices.iter().zip(shifts) {
@@ -392,27 +517,59 @@ pub(super) fn close_gaps(
         }
     };
 
-    // First the surface moves by a field that is linear on each face, so that it stays smooth: in each step by the mean distance around a vertex. With
-    // the functions `λ` that are not spread, this always converges: the matrix `∫ λ_i λ_j dA` is positive definite, and its rows divided by their sums `∫ λ_i dA` have
-    // no eigenvalue above one.
+    // First the surface moves by a field `s` that is linear on each face, so that it stays smooth: `∫ λ_i s dA` has to cancel the gap. With the functions `λ` that
+    // are not spread, this matrix is symmetric and positive definite. Divided by `∫ λ_i dA`, it has a small condition number, so conjugate gradients take few steps.
+    let free: Vec<_> = before.multipliers.iter().map(|v| v.area > 0.0 && !is_fixed(v.node)).collect();
+    let mean = |values: &[[f64; 3]]| -> Vec<[f64; 3]> {
+        let pairs = before.multipliers.iter().zip(values).zip(&free);
+        pairs.map(|((v, x), free)| if *free { scaled(1.0 / v.area, *x) } else { [0.0; 3] }).collect()
+    };
+    let product = |a: &[[f64; 3]], b: &[[f64; 3]]| {
+        a.iter().zip(b).zip(&free).filter(|(_, free)| **free).map(|((a, b), _)| dot(*a, *b)).sum::<f64>()
+    };
+    let none = vec![[0.0; 3]; nodes.len()];
+    let gaps = before.multipliers.iter().map(|vertex| scaled(-1.0, gap(nodes, vertex)));
+    let mut residual: Vec<_> = gaps.collect();
+    let mut direction = mean(&residual);
+    if direction.iter().enumerate().all(is_rounding)
+        && tie.multipliers.iter().enumerate().all(|(i, v)| is_rounding((i, &rest(nodes, v))))
+        // Edges can bow in turn to both sides, which no function of a vertex notices.
+        && tie.edges.iter().all(|edge| {
+            let [a, b] = edge.ends.map(|(end, _)| nodes[end]);
+            length(rest_of_edge(nodes, edge)) <= ROUNDING * length(sub(b, a))
+        })
+    {
+        return;
+    }
+    let mut shifts = vec![[0.0; 3]; vertices.len()];
+    let mut size = product(&residual, &direction);
+    let smallest = ACCURACY * ACCURACY * size;
     for _ in 0..ITERATIONS {
-        let shift = |vertex: &Multiplier| match vertex.area > 0.0 && !is_fixed(vertex.node) {
-            true => scaled(-1.0 / vertex.area, gap(nodes, vertex)),
-            false => [0.0; 3],
-        };
-        let shifts: Vec<_> = before.multipliers.iter().map(shift).collect();
-        if shifts.iter().enumerate().all(is_rounding) {
+        if size <= smallest || size == 0.0 {
             break;
         }
-        shift_all(nodes, &shifts, &|_| 0.5);
+        let mut moves = none.clone();
+        shift_all(&mut moves, &direction, &|_| 0.5);
+        let images: Vec<_> = before.multipliers.iter().map(|vertex| gap(&moves, vertex)).collect();
+        let step = size / product(&direction, &images);
+        for i in 0..vertices.len() {
+            shifts[i] = add(shifts[i], step, direction[i]);
+            residual[i] = add(residual[i], -step, images[i]);
+        }
+        let means = mean(&residual);
+        let next = product(&residual, &means);
+        for (direction, mean) in direction.iter_mut().zip(means) {
+            *direction = add(mean, next / size, *direction);
+        }
+        size = next;
     }
-    // Then the unknowns of the tie take up the rest exactly.
-    let rest =
-        |vertex: &Multiplier| vertex.pivot.map_or([0.0; 3], |pivot| scaled(-1.0 / pivot, gap(nodes, vertex)));
-    let shifts: Vec<_> = vertices.iter().map(rest).collect();
-    if !shifts.iter().enumerate().all(is_rounding) {
-        shift_all(nodes, &shifts, &|coefficient| coefficient);
+    shift_all(nodes, &shifts, &|_| 0.5);
+    // Then the unknowns of the tie take up the rest exactly, first those of edges, which do not depend on the vertices.
+    for edge in &tie.edges {
+        nodes[edge.node] = add(nodes[edge.node], 1.0, rest_of_edge(nodes, edge));
     }
+    let shifts: Vec<_> = vertices.iter().map(|vertex| rest(nodes, vertex)).collect();
+    shift_all(nodes, &shifts, &|coefficient| coefficient);
 }
 
 /// Function `φ_i + Σ c_e φ_e` of vertex `i` with the functions of the mid-edge nodes `edges` around it, which is orthogonal to the multipliers of all other

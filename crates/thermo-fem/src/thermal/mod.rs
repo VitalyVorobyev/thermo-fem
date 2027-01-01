@@ -19,7 +19,8 @@ use crate::integrate::{self, Point, dot, face_array, length};
 use crate::linsolve::{Analysis, Factorization, LinearSolver, SolveError, Structure, Unknown};
 use crate::material::{Conductivity, HeatCapacity};
 use crate::mesh::{
-    Elements, Face, Facet, LookupError, Mesh, MeshError, Pair, Region, Surface, Tie, TiePoint,
+    Elements, Face, Facet, LookupError, Mesh, MeshError, Pair, Region, SlowChanges, Surface, Tie, TiePoint,
+    Weights, corners_and_middles,
 };
 use crate::table::Table;
 use radiation::Equations;
@@ -218,6 +219,8 @@ struct System<'a> {
     /// Matrix of all nodes, before elimination, without the conduction in `variable`.
     matrix: SymmetricMatrix,
     elimination: Elimination,
+    /// What the ties change for multigrid.
+    slow_changes: SlowChanges,
 }
 
 /// Load case, with the temperature that counts as zero in the calculation.
@@ -816,16 +819,22 @@ impl<'a> System<'a> {
             ),
         };
         let all: BTreeSet<_> = prescribed.values().flatten().copied().collect();
-        let (mut bonded, mut conditions) = (Vec::new(), Vec::new());
+        let (mut bonded, mut conditions, mut bonds) = (Vec::new(), Vec::new(), Vec::new());
         for tie in mesh.ties().iter().filter(|tie| !joints.contains_key(tie.name())) {
             let is_prescribed = |node: usize| all.contains(&node);
             let weights = tie.weights.without(mesh.nodes(), is_prescribed, is_prescribed);
             let weights = weights.ok_or_else(|| ThermalError::Tie(tie.too_coarse()))?;
             bonded.push(tie.name().to_owned());
             conditions.push(Conditions::of_values(&weights));
+            bonds.push((tie, weights));
         }
+        let owners: Vec<_> = (0..mesh.nodes().len()).collect();
+        let entities = corners_and_middles(mesh, &owners);
+        let follows = |weights: &Weights| weights.multipliers.iter().map(|m| m.pivot.is_some()).collect();
+        let bonds = bonds.iter().map(|(tie, weights)| (*tie, weights, follows(weights)));
+        let slow_changes = SlowChanges::new(mesh, &owners, &entities, bonds);
         let all: Vec<_> = all.into_iter().collect();
-        let elimination = Elimination::with_ties(matrix.size(), &all, conditions);
+        let elimination = Elimination::new(matrix.size(), &all, conditions);
         Ok(Self {
             mesh,
             films,
@@ -837,6 +846,7 @@ impl<'a> System<'a> {
             variable,
             matrix,
             elimination,
+            slow_changes,
         })
     }
 
@@ -853,7 +863,16 @@ impl<'a> System<'a> {
     ) -> Result<Box<dyn Analysis>, ThermalError> {
         let free = self.elimination.free();
         let unknowns: Vec<_> = free.iter().map(|&entity| Unknown { entity, component: 0 }).collect();
-        Ok(solver.analyse(reduced, &Structure::new(&unknowns, self.mesh.nodes()))?)
+        let mut structure = Structure::new(&unknowns, self.mesh.nodes());
+        let mut entities = Vec::new();
+        if !self.slow_changes.means.is_empty() {
+            let owners: Vec<_> = (0..self.mesh.nodes().len()).collect();
+            entities = corners_and_middles(self.mesh, &owners);
+            (structure.means, structure.coupled) =
+                (self.slow_changes.means.clone(), self.slow_changes.coupled.clone());
+        }
+        structure.entities = &entities;
+        Ok(solver.analyse(reduced, &structure)?)
     }
 
     fn check_names(&self, loads: &ThermalLoads<'_>) -> Result<(), ThermalError> {

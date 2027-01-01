@@ -17,7 +17,7 @@ mod validate;
 use std::collections::{BTreeSet, HashSet};
 
 pub use error::{GroupKind, MeshError};
-pub(crate) use tie::{Edge, Multiplier, Pair, TiePoint, Weights};
+pub(crate) use tie::{Edge, Multiplier, Pair, SlowChanges, TiePoint, Weights, corners_and_middles};
 pub use tie::{Tie, TiedSurfaces};
 
 use crate::element::{
@@ -207,9 +207,7 @@ impl Mesh {
     /// one that lies opposite, so a surface can be larger than the other. Faces belong to the tie if they are close, see [`TiedSurfaces::max_gap`], and their normals point at each other. Others are left out without an error, so check [`Tie::covered_area`].
     ///
     /// Nodes of both surfaces may coincide, but must not be shared. If the surfaces do not fit exactly, as with curved ones, the nodes of the dependent
-    /// surface move so that gaps and overlaps vanish on average, as they have to for a rotation of the whole body to fit.
-    ///
-    /// Ties are for heat conduction. [`ElasticError::Tied`](crate::elastic::ElasticError::Tied) refuses them.
+    /// surface move so that gaps and overlaps vanish on average, as they have to for a rotation of the whole body to fit. Then rigid motions cause no stress.
     ///
     /// Choose the surface that lies entirely on the other one as the dependent one, and then the one with the smaller elements. A dependent surface with much larger elements makes the equations dense, which takes a lot of memory.
     ///

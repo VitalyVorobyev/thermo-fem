@@ -193,6 +193,36 @@ pub fn separate(mesh: &MeshData) -> MeshData {
     }))
 }
 
+/// The part with the given index alone: its elements, its nodes and its surfaces, without the other parts of a mesh that [`join`] has made. Node sets are left out.
+pub fn alone(mesh: &MeshData, index: usize) -> MeshData {
+    let (name, members) = &mesh.regions[index];
+    // The elements and nodes of a part follow each other.
+    let first = members.iter().flat_map(|&e| mesh.elements.nodes(e)).copied().min().expect("elements");
+    let last = members.iter().flat_map(|&e| mesh.elements.nodes(e)).copied().max().expect("elements");
+    let own = |n: usize| n - first;
+    let elements = match &mesh.elements {
+        Elements::Tet4(all) => Elements::Tet4(members.iter().map(|&e| all[e].map(own)).collect()),
+        Elements::Tet10(all) => Elements::Tet10(members.iter().map(|&e| all[e].map(own)).collect()),
+    };
+    let of_part = mesh.surfaces.iter().filter(|(surface, _)| surface.starts_with(&format!("{name}_")));
+    let surfaces = of_part.map(|(surface, triangles)| {
+        let triangles = match triangles {
+            Triangles::Tri3(all) => Triangles::Tri3(all.iter().map(|t| t.map(own)).collect()),
+            Triangles::Tri6(all) => Triangles::Tri6(all.iter().map(|t| t.map(own)).collect()),
+        };
+        (surface.clone(), triangles)
+    });
+    MeshData {
+        node_tags: (1..=(last - first + 1) as u64).collect(),
+        nodes: mesh.nodes[first..=last].to_vec(),
+        elements,
+        element_tags: (1..=members.len() as u64).collect(),
+        regions: vec![(name.clone(), (0..members.len()).collect())],
+        surfaces: surfaces.collect(),
+        node_sets: Vec::new(),
+    }
+}
+
 /// The [`part`] `name`: a cuboid between the corners `low` and `high` in m, with distorted elements. Nodes on its faces are also shifted, but stay in
 /// these faces, and those on its edges stay there.
 pub fn cuboid(degree: Degree, name: &str, low: Vector, high: Vector, cells: [usize; 3]) -> MeshData {
@@ -312,6 +342,71 @@ pub fn tie(name: &str, dependent: &str, independent: &str) -> TiedSurfaces {
         dependent: dependent.into(),
         independent: independent.into(),
         max_gap: None,
+    }
+}
+
+/// Coordinates with the axes `t₁`, `t₂` and `n`, of which the last one is the normal of an interface through the origin.
+#[derive(Debug, Clone, Copy)]
+pub struct Frame {
+    /// Point of the plane in m.
+    pub origin: Vector,
+    /// Unit vectors `t₁`, `t₂` and `n`.
+    pub axes: [Vector; 3],
+}
+
+impl Frame {
+    /// The interface contains `origin` and the directions `a` and `b`; its normal is that of `a × b`.
+    pub fn new(origin: Vector, a: Vector, b: Vector) -> Self {
+        let (t, n) = (unit(a), unit(cross(a, b)));
+        Self { origin, axes: [t, cross(n, t), n] }
+    }
+
+    /// Coordinates `ξ`, `η` and `s` of a point in m.
+    pub fn local(&self, x: Vector) -> Vector {
+        let from_origin = std::array::from_fn(|i| x[i] - self.origin[i]);
+        self.axes.map(|axis| dot(axis, from_origin))
+    }
+
+    /// Global components of a vector with the components `v` along the axes.
+    pub fn global(&self, v: Vector) -> Vector {
+        std::array::from_fn(|i| (0..3).map(|a| v[a] * self.axes[a][i]).sum())
+    }
+}
+
+/// Cross-section and heights of both parts of a [`stacked`] body in m.
+pub const SECTION: [f64; 2] = [0.06, 0.05];
+/// See [`SECTION`].
+pub const HEIGHTS: [f64; 2] = [0.025, 0.03];
+
+/// An interface that is not perpendicular to the sides of the body, in a body whose faces are not parallel to any axis.
+pub fn tilted() -> (Affine, Frame) {
+    let place = Affine { shift: [0.1, -0.2, 0.3], ..Affine::tilt([0.3, -0.2], [0.5, 0.7]) };
+    let [a, b] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].map(|v| place.direction(v));
+    (place, Frame::new(place.shift, a, b))
+}
+
+/// Both choices of the dependent side for the surfaces `a` and `b`, as the tie `tie`.
+pub fn both_ways(a: &str, b: &str) -> [TiedSurfaces; 2] {
+    [tie("tie", a, b), tie("tie", b, a)]
+}
+
+/// Cells of the lower and the upper part for a tie of `m` by `n` cells of the same area.
+pub fn ratio(m: usize, n: usize) -> [[usize; 3]; 2] {
+    [[m, m, m.div_ceil(4)], [n, n, n.div_ceil(4)]]
+}
+
+/// Applies each choice of the dependent sides, and both orders of the ties.
+pub fn for_all_directions(pairs: &[[&str; 2]], mut check: impl FnMut(&[TiedSurfaces], &str)) {
+    for choice in 0..1 << pairs.len() {
+        let directed = pairs.iter().enumerate().map(|(i, &[a, b])| match choice >> i & 1 {
+            0 => tie(&format!("tie_{i}"), a, b),
+            _ => tie(&format!("tie_{i}"), b, a),
+        });
+        let mut ties: Vec<_> = directed.collect();
+        for order in ["in order", "reversed"] {
+            check(&ties, &format!("directions {choice:b} {order}"));
+            ties.reverse();
+        }
     }
 }
 

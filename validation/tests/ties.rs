@@ -22,8 +22,9 @@ use validation::exact::{orders, short};
 use validation::meshes::{Degree, add_part, distorted_grid, divide, grid, hollow_cylinder};
 use validation::quadrature::l2_error_by_region;
 use validation::ties::{
-    Affine, Mounted, Vector, cross, cuboid, dot, gradient_error_by_region, integrals_by_region, join, length,
-    moved, part, separate, shells, stacked, stacked_smoothly, tie, unit,
+    Affine, Frame, HEIGHTS, Mounted, SECTION, Vector, both_ways, cross, cuboid, dot, for_all_directions,
+    gradient_error_by_region, integrals_by_region, join, length, moved, part, ratio, separate, shells,
+    stacked, stacked_smoothly, tie, tilted, unit,
 };
 
 /// Error of exactly representable solutions: precision of the direct solver with margin.
@@ -261,30 +262,6 @@ fn assert_interface(exact: &impl Exact, [a, b]: [usize; 2], x: Vector, n: Vector
 
 // Fields that the elements contain.
 
-/// Coordinates with the axes `t₁`, `t₂` and `n`, of which the last one is the normal of an interface through the origin.
-#[derive(Debug, Clone, Copy)]
-struct Frame {
-    origin: Vector,
-    axes: [Vector; 3],
-}
-
-impl Frame {
-    /// The interface contains `origin` and the directions `a` and `b`; its normal is that of `a × b`.
-    fn new(origin: Vector, a: Vector, b: Vector) -> Self {
-        let (t, n) = (unit(a), unit(cross(a, b)));
-        Self { origin, axes: [t, cross(n, t), n] }
-    }
-
-    fn local(&self, x: Vector) -> Vector {
-        let from_origin = std::array::from_fn(|i| x[i] - self.origin[i]);
-        self.axes.map(|axis| dot(axis, from_origin))
-    }
-
-    fn global(&self, v: Vector) -> Vector {
-        std::array::from_fn(|i| (0..3).map(|a| v[a] * self.axes[a][i]).sum())
-    }
-}
-
 /// Two materials that meet at the plane `s = 0` of a [`Frame`] with the coordinates `ξ`, `η` and `s`. For a temperature `U(ξ, η)` on the lower side of the plane and a
 /// flux `q(ξ, η)` through it from below,
 ///
@@ -373,27 +350,6 @@ impl Exact for Layered {
         let side = Self::side(part);
         -2.0 * self.conductivities[side] * (self.u[3] + self.u[5] + self.c[side])
     }
-}
-
-/// Cross-section and heights of both parts of a [`stacked`] body in m.
-const SECTION: [f64; 2] = [0.06, 0.05];
-const HEIGHTS: [f64; 2] = [0.025, 0.03];
-
-/// An interface that is not perpendicular to the sides of the body, in a body whose faces are not parallel to any axis.
-fn tilted() -> (Affine, Frame) {
-    let place = Affine { shift: [0.1, -0.2, 0.3], ..Affine::tilt([0.3, -0.2], [0.5, 0.7]) };
-    let [a, b] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].map(|v| place.direction(v));
-    (place, Frame::new(place.shift, a, b))
-}
-
-/// Both choices of the dependent side for the surfaces `a` and `b`, as the tie `tie`.
-fn both_ways(a: &str, b: &str) -> [TiedSurfaces; 2] {
-    [tie("tie", a, b), tie("tie", b, a)]
-}
-
-/// Cells of the lower and the upper part for a tie of `m` by `n` cells of the same area.
-fn ratio(m: usize, n: usize) -> [[usize; 3]; 2] {
-    [[m, m, m.div_ceil(4)], [n, n, n.div_ceil(4)]]
 }
 
 #[test]
@@ -615,21 +571,6 @@ fn a_tie_closes_a_uniform_gap() {
 }
 
 // Several ties that meet.
-
-/// Applies each choice of the dependent sides, and both orders of the ties.
-fn for_all_directions(pairs: &[[&str; 2]], mut check: impl FnMut(&[TiedSurfaces], &str)) {
-    for choice in 0..1 << pairs.len() {
-        let directed = pairs.iter().enumerate().map(|(i, &[a, b])| match choice >> i & 1 {
-            0 => tie(&format!("tie_{i}"), a, b),
-            _ => tie(&format!("tie_{i}"), b, a),
-        });
-        let mut ties: Vec<_> = directed.collect();
-        for order in ["in order", "reversed"] {
-            check(&ties, &format!("directions {choice:b} {order}"));
-            ties.reverse();
-        }
-    }
-}
 
 /// Three parts that meet at one edge, with a tie between each two: `a` lies below the plane x = 30 mm, and above it `b` and `c` meet at y = 20 mm. Their field is that
 /// of [`Layered`] with this plane. Above it, one smooth field continues through `b` and `c`, so that the plane between them also carries a flux that
@@ -963,42 +904,22 @@ fn matching(degree: Degree, cells: usize, held: bool, ties: Option<&TiedSurfaces
     (elements.flat_map(|&e| mesh.elements().nodes(e)).map(|&n| found.values[n]).collect(), work)
 }
 
-/// With linear elements, a tie between matching meshes gives the solution of the mesh in one piece: the jump is a linear combination of the shape functions of the vertices, and there is one
-/// multiplier for each vertex. The matrix `∫ λ_i N_j dA` of both is regular, so that the jump is zero at every vertex. At an edge with prescribed
-/// temperatures, the jump is zero anyway, and the other vertices keep their multipliers.
+/// A tie between matching meshes gives the solution of the mesh in one piece: the jump is a linear combination of the shape functions of the nodes at the interface, and there is one condition for each of them.
+/// At an edge with prescribed temperatures, the jump is zero anyway, and the other nodes keep their conditions.
 #[test]
-fn matching_linear_meshes_are_joined_exactly() {
-    for held in [false, true] {
-        let (expected, _) = matching(Degree::Linear, 4, held, None);
+fn matching_meshes_are_joined_exactly() {
+    for (degree, held) in DEGREES.into_iter().flat_map(|degree| [(degree, false), (degree, true)]) {
+        let (expected, _) = matching(degree, 4, held, None);
         let highest = expected.iter().copied().fold(0.0, f64::max);
         for ties in both_ways("lower_joint", "upper_joint") {
-            let (found, _) = matching(Degree::Linear, 4, held, Some(&ties));
+            let (found, _) = matching(degree, 4, held, Some(&ties));
             assert_eq!(found.len(), expected.len());
             let error = found.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
             let error = error / (highest - 300.0);
-            assert!(error <= SOLVER_PRECISION, "{} depends, held: {held}: {error:e}", ties.dependent);
+            let case = format!("{degree:?}, {} depends, held: {held}", ties.dependent);
+            println!("{case}: {error:.1e}");
+            assert!(error <= SOLVER_PRECISION, "{case}: {error:e}");
         }
-    }
-}
-
-/// With quadratic elements, this is **not** so, and need not be: the jump has one degree of freedom for each vertex and each edge of the interface, but there are only multipliers for the vertices. The
-/// solutions agree only if the flux is a multiplier, as in [`Layered`].
-///
-/// The continuous temperatures are still among those that the tie admits. The solution minimizes the potential `a(T, T) / 2 - ∫ Q T dV`, whose minimum is `-W / 2` with the work
-/// `W = ∫ Q (T - 300 K) dV`. A larger space lowers it, so a tie can only increase W. The increase is `a(d, d)` with the difference d of the solutions. The
-/// gradient of d has the order 2 like the errors of both solutions, so the increase has the order 4. All sides are insulated except one end, which keeps the temperature smooth enough for this.
-#[test]
-fn matching_quadratic_meshes_are_joined_up_to_their_error() {
-    let cells = [2, 4, 6];
-    let single = cells.map(|n| matching(Degree::Quadratic, n, false, None).1);
-    for ties in both_ways("lower_joint", "upper_joint") {
-        let increase: Vec<_> = (0..cells.len())
-            .map(|i| matching(Degree::Quadratic, cells[i], false, Some(&ties)).1 / single[i] - 1.0)
-            .collect();
-        let found = orders(&increase, &cells);
-        println!("{} depends: increase {}, orders {found:.2?}", ties.dependent, short(&increase));
-        assert!(increase.iter().all(|&by| by > 0.0), "{} depends: {increase:?}", ties.dependent);
-        assert!(found[1] >= 4.0 - 0.15, "{} depends: orders {found:?}", ties.dependent);
     }
 }
 
@@ -2355,6 +2276,30 @@ fn a_curved_face_around_a_quarter_is_covered() {
     assert!((covered - 1.0).abs() < 0.01, "{covered}");
 }
 
+/// Edges of a square face that bow in turn up and down by `a`. `∫ λ_i 4 λ_j λ_k dA` is `2 A / 15` if the vertex i belongs to the edge, else `A / 15`, so the sum over both edges at each corner vanishes: no linear function notices
+/// the gap. It has to be closed all the same, or a rotation would cause stress.
+#[test]
+fn edges_that_bow_in_turn_are_straightened() {
+    for bow in [1e-7, 1e-4] {
+        let lower = part(grid(Degree::Quadratic, [&[0.0, 0.01], &[0.0, 0.01], &[-0.01, 0.0]]), "lower");
+        let upper = part(grid(Degree::Quadratic, [&[0.0, 0.01], &[0.0, 0.01], &[0.0, 0.01]]), "upper");
+        let is_middle = |x: f64| (x - 0.005).abs() < 1e-9;
+        let upper = moved(upper, |[x, y, z]| {
+            let shift = match (z.abs() < 1e-9, is_middle(x), is_middle(y)) {
+                (true, true, false) => bow,
+                (true, false, true) => -bow,
+                _ => 0.0,
+            };
+            [x, y, z + shift]
+        });
+        let mesh = tied(join([lower, upper]), &[tie("glue", "upper_z0", "lower_z1")]);
+        let surface = mesh.surface("upper_z0").expect("surface");
+        let nodes = surface.facets().iter().flat_map(|facet| mesh.face_nodes(facet.face));
+        let highest = nodes.map(|node| mesh.nodes()[node][2].abs()).fold(0.0, f64::max);
+        assert!(highest < 1e-15, "{bow}: {highest:e} m");
+    }
+}
+
 /// A block that lies flat on a plate for the first half and then rises. Faces at the kink are partly close, and must not stay open without a question.
 #[test]
 fn surfaces_that_part_slowly_are_not_guessed() {
@@ -2695,8 +2640,8 @@ fn unsuitable_surfaces_are_refused() {
             assert!(!matches!(error, MeshError::CoincidentNodes { .. }), "{error}");
         }
     }
-    // One vertex in the middle of 72 x 72 quadratic cells.
-    let data = stacked(Degree::Quadratic, [0.02; 2], [0.01; 2], [[72, 72, 1], [2, 2, 1]], &Affine::IDENTITY);
+    // One vertex in the middle of 52 x 52 quadratic cells. Its own faces cover three quarters of the 105 x 105 nodes, and the edges around it depend on the others.
+    let data = stacked(Degree::Quadratic, [0.02; 2], [0.01; 2], [[52, 52, 1], [2, 2, 1]], &Affine::IDENTITY);
     let error = Mesh::with_ties(data, &[tie("t", "upper_z0", "lower_z1")]).expect_err("too uneven");
-    assert!(matches!(error, MeshError::TieTooUneven { nodes, .. } if nodes > 10_000), "{error}");
+    assert!(matches!(error, MeshError::TieTooUneven { nodes, .. } if nodes > 11_000), "{error}");
 }

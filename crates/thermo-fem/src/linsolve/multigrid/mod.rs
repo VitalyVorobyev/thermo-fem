@@ -65,6 +65,8 @@ struct MultigridAnalysis {
     motions: Vec<Motion>,
     /// From the unknowns of linear elements to those of quadratic ones.
     corners: Option<Corners>,
+    /// Unknowns that depend on each other strongly, in ascending order, and the analysis of their part of the matrix.
+    coupled: Option<(Vec<usize>, CholeskyAnalysis)>,
 }
 
 /// Coarse level of the nodes at the corners of elements.
@@ -117,7 +119,17 @@ impl MultigridAnalysis {
         let motions = motions(structure);
         let corners = corners(structure, &nodes, &motions);
         let pattern = Arc::clone(matrix.pattern());
-        Ok(Self { solver, pattern, nodes, coordinates, motions, corners })
+        let coupled: Vec<_> =
+            (0..unknowns.len()).filter(|&i| structure.coupled.contains(&unknowns[i].entity)).collect();
+        let coupled = if coupled.is_empty() || corners.is_none() {
+            None
+        } else {
+            let unknowns: Vec<_> = coupled.iter().map(|&i| unknowns[i]).collect();
+            let structure = Structure::new(&unknowns, structure.coordinates);
+            let analysis = CholeskyAnalysis::new(&matrix.submatrix(&coupled), &structure)?;
+            Some((coupled, analysis))
+        };
+        Ok(Self { solver, pattern, nodes, coordinates, motions, corners, coupled })
     }
 }
 
@@ -184,17 +196,29 @@ fn corners(structure: &Structure<'_>, nodes: &[usize], motions: &[Motion]) -> Op
             }
             Entity::Middle(ends) => {
                 let axis = structure.axis(*unknown);
-                let along = |other: usize| {
+                let both = ends.map(|end| (end, 0.5));
+                let nodes = structure.means.get(&unknown.entity).map_or(&both[..], |nodes| nodes);
+                let along = |&(node, weight): &(usize, f64)| {
+                    let coarse = coarse.get(node).into_iter().flatten();
+                    coarse.map(move |&other| (other, weight)).collect::<Vec<_>>()
+                };
+                let times_cosine = |(other, weight): (usize, f64)| {
                     let other_axis = structure.axis(*of_coarse[other]);
                     let cosine = other_axis.iter().zip(axis).map(|(a, b)| a * b);
-                    (other, 0.5 * cosine.sum::<f64>())
+                    (other, weight * cosine.sum::<f64>())
                 };
-                ends.into_iter().flat_map(|end| &coarse[end]).map(|&other| along(other)).collect()
+                nodes.iter().flat_map(along).map(times_cosine).collect()
             }
             Entity::Bubble => vec![],
         };
         entries.retain(|entry| entry.1 != 0.0);
         entries.sort_by_key(|entry| entry.0);
+        // Several means can contain the same node.
+        entries.dedup_by(|next, entry| {
+            let is_same = next.0 == entry.0;
+            entry.1 += if is_same { next.1 } else { 0.0 };
+            is_same
+        });
         rows.lengths.push(entries.len());
         rows.indices.extend(entries.iter().map(|entry| entry.0 as u32));
         rows.values.extend(entries.iter().map(|entry| entry.1));
@@ -233,7 +257,18 @@ impl MultigridAnalysis {
         let (mut nodes, mut coordinates, mut motions) =
             (self.nodes.clone(), self.coordinates.clone(), self.motions.clone());
         if let Some(corners) = self.corners.as_ref().filter(|_| matrix.size() > DIRECT) {
-            let smoother = Smoother::new(&matrix, &nodes).map_err(|error| in_matrix(&levels, error))?;
+            let coupled = self.coupled.as_ref().map(|(unknowns, analysis)| {
+                let factors = analysis.factors(matrix.submatrix(unknowns));
+                let factors = factors.map_err(|error| match error {
+                    SolveError::NotPositiveDefinite { unknown } => {
+                        SolveError::NotPositiveDefinite { unknown: unknowns[unknown] }
+                    }
+                    other => other,
+                });
+                Ok((unknowns.clone(), factors?))
+            });
+            let smoother = Smoother::new(&matrix, &nodes, coupled.transpose()?)
+                .map_err(|error| in_matrix(&levels, error))?;
             let coarse = Level::push(matrix, smoother, corners.prolongation.clone(), &mut levels);
             matrix = coarse;
             (nodes, coordinates, motions) =
@@ -250,7 +285,7 @@ impl MultigridAnalysis {
                 threshold *= 0.5;
                 continue;
             }
-            let smoother = Smoother::new(&matrix, &nodes).map_err(|error| in_matrix(&levels, error))?;
+            let smoother = Smoother::new(&matrix, &nodes, None).map_err(|error| in_matrix(&levels, error))?;
             // The factor that reduces the largest eigenvalues most. See the book chapter "Linear solvers".
             let factor = 4.0 / 3.0 / smoother.largest;
             let prolongation = smoothed(&matrix, &smoother.blocks, factor, &coarse.prolongation);
@@ -311,10 +346,10 @@ impl Hierarchy {
         let Some(Level { matrix, smoother, prolongation, restriction }) = self.levels.get(level) else {
             return self.last.substitute(load);
         };
-        let mut x = smoother.smooth(matrix, load, None, margin);
+        let mut x = smoother.smooth(matrix, load, None, margin)?;
         let coarse = self.cycle(level + 1, &restriction.multiply(&residual(matrix, load, &x)), margin)?;
         add_scaled(&mut x, 1.0, &prolongation.multiply(&coarse));
-        Ok(smoother.smooth(matrix, load, Some(x), margin))
+        smoother.smooth(matrix, load, Some(x), margin)
     }
 }
 
@@ -417,18 +452,19 @@ mod tests {
         const SIZE: usize = 40;
         let matrix = chain(&[1.0; SIZE - 1], 1e-3);
         let nodes: Vec<usize> = (0..=SIZE).collect();
-        let smoother = Smoother::new(&matrix, &nodes).expect("positive definite");
+        let smoother = Smoother::new(&matrix, &nodes, None).expect("positive definite");
         // Scaled by the diagonal, the chain has eigenvalues up to nearly 2.
         assert!((1.9..=2.0).contains(&smoother.largest), "{}", smoother.largest);
         let unit = |i: usize| (0..SIZE).map(|j| f64::from(u8::from(i == j))).collect::<Vec<_>>();
-        let columns: Vec<_> = (0..SIZE).map(|i| smoother.smooth(&matrix, &unit(i), None, 1.0)).collect();
+        let smooth = |i: usize| smoother.smooth(&matrix, &unit(i), None, 1.0).expect("finite");
+        let columns: Vec<_> = (0..SIZE).map(smooth).collect();
         for i in 0..SIZE {
             assert!(columns[i][i] > 0.0);
             assert!((0..SIZE).all(|j| (columns[i][j] - columns[j][i]).abs() <= 1e-14), "row {i}");
         }
         // The polynomial of degree 3 on [0.1, 1.1] leaves at most 1 / T₃(1.2) = 1 / 3.312 of an error of short waves.
         let wave: Vec<f64> = (0..SIZE).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
-        let left = smoother.smooth(&matrix, &[0.0; SIZE], Some(wave), 1.0);
+        let left = smoother.smooth(&matrix, &[0.0; SIZE], Some(wave), 1.0).expect("finite");
         let largest = left[5..SIZE - 5].iter().fold(0.0_f64, |max, value| max.max(value.abs()));
         assert!(largest <= 1.0 / 3.312 + 1e-3, "{largest}");
     }
@@ -448,7 +484,7 @@ mod tests {
         let motions = vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]; matrix.size()];
         let (aggregates, count) = aggregate(&matrix, &nodes, STRONG);
         let rigid = rigid_aggregates(&nodes, &motions, (&aggregates, count)).prolongation;
-        let smoother = Smoother::new(&matrix, &nodes).expect("positive definite");
+        let smoother = Smoother::new(&matrix, &nodes, None).expect("positive definite");
         let prolongation = smoothed(&matrix, &smoother.blocks, 0.6, &rigid);
         let coarse = prolongation.coarse_matrix(&prolongation.transposed(), &matrix);
         for row in 0..coarse.size() {

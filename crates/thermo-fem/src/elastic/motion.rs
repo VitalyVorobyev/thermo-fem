@@ -133,21 +133,23 @@ impl Groups {
 ///
 /// A sum over all constraints would let rounding errors grow with the number of nodes, and the result would depend on the mesh. Here it depends on the
 /// largest displacement that a motion has anywhere along a direction held.
-fn decisive<const N: usize>(rows: &[[f64; N]]) -> Vec<[f64; N]> {
-    let product = |a: &[f64; N], b: &[f64; N]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
+fn decisive<R: AsRef<[f64]> + AsMut<[f64]> + Clone>(rows: &[R]) -> Vec<R> {
+    let product = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
     let mut rest = rows.to_vec();
     let mut selected = Vec::new();
-    while selected.len() < N {
-        let sizes = rest.iter().map(|row| product(row, row)).enumerate();
+    while selected.len() < rows.first().map_or(0, |row| row.as_ref().len()) {
+        let sizes = rest.iter().map(|row| product(row.as_ref(), row.as_ref())).enumerate();
         let Some((largest, size)) = sizes.max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
         if size <= NEGLIGIBLE {
             break;
         }
-        selected.push(rows[largest]);
-        let axis = rest[largest].map(|v| v / size.sqrt());
+        selected.push(rows[largest].clone());
+        let mut axis = rest[largest].clone();
+        axis.as_mut().iter_mut().for_each(|v| *v /= size.sqrt());
+        let axis = axis.as_ref();
         for row in &mut rest {
-            let along = product(row, &axis);
-            row.iter_mut().zip(axis).for_each(|(v, axis)| *v -= along * axis);
+            let along = product(row.as_ref(), axis);
+            row.as_mut().iter_mut().zip(axis).for_each(|(v, axis)| *v -= along * axis);
         }
     }
     selected
@@ -175,13 +177,22 @@ impl Constraints {
     }
 }
 
-/// Reports the first part that can move although nothing deforms. `owners` gives the node whose displacement each node shares.
+/// Conditions between several parts. A row has six entries for each of them.
+struct Coupling {
+    parts: Vec<usize>,
+    rows: Vec<Vec<f64>>,
+}
+
+/// Reports the first part that can move although nothing deforms. `owners` gives the node whose displacement each node shares, and `ties` conditions between
+/// nodes: sums of their displacements along vectors that are zero.
 pub(super) fn check_supports(
     mesh: &Mesh,
     owners: &[usize],
     held: &BTreeMap<usize, HeldNode>,
+    ties: &[Vec<(usize, [f64; 3])>],
 ) -> Result<(), ElasticError> {
-    let (parts, parts_of) = connected_parts(mesh, owners, held);
+    let tied = ties.iter().flatten().map(|(node, _)| *node).collect();
+    let (parts, parts_of) = connected_parts(mesh, owners, held, &tied);
 
     // For unknowns `v` and `w` of every part, both in m, a node at `x` moves by `v + w × (x - centre) / radius`. A row gives its displacement in one
     // direction, which a support or another part prescribes.
@@ -205,6 +216,24 @@ pub(super) fn check_supports(
         }
     }
     constraints.iter_mut().for_each(Constraints::select);
+    let mut by_ties: BTreeMap<Vec<usize>, Vec<Vec<f64>>> = BTreeMap::new();
+    for condition in ties {
+        let mut by_part = BTreeMap::new();
+        for (node, direction) in condition {
+            // Conditions for shared nodes make the displacements of all their parts equal.
+            let Some(&part) = parts_of.get(node).and_then(|sharing| sharing.first()) else { continue };
+            let sum = by_part.entry(part).or_insert([0.0; 6]);
+            sum.iter_mut().zip(row(part, *node, *direction)).for_each(|(sum, v)| *sum += v);
+        }
+        let rows = by_ties.entry(by_part.keys().copied().collect()).or_default();
+        rows.push(by_part.into_values().flatten().collect());
+    }
+    let by_ties: Vec<_> =
+        by_ties.into_iter().map(|(parts, rows)| Coupling { parts, rows: decisive(&rows) }).collect();
+    let mut ties_of = vec![Vec::new(); parts.len()];
+    for (index, coupling) in by_ties.iter().enumerate() {
+        coupling.parts.iter().for_each(|&part| ties_of[part].push(index));
+    }
 
     // A part that is held on its own fixes all its nodes, which may hold others in turn.
     let mut fixed: Vec<usize> = (0..parts.len()).filter(|&part| constraints[part].hold()).collect();
@@ -217,6 +246,15 @@ pub(super) fn check_supports(
                     rows.into_iter().for_each(|row| constraints[other].push(row));
                     changed.insert(other);
                 }
+            }
+        }
+        // So does a tie, once it has only one other part that can move.
+        for Coupling { parts, rows } in ties_of[part].iter().map(|&tie| &by_ties[tie]) {
+            let mut loose = (0..parts.len()).filter(|&i| !constraints[parts[i]].hold());
+            if let (Some(i), None) = (loose.next(), loose.next()) {
+                let of_part = |row: &Vec<f64>| std::array::from_fn(|k| row[6 * i + k]);
+                rows.iter().for_each(|row| constraints[parts[i]].push(of_part(row)));
+                changed.insert(parts[i]);
             }
         }
         for other in changed {
@@ -243,12 +281,27 @@ pub(super) fn check_supports(
             }
         }
     }
+    let mut all: Vec<_> = couplings
+        .into_iter()
+        .map(|((first, other), rows)| Coupling {
+            parts: vec![first, other],
+            rows: decisive(&rows).iter().map(|row| row.to_vec()).collect(),
+        })
+        .collect();
+    for Coupling { parts, rows } in by_ties {
+        let loose: Vec<_> = (0..parts.len()).filter(|&i| is_loose(&parts[i])).collect();
+        let Some(&first) = loose.first() else { continue };
+        loose.iter().for_each(|&i| groups.join(parts[first], parts[i]));
+        let of_loose = |row: Vec<f64>| loose.iter().flat_map(|&i| row[6 * i..6 * i + 6].to_vec()).collect();
+        let rows = rows.into_iter().map(of_loose).collect();
+        all.push(Coupling { parts: loose.iter().map(|&i| parts[i]).collect(), rows });
+    }
     let (group_of, count) = groups.numbered();
     let mut members = vec![Vec::new(); count];
     (0..parts.len()).filter(is_loose).for_each(|part| members[group_of[part]].push(part));
     let mut couplings_of = vec![Vec::new(); count];
-    for ((first, other), rows) in &couplings {
-        couplings_of[group_of[*first]].push((*first, *other, decisive(rows)));
+    for coupling in &all {
+        couplings_of[group_of[coupling.parts[0]]].push(coupling);
     }
 
     for (members, couplings) in members.iter().zip(&couplings_of) {
@@ -269,11 +322,10 @@ pub(super) fn check_supports(
                 add_row(&std::array::from_fn::<_, 6, _>(|i| (start(part) + i, row[i])));
             }
         }
-        for (first, other, rows) in couplings {
-            let (first, other) = (start(*first), start(*other));
+        for Coupling { parts, rows } in couplings {
             for row in rows {
-                let index = |i| if i < 6 { first + i } else { other + i - 6 };
-                add_row(&std::array::from_fn::<_, 12, _>(|i| (index(i), row[i])));
+                let entry = |(i, &v): (usize, &f64)| (start(parts[i / 6]) + i % 6, v);
+                add_row(&row.iter().enumerate().map(entry).collect::<Vec<_>>());
             }
         }
         let (values, vectors) = eigen(&sum)?;
@@ -296,11 +348,12 @@ pub(super) fn check_supports(
     Ok(())
 }
 
-/// Parts joined by faces, and the parts of every node that is held or belongs to several.
+/// Parts joined by faces, and the parts of every node that is held or `tied` or belongs to several.
 fn connected_parts(
     mesh: &Mesh,
     owners: &[usize],
     held: &BTreeMap<usize, HeldNode>,
+    tied: &BTreeSet<usize>,
 ) -> (Vec<Part>, BTreeMap<usize, Vec<usize>>) {
     let elements = mesh.elements();
     let faces_of = |element: usize| {
@@ -348,7 +401,8 @@ fn connected_parts(
         let from = std::array::from_fn(|i| mesh.nodes()[node][i] - centre[i]);
         *radius = radius.max(length(from));
     }
-    let needed = |all: &&[(usize, usize)]| all.len() > 1 || held.contains_key(&all[0].0);
+    let needed =
+        |all: &&[(usize, usize)]| all.len() > 1 || held.contains_key(&all[0].0) || tied.contains(&all[0].0);
     let of_node = |all: &[(usize, usize)]| (all[0].0, all.iter().map(|&(_, part)| part).collect());
     let parts_of = nodes.chunk_by(|a, b| a.0 == b.0).filter(needed).map(of_node).collect();
     (parts, parts_of)

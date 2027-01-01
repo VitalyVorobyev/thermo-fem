@@ -75,7 +75,7 @@ fn network_solved_by_hand() {
     // The entries for free unknowns must have no influence, not even as 0 * NaN.
     let values = [10.0, f64::NAN, f64::INFINITY, 20.0, f64::NAN];
     for prescribed in [&[3, 0][..], &[0, 3], &[3, 0, 3, 3, 0]] {
-        let elimination = Elimination::new(5, prescribed);
+        let elimination = Elimination::new(5, prescribed, Vec::new());
         assert_eq!(elimination.free(), [1, 2, 4], "{prescribed:?}");
 
         let reduced = elimination.reduce_matrix(&matrix);
@@ -98,7 +98,7 @@ fn network_solved_by_hand() {
 /// Load cases differ in loads and prescribed values, and share the elimination.
 #[test]
 fn load_cases_share_an_elimination() {
-    let (matrix, elimination) = (network(), Elimination::new(5, &[3, 0]));
+    let (matrix, elimination) = (network(), Elimination::new(5, &[3, 0], Vec::new()));
     // Without heat, equal temperatures everywhere are the solution, and need none.
     let uniform = [300.0; 5];
     assert_eq!(elimination.reduce_load(&matrix, &[0.0; 5], &uniform), [600.0, 1200.0, 1500.0]);
@@ -136,7 +136,7 @@ fn random_systems_match_dense_elimination() {
         let mut values = solution.clone();
         free.iter().for_each(|&i| values[i] = f64::NAN);
 
-        let elimination = Elimination::new(size, &prescribed);
+        let elimination = Elimination::new(size, &prescribed, Vec::new());
         assert_eq!(elimination.free(), free);
 
         let position = |i: usize| free.iter().position(|&f| f == i);
@@ -173,7 +173,7 @@ fn prescribed_only(prescribed: &[usize], term: impl Fn(usize) -> f64) -> f64 {
 
 #[test]
 fn nothing_prescribed() {
-    let (matrix, elimination) = (network(), Elimination::new(5, &[]));
+    let (matrix, elimination) = (network(), Elimination::new(5, &[], Vec::new()));
     assert_eq!(elimination.free(), [0, 1, 2, 3, 4]);
     assert_eq!(elimination.reduce_matrix(&matrix), matrix);
     assert_eq!(elimination.reduce_load(&matrix, &HEAT, &[f64::NAN; 5]), HEAT);
@@ -184,7 +184,7 @@ fn nothing_prescribed() {
 
 #[test]
 fn everything_prescribed() {
-    let (matrix, elimination) = (network(), Elimination::new(5, &[4, 2, 0, 1, 3]));
+    let (matrix, elimination) = (network(), Elimination::new(5, &[4, 2, 0, 1, 3], Vec::new()));
     let values = [10.0, 12.0, 16.0, 20.0, 19.0];
     assert!(elimination.free().is_empty());
     assert_eq!(elimination.reduce_matrix(&matrix), SymmetricMatrix::with_pattern(0, []));
@@ -195,18 +195,18 @@ fn everything_prescribed() {
     let warmer = [11.0, 12.0, 16.0, 20.0, 19.0];
     assert_eq!(reactions(&elimination, &matrix, &HEAT, &warmer), [-9.0, -2.0, 0.0, 24.0, 0.0]);
 
-    let empty = Elimination::new(0, &[]);
+    let empty = Elimination::new(0, &[], Vec::new());
     assert!(empty.free().is_empty() && empty.expand(&[], &[]).is_empty());
 }
 
 #[test]
 fn misuse_panics() {
-    assert!(!panics(|| Elimination::new(5, &[4])));
-    assert!(panics(|| Elimination::new(5, &[0, 5])), "index equal to the size");
-    assert!(panics(|| Elimination::new(0, &[0])));
+    assert!(!panics(|| Elimination::new(5, &[4], Vec::new())));
+    assert!(panics(|| Elimination::new(5, &[0, 5], Vec::new())), "index equal to the size");
+    assert!(panics(|| Elimination::new(0, &[0], Vec::new())));
 
     // Every index in use also exists in a matrix that is too large, so only an explicit check notices it.
-    let elimination = Elimination::new(5, &[3, 0]);
+    let elimination = Elimination::new(5, &[3, 0], Vec::new());
     for (size, valid) in [(4, false), (5, true), (6, false)] {
         let matrix = SymmetricMatrix::with_pattern(size, []);
         let vector = [1.0; 5];
@@ -235,7 +235,7 @@ fn single_components_of_a_block_can_be_prescribed() {
         .expect("no local matrix fails");
 
     // One, two and three components of a node.
-    let elimination = Elimination::new(15, &[1, 3, 5, 6, 7, 8]);
+    let elimination = Elimination::new(15, &[1, 3, 5, 6, 7, 8], Vec::new());
     let reduced = elimination.reduce_matrix(&full);
     let free = elimination.free();
     assert_eq!(free, [0, 2, 4, 9, 10, 11, 12, 13, 14]);

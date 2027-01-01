@@ -155,13 +155,16 @@ elasticity on quadratic tetrahedra separate the two as well {{#cite elmaliki2010
 
 For elasticity, the library offers conjugate gradients with one multigrid cycle as the preconditioner (`Multigrid`):
 
-1. **From quadratic to linear elements** on the same mesh. A node in the middle of an edge moves by the mean of the two ends.
+1. **From quadratic to linear elements** on the same mesh. A node in the middle of an edge moves by the mean of the two ends. At a [tie](ties.md), a dependent end moves like the face opposite.
 2. **Aggregates** of strongly connected nodes, each of which moves like a rigid body. The matrix itself smooths the steps between them. Nodes $i$ and $j$ are strongly connected if their $3 \times 3$ blocks fulfil
    $\lVert \mathbf K_{ij} \rVert \ge 0.08 \sqrt{\lVert \mathbf K_{ii} \rVert \lVert \mathbf K_{jj} \rVert}$. The limit is halved on every further level. With a constant one, the third level of a cube with a million unknowns was nearly dense.
 3. **Sparse Cholesky factorization** once at most 3000 unknowns are left.
 
 On every level, a Chebyshev polynomial of degree 3, scaled by the diagonal blocks of the nodes, smooths the error before and after the correction. It needs only products with the matrix, which run in parallel. It
 acts on eigenvalues between 0.1 and 1.1 times the estimated largest one, as in {{#cite brown2022performance}}. The estimate must not be much too low, because the polynomial grows steeply above its interval {{#cite baker2011multigrid}}.
+
+If a tie ends inside faces of its dependent surface, the edges there depend strongly on each other and on the nodes opposite. These unknowns form one more block, which a sparse Cholesky factorization solves. They lie on a surface, so this takes little time.
+With ties between meshes of different size, cubes of quadratic elements needed 18 to 21 iterations, and 19 in one piece.
 
 Measured on an Apple M4 Pro, down to a backward error below $10^{-15}$. The time is that of the first load, with the assembly and the check for parts that nothing holds. Every further load takes about a third of it:
 

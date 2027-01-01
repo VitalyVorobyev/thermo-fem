@@ -21,6 +21,7 @@ Pointwise relative error is never used: it is meaningless near zero.
 | Patch tests, exactly representable solutions | 1e-10 relative | Direct solver precision with margin |
 | The same with nearly incompressible elements | 1e-12 K/G relative, if above 1e-10 | Rounding errors of the strain, up to 6e-14, become K/G times larger in the pressure, and the condition number grows with K/G too |
 | Observed convergence order | within 0.15 of theory | Pre-asymptotic effects on affordable meshes |
+| The same at ties, where the parts alone miss this under exact loads | within 0.15 of the parts alone, and at flat interfaces at most 1.2 times their error | The mesh of the parts limits the order, and only the error that the tie adds is tested |
 | CalculiX parity, T and u | 1e-4 | Same mesh and element; quadrature and solver differences only |
 | CalculiX parity, transient T while gradients are steep | 1e-3 | 4-point heat capacity of CalculiX, see below |
 | NAFEMS targets | Per case in the roadmap; against the exact value where the book gives one | Published targets have only 3 digits |
