@@ -162,6 +162,21 @@ The table compares automatic steps with a tolerance of 10⁻⁵ K with CalculiX,
 The largest part comes from the integration of the heat capacity in CalculiX, which uses four points per element. An independent calculation with the rules of CalculiX agrees with it to 5·10⁻⁶. The tolerance applies to each step: with 10⁻³ K, the errors
 of 149 steps add up to a deviation of 3.7·10⁻⁴ at 1000 s.
 
+### Circuit board glued to a housing
+
+An aluminium housing of 60 × 40 mm has two rails. A circuit board 1.6 mm thick is glued to them with 0.8 mm of epoxy, overhangs by 6 mm and carries a ceramic chip. The board is orthotropic in conductivity, elasticity and expansion, with its
+axes turned by 36.87° in its plane. It is free of stress at 120 °C, the epoxy at 80 °C and the other parts at 20 °C. The housing stands on 3-2-1 supports, one of them oblique.
+
+In the first case, the chip releases 1.5 W, one end of the housing is held at 20 °C and three surfaces have convection. The second case has other temperatures and adds a pressure on the chip, a traction on the end of the board, a force at its corner, gravity,
+a volume force and a displaced support. The table compares with CalculiX on the same mesh of 5245 nodes (Tet10).
+
+| Case | Largest difference in temperature | Largest difference in displacement |
+|---|---|---|
+| Operation | 1.1·10⁻⁵ of 33 K | 1.6·10⁻⁷ of 78 µm |
+| Handling | 7.6·10⁻⁶ of 12 K | 5.9·10⁻⁸ of 105 µm |
+
+The difference in temperature comes from the integration of films in CalculiX, which uses three points per face.
+
 ## Mechanical NAFEMS cases
 
 Both use E = 210 GPa and ν = 0.3.

@@ -484,3 +484,246 @@ fn errors_are_reported_without_a_result() {
         assert!(result.status.success() && !result.stdout.is_empty(), "{argument}");
     }
 }
+
+const BLOCK: &str = "reference/free_gradient_block/mesh.msh";
+
+fn report(output: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(output.join("report.json")).expect("a report");
+    serde_json::from_str(&text).expect("valid JSON")
+}
+
+fn vector(value: &serde_json::Value) -> [f64; 3] {
+    [0, 1, 2].map(|i| value[i].as_f64().unwrap_or_else(|| panic!("not a vector: {value}")))
+}
+
+/// A block that expands freely in a linear temperature, against the exact solution: see its problem file.
+#[test]
+fn a_thermo_elastic_problem_is_solved_and_written() {
+    let output = directory("expansion");
+    let problem = format!("{VALIDATION}/cases/free_gradient_block/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+
+    // α g. The largest component is ux at the far end, 2.3e-5 m.
+    let factor = 23e-6 * 200.0;
+    for r in thermo_fem_io::read_nodal(output.join("nodal.csv")).expect("nodal values") {
+        let [x, y, z] = r.position;
+        let exact = [factor / 2.0 * (x * x - y * y - z * z), factor * x * y, factor * x * z];
+        let found = r.displacement.expect("a displacement");
+        // The mesh file has 16 digits, and the solution loses some of them to the condition of the matrix.
+        assert!((0..3).all(|i| (found[i] - exact[i]).abs() < 1e-9 * 2.3e-5), "{r:?}: {exact:?}");
+        assert!((r.temperature.expect("a temperature") - 293.15 - 200.0 * x).abs() < 1e-9 * 20.0);
+    }
+    let vtu = std::fs::read_to_string(output.join("gradient.vtu")).expect("a VTU file");
+    assert!(
+        vtu.contains("Name=\"T\"") && vtu.contains("Name=\"u\" format=\"binary\" NumberOfComponents=\"3\"")
+    );
+
+    let report = report(&output);
+    let deformation = &report["cases"]["gradient"]["deformation"];
+    // At the corner (0.1, 0.02, 0.02).
+    let largest = factor * ((0.0092_f64 / 2.0).powi(2) + 2.0 * 0.002_f64.powi(2)).sqrt();
+    assert!(
+        (deformation["maximum"].as_f64().expect("a number") / largest - 1.0).abs() < 1e-8,
+        "{deformation}"
+    );
+    let supports = deformation["force"]["supports"].as_object().expect("supports");
+    assert!(supports.keys().eq(["p_origin", "p_y", "p_z"]), "{deformation}");
+    // Free expansion needs no forces. Full restraint would take E α ΔT W² = 12.9 kN.
+    assert!(supports.values().all(|force| vector(force).iter().all(|f| f.abs() < 1e-9 * 12.9e3)));
+}
+
+/// A circuit board glued to a housing, with a case of thermal strain alone and one with every kind of mechanical load, against CalculiX on the
+/// same mesh. Limits as in the parity test in `validation`, which builds the problem without this file.
+#[test]
+fn a_bonded_board_is_solved_and_written() {
+    let output = directory("bonded-board");
+    let problem = format!("{VALIDATION}/cases/bonded_board/problem.toml");
+    let result = run(&["solve", &problem, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let read = |path: &Path| thermo_fem_io::read_nodal(path).expect("nodal values");
+    let reference = read(&Path::new(VALIDATION).join("reference/bonded_board/nodal.csv"));
+    let found = read(&output.join("nodal.csv"));
+    for (case, time) in [("operation", 1.0), ("handling", 2.0)] {
+        let expected: HashMap<_, _> = reference
+            .iter()
+            .filter(|r| r.time == time)
+            .map(|r| {
+                (r.node, (r.temperature.expect("a temperature"), r.displacement.expect("a displacement")))
+            })
+            .collect();
+        let found: Vec<_> = found.iter().filter(|r| r.case.as_deref() == Some(case)).collect();
+        assert!(!found.is_empty() && found.len() == expected.len(), "{case}");
+        let length = |u: [f64; 3]| u.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let extreme = |f: fn(f64, f64) -> f64| expected.values().map(|v| v.0).reduce(f).expect("values");
+        let range = extreme(f64::max) - extreme(f64::min);
+        let largest = expected.values().map(|v| length(v.1)).fold(0.0, f64::max);
+        for r in found {
+            let (temperature, displacement) = expected[&r.node];
+            let u = r.displacement.expect("a displacement");
+            let difference = length([0, 1, 2].map(|i| u[i] - displacement[i]));
+            assert!(difference <= 1e-4 * largest, "{case}, node {}: {difference} m", r.node);
+            let difference = r.temperature.expect("a temperature") - temperature;
+            assert!(difference.abs() <= 1e-4 * range, "{case}, node {}: {difference} K", r.node);
+        }
+    }
+}
+
+/// Uniform heating of an insulated block: T = T₀ + q t/(ρ c), and with the corner at the origin fixed, u = α (T - T₀) x.
+#[test]
+fn a_transient_problem_has_a_deformation_at_every_output_time() {
+    let output = directory("heating");
+    let problem = output.with_extension("toml");
+    let text = format!(
+        "format = 1\nmesh = '{VALIDATION}/{BLOCK}'\nunused = ['cold', 'hot']\nstress_free = 290\n\
+         [materials.m]\nconductivity = 167\ndensity = 2000\nspecific_heat = 1000\nyoung = 70e9\npoisson = 0.33\n\
+         expansion = 2e-5\n[regions]\nbody = {{ material = 'm' }}\n\
+         [supports]\np_origin = 'fixed'\np_y = [[1, 0, 0], [0, 0, 1]]\np_z = [[1, 0, 0]]\n\
+         [transient]\ninitial = 290\noutput_times = [0.0, 10.0, 40.0]\ntolerance = 1e-3\n\
+         [cases.on]\nsource = {{ body = 1e6 }}\n"
+    );
+    std::fs::write(&problem, text).expect("a file");
+    let arguments =
+        ["solve", problem.to_str().expect("UTF-8"), "--output", output.to_str().expect("UTF-8"), "--csv"];
+    let result = run(&arguments);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let records = thermo_fem_io::read_nodal(output.join("nodal.csv")).expect("nodal values");
+    assert_eq!(records.iter().filter(|r| r.time == 40.0).count() * 3, records.len());
+    for r in records {
+        let strain = 2e-5 * 0.5 * r.time;
+        let found = r.displacement.expect("a displacement");
+        // At most 20 K, 4e-5 m.
+        assert!((0..3).all(|i| (found[i] - strain * r.position[i]).abs() < 1e-8 * 4e-5), "{r:?}");
+    }
+    for (number, time) in [0.0_f64, 10.0, 40.0].iter().enumerate() {
+        let report = &report(&output)["cases"]["on"]["outputs"][number];
+        // To the far corner.
+        let largest = 2e-5 * 0.5 * time * (0.01_f64 + 2.0 * 0.0004).sqrt();
+        let found = report["deformation"]["maximum"].as_f64().expect("a number");
+        assert!((found - largest).abs() < 1e-8 * 4e-5, "{report}");
+        let vtu =
+            std::fs::read_to_string(output.join(format!("on-{:04}.vtu", number + 1))).expect("a VTU file");
+        assert!(vtu.contains("Name=\"u\""));
+    }
+}
+
+/// Without conductivities there is no temperature anywhere in the results. All forces are known from the dimensions.
+#[test]
+fn a_mechanical_problem_is_solved_and_written() {
+    let output = directory("mechanical");
+    let problem = output.with_extension("toml");
+    let text = format!(
+        "format = 1\nmesh = '{VALIDATION}/{BLOCK}'\nunused = ['p_origin', 'p_z']\n\
+         [materials.m]\ndensity = 2000\nyoung = 70e9\npoisson = 0.33\n[regions]\nbody = {{ material = 'm' }}\n\
+         [supports]\ncold = 'fixed'\n\
+         [cases.loaded]\npressure = {{ hot = 1e5 }}\ntraction = {{ hot = [0, 5e4, 0] }}\nforce = {{ p_y = [0, 0, 7] }}\n\
+         body_force = {{ body = [0, 0, 1e5] }}\ngravity = [0, 0, -10]\n[cases.rest]\n"
+    );
+    std::fs::write(&problem, text).expect("a file");
+    let arguments =
+        ["solve", problem.to_str().expect("UTF-8"), "--output", output.to_str().expect("UTF-8"), "--csv"];
+    let result = run(&arguments);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let messages = String::from_utf8_lossy(&result.stdout);
+    assert!(messages.contains("rest: displacement up to 0.000e0 m\n"), "{messages}");
+
+    let report = report(&output);
+    let case = &report["cases"]["loaded"];
+    assert!(case["temperature"].is_null() && case["heat"].is_null(), "{case}");
+    let force = &case["deformation"]["force"];
+    // 4e-4 m² at the end, 4e-5 m³.
+    for (key, name, expected) in [
+        ("pressure", "hot", [-40.0, 0.0, 0.0]),
+        ("traction", "hot", [0.0, 20.0, 0.0]),
+        ("force", "p_y", [0.0, 0.0, 7.0]),
+        ("body_force", "body", [0.0, 0.0, 4.0]),
+        ("gravity", "body", [0.0, 0.0, -0.8]),
+        ("supports", "cold", [40.0, -20.0, -10.2]),
+    ] {
+        let found = vector(&force[key][name]);
+        assert!((0..3).all(|i| (found[i] - expected[i]).abs() < 1e-8 * 40.0), "{key}: {found:?}");
+    }
+    assert!(vector(&force["imbalance"]).iter().all(|f| f.abs() < 1e-8 * 40.0), "{force}");
+    let records = thermo_fem_io::read_nodal(output.join("nodal.csv")).expect("nodal values");
+    assert!(records.iter().all(|r| r.temperature.is_none() && r.displacement.is_some()));
+    let vtu = std::fs::read_to_string(output.join("loaded.vtu")).expect("a VTU file");
+    assert!(vtu.contains("Name=\"u\"") && !vtu.contains("Name=\"T\""));
+}
+
+/// The temperature is a result of its own: it is kept if the deformation fails, as are the other cases.
+#[test]
+fn a_deformation_that_fails_costs_no_other_results() {
+    let output = directory("conflict");
+    let problem = output.with_extension("toml");
+    let text = format!(
+        "format = 1\nmesh = '{VALIDATION}/{BLOCK}'\nunused = ['hot', 'p_y', 'p_z']\nstress_free = 300\n\
+         [materials.m]\nconductivity = 167\nyoung = 70e9\npoisson = 0.33\nexpansion = 2e-5\n\
+         [regions]\nbody = {{ material = 'm' }}\n[supports]\ncold = 'fixed'\np_origin = 'fixed'\n\
+         [cases.bad]\ntemperature = {{ cold = 300 }}\ndisplacement = {{ p_origin = [1e-6, 0, 0] }}\n\
+         [cases.good]\ntemperature = {{ cold = 300 }}\n"
+    );
+    std::fs::write(&problem, text).expect("a file");
+    let arguments = ["solve", problem.to_str().expect("UTF-8"), "--output", output.to_str().expect("UTF-8")];
+    let result = run(&arguments);
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(
+        message.contains("load case `bad`: the supports `cold` and `p_origin` prescribe different"),
+        "{message}"
+    );
+    assert!(message.contains("1 of 2 load cases failed"), "{message}");
+    let report = report(&output);
+    let (bad, good) = (&report["cases"]["bad"], &report["cases"]["good"]);
+    assert!(bad["error"].as_str().is_some_and(|e| e.contains("prescribe different")), "{bad}");
+    assert!(bad["temperature"]["maximum"].is_number() && bad["deformation"].is_null(), "{bad}");
+    assert!(good["error"].is_null() && good["deformation"]["maximum"].is_number(), "{good}");
+    let vtu = |case: &str| std::fs::read_to_string(output.join(format!("{case}.vtu"))).expect("a VTU file");
+    assert!(vtu("bad").contains("Name=\"T\"") && !vtu("bad").contains("Name=\"u\""));
+    assert!(vtu("good").contains("Name=\"u\""));
+}
+
+/// The same in a transient problem: all temperatures are still calculated.
+#[test]
+fn a_deformation_that_fails_does_not_end_a_transient_case() {
+    let output = directory("transient-conflict");
+    let problem = output.with_extension("toml");
+    let text = format!(
+        "format = 1\nmesh = '{VALIDATION}/{BLOCK}'\nunused = ['hot', 'p_y', 'p_z']\nstress_free = 300\n\
+         [materials.m]\nconductivity = 167\ndensity = 2000\nspecific_heat = 1000\nyoung = 70e9\npoisson = 0.33\n\
+         expansion = 2e-5\n[regions]\nbody = {{ material = 'm' }}\n[supports]\ncold = 'fixed'\np_origin = 'fixed'\n\
+         [transient]\ninitial = 300\noutput_times = [0.0, 10.0, 40.0]\ntolerance = 1e-2\n\
+         [cases.bad]\nsource = {{ body = 1e6 }}\ndisplacement = {{ p_origin = [1e-6, 0, 0] }}\n"
+    );
+    std::fs::write(&problem, text).expect("a file");
+    let result =
+        run(&["solve", problem.to_str().expect("UTF-8"), "--output", output.to_str().expect("UTF-8")]);
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(message.contains("load case `bad`: deformation at 0 s: the supports `cold` and"), "{message}");
+    let case = &report(&output)["cases"]["bad"];
+    let outputs = case["outputs"].as_array().expect("outputs");
+    assert_eq!(outputs.len(), 3, "{case}");
+    // 1e6 W/m³ for 40 s in 2e6 J/(m³ K).
+    let last = outputs[2]["temperature"]["maximum"].as_f64().expect("a number");
+    assert!((last - 320.0).abs() < 1e-6 && outputs[2]["deformation"].is_null(), "{case}");
+    assert!(case["steps"]["accepted"].is_number(), "{case}");
+    assert!(case["error"].as_str().is_some_and(|e| e.contains("prescribe different")), "{case}");
+    assert!(output.join("bad-0003.vtu").exists());
+}
+
+/// Found before anything is calculated or written.
+#[test]
+fn a_missing_support_is_reported_as_the_free_motion() {
+    let output = directory("loose");
+    let problem = output.with_extension("toml");
+    let block = std::fs::read_to_string(format!("{VALIDATION}/cases/free_gradient_block/problem.toml"));
+    let text = block.expect("a problem file").replace("p_z = [[1.0, 0.0, 0.0]]\n", "");
+    let text = text.replace(", p_z = [-9.2e-7, 0.0, 0.0]", "").replace("../..", VALIDATION);
+    let text = text.replace("format = 1", "format = 1\nunused = ['p_z']");
+    std::fs::write(&problem, text).expect("a file");
+    let result =
+        run(&["solve", problem.to_str().expect("UTF-8"), "--output", output.to_str().expect("UTF-8")]);
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success() && !output.exists());
+    assert!(message.contains("free to move: rotation about"), "{message}");
+}

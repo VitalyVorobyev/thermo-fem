@@ -1,0 +1,125 @@
+** Circuit board with a chip, glued to the rails of a housing-like part. Two load cases, each with the temperature of its own steady
+** conduction: operation, with thermal strain alone, and handling, with mechanical loads too. Both have the same supports. They need
+** separate runs, because CalculiX integrates films over faces displaced by the step before.
+*INCLUDE, INPUT=mesh.inp
+**
+** CalculiX computes the thermal strain a(T) (T - ZERO) - a(T0) (T0 - ZERO) with the initial temperature T0. For a constant coefficient
+** this is a (T - T0), whatever ZERO is. Initial temperatures belong to nodes, so they cannot differ between parts with common nodes.
+** Here the coefficient is zero at the initial temperature of 100 K, and constant from 200 K on. All temperatures of the solution are
+** higher, so the strain is a (T - ZERO), and ZERO is the stress-free temperature of the material in K.
+*MATERIAL, NAME=ALU
+*DENSITY
+2700.
+*ELASTIC
+69.E9, 0.33
+*EXPANSION, ZERO=293.15
+0., 100.
+23.6E-6, 200.
+*CONDUCTIVITY
+167.
+*MATERIAL, NAME=EPOXY
+*DENSITY
+1200.
+*ELASTIC
+2.5E9, 0.38
+*EXPANSION, ZERO=353.15
+0., 100.
+60.E-6, 200.
+*CONDUCTIVITY
+1.
+*MATERIAL, NAME=CERAMIC
+*DENSITY
+3900.
+*ELASTIC
+300.E9, 0.22
+*EXPANSION, ZERO=293.15
+0., 100.
+7.E-6, 200.
+*CONDUCTIVITY
+25.
+** E1, E2, E3, nu12, nu13, nu23, G12, G13, and G23 on the next line.
+*MATERIAL, NAME=BOARD
+*DENSITY
+1850.
+*ELASTIC, TYPE=ENGINEERING CONSTANTS
+22.E9, 19.E9, 9.E9, 0.15, 0.4, 0.38, 4.E9, 2.5E9
+2.2E9
+*EXPANSION, TYPE=ORTHO, ZERO=393.15
+0., 0., 0., 100.
+14.E-6, 17.E-6, 45.E-6, 200.
+*CONDUCTIVITY, TYPE=ORTHO
+20., 5., 0.4
+** Material axis 1 is (0.8, 0.6, 0) and axis 2 is (-0.6, 0.8, 0): turned by 36.87 degrees about z.
+*ORIENTATION, NAME=WEAVE, SYSTEM=RECTANGULAR
+0.8, 0.6, 0., -0.6, 0.8, 0.
+*SOLID SECTION, ELSET=housing, MATERIAL=ALU
+*SOLID SECTION, ELSET=adhesive, MATERIAL=EPOXY
+*SOLID SECTION, ELSET=chip, MATERIAL=CERAMIC
+*SOLID SECTION, ELSET=board, MATERIAL=BOARD, ORIENTATION=WEAVE
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+Nall, 100.
+** The guide holds its node along (-0.6, 0.8, 0), local direction 2, and along z. Together with the other two corners it prevents all
+** rigid-body motions, without resisting a uniform expansion.
+*TRANSFORM, NSET=p_guide, TYPE=R
+0.8, 0.6, 0., -0.6, 0.8, 0.
+**
+** Operation, output time 1.
+@RUN
+*STEP
+*UNCOUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE
+1., 1.
+*BOUNDARY
+cold, 11, 11, 293.15
+p_fixed, 1, 3, 0.
+p_guide, 2, 3, 0.
+p_rest, 3, 3, 0.
+** Volumetric source in W/m3.
+*DFLUX
+chip, BF, 4.E6
+** Ambient temperature in K, film coefficient in W/(m2 K).
+*FILM
+@FACES underside, F{n}, 298.15, 60.
+@FACES upper, F{n}, 308.15, 15.
+@FACES lid, F{n}, 308.15, 15.
+*NODE OUTPUT
+NT, U
+*ELEMENT OUTPUT
+S
+*END STEP
+**
+** Handling, output time 2.
+@RUN
+*STEP
+*UNCOUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE, TOTAL TIME AT START=1.
+1., 1.
+*BOUNDARY
+cold, 11, 11, 283.15
+p_fixed, 1, 3, 0.
+p_guide, 2, 3, 0.
+p_rest, 3, 3, 5.E-6
+*DFLUX
+chip, BF, 1.E6
+*FILM
+@FACES underside, F{n}, 288.15, 60.
+@FACES upper, F{n}, 303.15, 15.
+@FACES lid, F{n}, 293.15, 15.
+** Pressure in Pa. The mass loads are accelerations in m/s2 and their directions: 500 along (0, -0.6, -0.8) everywhere, and a force of
+** 1.E7 N/m3 along x on the chip, divided by its density.
+*DLOAD
+@FACES lid, P{n}, 1.E5
+housing, GRAV, 500., 0., -0.6, -0.8
+adhesive, GRAV, 500., 0., -0.6, -0.8
+board, GRAV, 500., 0., -0.6, -0.8
+chip, GRAV, 500., 0., -0.6, -0.8
+chip, GRAV, 2564.102564102564, 1., 0., 0.
+** Force per area in Pa on the end of the board, and a force in N on its corner.
+*CLOAD
+@TRACTION edge, 2.E4, 1.E5, -5.E4
+tip, 1, 1.
+tip, 2, -2.
+tip, 3, -3.
+*NODE OUTPUT
+NT, U
+*ELEMENT OUTPUT
+S
+*END STEP

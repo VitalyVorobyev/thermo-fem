@@ -8,7 +8,14 @@ Each case directory holds `mesh.geo` and `job.inp`. In `job.inp`:
                                 (NSET for every group, ELSET for volumes, NSET Nall)
   @FACES group, X{n}, args...   expands to one line per element face of a surface
                                 group, e.g. `@FACES hot, F{n}, 300., 25.` in *FILM
+  @TRACTION group, x, y, z      data lines of *CLOAD: nodal forces of a uniform force per area on
+                                a surface group, because CalculiX has no such load on solids
   @INCREMENTS n, period         data line of *HEAT TRANSFER, DIRECT: n equal increments
+  @RUN                          solves what follows, up to the next @RUN, in a run of its own, together
+                                with everything above the first @RUN. Every run needs other output times
+
+Load cases with displacements need separate runs: CalculiX integrates *FILM, *RADIATE and surface
+fluxes over faces displaced by the step before, so a second step would depend on the first.
 
 CalculiX integrates heat conduction with backward Euler, whose error is proportional to the
 increment. A case with @INCREMENTS is therefore solved twice, with n and 2n increments in every
@@ -26,6 +33,7 @@ nodal.csv has one row per output time and node; T or u stay empty if not compute
 import argparse
 import concurrent.futures
 import csv
+import math
 import os
 import pathlib
 import re
@@ -40,8 +48,32 @@ TET_FACES = [(0, 1, 2), (0, 3, 1), (1, 3, 2), (2, 3, 0)]
 REPRODUCIBILITY_TOL = 1e-6
 
 
+def traction_weights(triangles, xyz):
+    """Return {node: integral of its shape function} over flat quadratic triangles.
+
+    With straight edges, the integral is zero for a corner and a third of the area for a mid-edge node.
+    """
+    weights = {}
+    for corners, middles in ((t[:3], t[3:]) for t in triangles):
+        if len(middles) != 3:
+            raise ValueError("@TRACTION needs quadratic triangles")
+        a, b, c = (xyz[n] for n in corners)
+        u, v = ([q - p for p, q in zip(a, x, strict=True)] for x in (b, c))
+        length = max(math.hypot(*u), math.hypot(*v))
+        for middle, p, q in zip(middles, (a, b, c), (b, c, a), strict=True):
+            if math.dist(xyz[middle], [(s + t) / 2 for s, t in zip(p, q, strict=True)]) > 1e-9 * length:
+                raise ValueError("@TRACTION needs straight edges")
+        normal = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+        for middle in middles:
+            weights[middle] = weights.get(middle, 0.0) + math.hypot(*normal) / 6
+    return weights
+
+
 def convert_mesh(raw, out):
-    """Drop surface elements from a Gmsh .inp file; return {surface: [(element, face)]}."""
+    """Drop surface elements from a Gmsh .inp file.
+
+    Return {surface: [(element, face)]}, {surface: [nodes of each triangle]} and the coordinates of the nodes.
+    """
     blocks, sets, nsets, nodes = [], {}, [], []
     kind = None
     for line in raw.read_text().splitlines():
@@ -77,7 +109,7 @@ def convert_mesh(raw, out):
     for e, conn in volume.items():
         for n, corners in enumerate(TET_FACES, start=1):
             face_of.setdefault(frozenset(conn[i] for i in corners), []).append((e, n))
-    faces = {}
+    faces, triangles = {}, {}
     with out.open("w") as f:
         f.write("*NODE, NSET=Nall\n" + "\n".join(nodes) + "\n")
         for etype, block in blocks:
@@ -89,17 +121,30 @@ def convert_mesh(raw, out):
                 f.write(f"*ELSET, ELSET={name}\n" + "".join(f"{i},\n" for i in ids))
             else:
                 faces[name] = [face_of[frozenset(surface[i][:3])][0] for i in ids]
+                triangles[name] = [surface[i] for i in ids]
         f.write("\n".join(nsets) + "\n")
-    return faces
+    xyz = {int(n): tuple(map(float, x)) for n, *x in (line.split(",") for line in nodes)}
+    return faces, triangles, xyz
 
 
-def expand_job(src, dst, faces, refine=1):
+def split_runs(job):
+    """Return the text of every run of a job."""
+    shared, *runs = re.split(r"^@RUN *\n", job, flags=re.MULTILINE)
+    return [shared + run for run in runs] or [shared]
+
+
+def expand_job(job, dst, mesh, refine=1):
     """Write the job with all directives expanded and `refine` times the given numbers of increments."""
+    faces, triangles, xyz = mesh
     lines = []
-    for line in src.read_text().splitlines():
+    for line in job.splitlines():
         if line.startswith("@FACES"):
             group, rest = line[len("@FACES"):].split(",", 1)
             lines += [f"{e}, {rest.strip().replace('{n}', str(n))}" for e, n in faces[group.strip()]]
+        elif line.startswith("@TRACTION"):
+            group, *traction = line[len("@TRACTION"):].split(",")
+            weights = traction_weights(triangles[group.strip()], xyz)
+            lines += [f"{n}, {d}, {w * float(t)!r}" for n, w in weights.items() for d, t in enumerate(traction, 1)]
         elif line.startswith("@INCREMENTS"):
             count, period = line[len("@INCREMENTS"):].split(",")
             lines.append(f"{float(period) / (refine * int(count))!r}, {float(period)!r}")
@@ -183,18 +228,27 @@ def solve(case, work, remesh):
     else:
         shutil.copy(HERE / "reference" / case / "mesh.msh", work / "mesh.msh")
     run("gmsh", "mesh.msh", "-save", "-format", "inp", "-setnumber", "Mesh.SaveGroupsOfNodes", "1", "-o", "raw.inp")
-    faces = convert_mesh(work / "raw.inp", work / "mesh.inp")
+    mesh = convert_mesh(work / "raw.inp", work / "mesh.inp")
+
+    job = (src / "job.inp").read_text()
 
     def calculix(refine):
-        # Parallel runs need their own directories, because CalculiX also writes files with fixed names.
-        directory = work / f"ccx{refine}"
-        directory.mkdir()
-        shutil.copy(work / "mesh.inp", directory)
-        expand_job(src / "job.inp", directory / "job.inp", faces, refine)
-        run("ccx", "job", cwd=directory)
-        return read_frd(directory / "job.frd")
+        nodes, steps = {}, {}
+        for number, text in enumerate(split_runs(job), start=1):
+            # Parallel runs need their own directories, because CalculiX also writes files with fixed names.
+            directory = work / f"ccx{refine}-{number}"
+            directory.mkdir()
+            shutil.copy(work / "mesh.inp", directory)
+            expand_job(text, directory / "job.inp", mesh, refine)
+            run("ccx", "job", cwd=directory)
+            nodes, found = read_frd(directory / "job.frd")
+            if steps.keys() & found.keys():
+                raise ValueError(f"{case}: two runs have the same output time")
+            steps |= found
+        # CalculiX adds a node of its own for every displacement prescribed in the axes of *TRANSFORM.
+        return {n: x for n, x in nodes.items() if n in mesh[2]}, steps
 
-    if "@INCREMENTS" not in (src / "job.inp").read_text():
+    if "@INCREMENTS" not in job:
         return calculix(1)
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         (nodes, coarse), (_, fine) = pool.map(calculix, (1, 2))

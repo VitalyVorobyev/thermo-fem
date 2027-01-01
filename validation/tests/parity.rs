@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
+use thermo_fem::elastic::{ElasticLoads, ElasticModel, Elastostatics, Support, VectorValue};
 use thermo_fem::linsolve::SparseCholesky;
-use thermo_fem::material::{Conductivity, Orientation};
+use thermo_fem::material::{Conductivity, Elasticity, EngineeringConstants, Expansion, Orientation};
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem::thermal::{
     ConductionModel, Interval, SteadyConduction, SteadyTemperature, ThermalLoads, TimeMethod,
@@ -456,4 +457,144 @@ fn pressed_module() {
 
     // The module receives 6.08 W, which leave through the joint, against the normal of the base.
     assert!((heat / -6.08 - 1.0).abs() <= 1e-9, "{heat} W");
+}
+
+/// Circuit board with a chip, glued to the two rails of a housing-like part of aluminium. Conduction and elasticity are solved one after the other, each with one
+/// factorization for both load cases:
+/// - Operation: the chip heats, one end of the housing has a prescribed temperature, and three surfaces have convection. Only thermal strain acts. Adhesive and
+///   board are free of stress at raised temperatures, so that the parts would be bent even at 20 °C.
+/// - Handling: other temperatures, and in addition a pressure on the chip, a traction on the overhanging end of the board and a force on its corner, an
+///   acceleration of 500 m/s², a volume force in the chip, and one support moved by 5 µm.
+///
+/// The supports prevent the six rigid-body motions and nothing else. One of them holds a direction at an angle to the global axes.
+///
+/// CalculiX integrates films with 3 points per face. A separate program agrees with its temperatures to 4.8e-7 and 1.3e-6 of the range in the two cases with this
+/// rule, the rounding of the output, and to 1.07e-5 and 7.6e-6 with exact integrals. The displacement depends little on this, and agrees to 1.6e-7 and 5.9e-8.
+///
+/// The limit of 1e-4 is strict enough to notice each input. The mechanical loads contribute between 0.6 % (volume force) and 20 % (pressure) of the largest
+/// displacement. An error of 1 % changes the displacement by 1.1e-2 or more for the expansion of the board along the axes 1 and 2, by 1.7e-4 to 2.6e-3 for its
+/// moduli, and by 7e-5 to 6e-4 for its Poisson ratios. Exchanging `ν23` and `ν13` changes it by 2.5e-4, and `G23` and `G13` by 3.2e-3. A stress-free
+/// temperature that is wrong by 1 K changes it by 2.2e-3 (adhesive) and 7.2e-3 (board).
+#[test]
+fn bonded_board() {
+    const CASE: &str = "bonded_board";
+    let mesh = read_msh(reference_path(CASE, "mesh.msh")).expect("mesh");
+    let turned =
+        Orientation::from_matrix([[0.8, -0.6, 0.0], [0.6, 0.8, 0.0], [0.0, 0.0, 1.0]]).expect("rotation");
+
+    let conduction = ConductionModel {
+        conductivities: [
+            ("housing".into(), Conductivity::isotropic(167.0).expect("positive")),
+            ("adhesive".into(), Conductivity::isotropic(1.0).expect("positive")),
+            ("board".into(), Conductivity::orthotropic([20.0, 5.0, 0.4], &turned).expect("positive")),
+            ("chip".into(), Conductivity::isotropic(25.0).expect("positive")),
+        ]
+        .into(),
+        film_coefficients: [("underside", 60.0), ("upper", 15.0), ("lid", 15.0)]
+            .map(|(name, film)| (name.into(), film))
+            .into(),
+        prescribed: ["cold".to_owned()].into(),
+        ..Default::default()
+    };
+    let conduction = SteadyConduction::new(&mesh, &conduction, &SparseCholesky).expect("valid model");
+    let temperature = |cold: f64, ambient: [f64; 3], source: f64| {
+        let ambient = ["underside", "upper", "lid"].into_iter().zip(ambient);
+        let loads = ThermalLoads {
+            temperatures: [("cold".into(), Value::Uniform(cold))].into(),
+            ambient: ambient.map(|(name, t)| (name.into(), Value::Uniform(t))).collect(),
+            sources: [("chip".into(), Value::Uniform(source))].into(),
+            ..Default::default()
+        };
+        let result = conduction.solve(&loads).expect("solvable");
+        // The chip fills 16 x 12 x 2 mm³.
+        assert!((result.heat.sources["chip"] / (source * 3.84e-7) - 1.0).abs() <= 1e-12);
+        result.values
+    };
+    let temperatures = [
+        temperature(293.15, [298.15, 308.15, 308.15], 4e6),
+        temperature(283.15, [288.15, 303.15, 293.15], 1e6),
+    ];
+
+    let board = EngineeringConstants {
+        young: [22e9, 19e9, 9e9],
+        poisson: [0.38, 0.4, 0.15],
+        shear: [2.2e9, 2.5e9, 4e9],
+    };
+    let along = |directions: &[[f64; 3]]| Support::along(directions).expect("independent directions");
+    let model = ElasticModel {
+        elasticities: [
+            ("housing".into(), Elasticity::isotropic(69e9, 0.33).expect("stable")),
+            ("adhesive".into(), Elasticity::isotropic(2.5e9, 0.38).expect("stable")),
+            ("board".into(), Elasticity::orthotropic(&board, &turned).expect("stable")),
+            ("chip".into(), Elasticity::isotropic(300e9, 0.22).expect("stable")),
+        ]
+        .into(),
+        densities: [("housing", 2700.0), ("adhesive", 1200.0), ("board", 1850.0), ("chip", 3900.0)]
+            .map(|(name, density)| (name.into(), density))
+            .into(),
+        expansions: [
+            ("housing".into(), Expansion::isotropic(23.6e-6).expect("finite")),
+            ("adhesive".into(), Expansion::isotropic(60e-6).expect("finite")),
+            ("board".into(), Expansion::orthotropic([14e-6, 17e-6, 45e-6], &turned).expect("finite")),
+            ("chip".into(), Expansion::isotropic(7e-6).expect("finite")),
+        ]
+        .into(),
+        stress_free_temperatures: [
+            ("housing", 293.15),
+            ("adhesive", 353.15),
+            ("board", 393.15),
+            ("chip", 293.15),
+        ]
+        .map(|(name, t)| (name.into(), t))
+        .into(),
+        supports: [
+            ("p_fixed".into(), Support::fixed()),
+            ("p_guide".into(), along(&[[-0.6, 0.8, 0.0], [0.0, 0.0, 1.0]])),
+            ("p_rest".into(), along(&[[0.0, 0.0, 1.0]])),
+        ]
+        .into(),
+    };
+    let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
+    let uniform = |name: &str, value| [(name.to_owned(), VectorValue::Uniform(value))].into();
+    let operation = ElasticLoads { temperature: Some(&temperatures[0]), ..Default::default() };
+    let handling = ElasticLoads {
+        displacements: uniform("p_rest", [0.0, 0.0, 5e-6]),
+        pressures: [("lid".into(), Value::Uniform(1e5))].into(),
+        tractions: uniform("edge", [2e4, 1e5, -5e4]),
+        forces: uniform("tip", [1.0, -2.0, -3.0]),
+        body_forces: uniform("chip", [1e7, 0.0, 0.0]),
+        gravity: Some([0.0, -300.0, -400.0]),
+        temperature: Some(&temperatures[1]),
+    };
+
+    let records = read_nodal(CASE).expect("reference");
+    assert_eq!(records.len(), 2 * mesh.nodes().len());
+    // CalculiX gives the cases as steps that end at 1 and 2.
+    for (time, name, loads, temperature) in
+        [(1.0, "operation", operation, &temperatures[0]), (2.0, "handling", handling, &temperatures[1])]
+    {
+        let reference: HashMap<_, _> =
+            records.iter().filter(|record| record.time == time).map(|record| (record.node, record)).collect();
+        let expected: Vec<_> = mesh.node_tags().iter().map(|tag| reference[tag]).collect();
+
+        let expected_t: Vec<_> = expected.iter().map(|r| r.temperature.expect("a temperature")).collect();
+        let deviation_t = largest_difference(temperature, &expected_t) / range(&expected_t);
+
+        let found = problem.solve(&loads).expect("solvable").values;
+        let norm = |v: [f64; 3]| v.iter().map(|c| c * c).sum::<f64>().sqrt();
+        let (mut difference, mut largest) = (0.0_f64, 0.0_f64);
+        for (u, record) in found.iter().zip(&expected) {
+            let v = record.displacement.expect("a displacement");
+            difference = difference.max(norm([0, 1, 2].map(|i| u[i] - v[i])));
+            largest = largest.max(norm(v));
+        }
+        let deviation_u = difference / largest;
+        println!(
+            "{name}: deviations {deviation_t:.2e} of {:.1} K and {deviation_u:.2e} of {:.1} µm",
+            range(&expected_t),
+            1e6 * largest
+        );
+        assert!(deviation_t <= 1e-4, "{name}: T {deviation_t:e}");
+        assert!(deviation_u <= 1e-4, "{name}: u {deviation_u:e}");
+    }
 }
