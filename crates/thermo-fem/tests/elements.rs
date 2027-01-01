@@ -99,6 +99,7 @@ fn tet10(corners: &[[f64; 3]; 4], displacements: &[[f64; 3]; 6]) -> [[f64; 3]; 1
 fn rejected_determinant<E: ReferenceElement<3, N>, const N: usize>(x: &[[f64; 3]; N], xi: [f64; 3]) -> f64 {
     match map_volume::<E, N>(x, xi) {
         Err(GeometryError::NonPositiveJacobian { determinant }) => determinant,
+        Err(error) => panic!("another error: {error}"),
         Ok(map) => panic!("accepted determinant {:e}", map.determinant),
     }
 }

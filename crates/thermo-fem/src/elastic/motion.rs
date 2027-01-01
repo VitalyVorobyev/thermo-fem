@@ -31,6 +31,7 @@ const MANY: usize = 10_000;
 
 /// Motion of a part as a whole, for small displacements.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum RigidMotion {
     /// Displacement without rotation.
     Translation {

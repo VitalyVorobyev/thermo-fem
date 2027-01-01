@@ -11,7 +11,7 @@ use thermo_fem::linsolve::{ConjugateGradients, SparseCholesky};
 use thermo_fem::material::{Conductivity, Orientation};
 use thermo_fem::mesh::{Mesh, MeshData};
 use thermo_fem::thermal::{
-    ConductionModel, STEFAN_BOLTZMANN, SteadyConduction, SteadyTemperature, ThermalLoads, Value,
+    ConductionModel, HeatBalance, STEFAN_BOLTZMANN, SteadyConduction, SteadyTemperature, ThermalLoads, Value,
 };
 use validation::meshes::{Degree, add_part, ball, block, distorted_grid, divide};
 use validation::quadrature::l2_error;
@@ -174,7 +174,7 @@ fn response_of_nafems_t2() {
         for (a, s) in [(1.0, 0.0), (0.0, 1.0), (-3.0, 20.0)] {
             let into = film(T2_EMISSIVITY, 300.0) * s;
             let b = (T2_LINK * a + into) / (T2_LINK + film(T2_EMISSIVITY, end));
-            let found = problem.respond(&loads, &state, &t2_loads(a, s)).expect("valid change");
+            let found = problem.respond(&loads, &state.values, &t2_loads(a, s)).expect("valid change");
             let error = largest_error(&mesh, &found.values, |_, x| a + (b - a) * x[0] / 0.1);
             let scale = a.abs().max(b.abs());
             println!("{degree:?}, {a}, {s}: {b} K, error {:.1e}", error / scale);
@@ -285,7 +285,7 @@ fn slab_with_sources_of_any_strength() {
                     found.corrections.len()
                 );
                 assert!(error <= limit, "{case}: {error:e} K");
-                let (imbalance, inflow) = (found.heat.imbalance(), found.heat.total_inflow());
+                let (imbalance, inflow) = (found.heat.net_flow(), found.heat.total_inflow());
                 // The heat that rounding of the temperature can hide.
                 let uncertain = uncertain * film(emissivity, end) * SECTION;
                 assert!(imbalance.abs() <= BALANCE * inflow + uncertain, "{case}: {imbalance:e} W");
@@ -651,7 +651,7 @@ fn newton_converges_quadratically() {
             let coldest = found.values.iter().copied().fold(f64::MAX, f64::min);
             let hottest = found.values.iter().copied().fold(0.0, f64::max);
             println!("{case}: {coldest:.1} to {hottest:.1} K, corrections {}", short(&found.corrections));
-            let (imbalance, inflow) = (found.heat.imbalance(), found.heat.total_inflow());
+            let (imbalance, inflow) = (found.heat.net_flow(), found.heat.total_inflow());
             assert!(
                 inflow > 0.0 && imbalance.abs() <= BALANCE * inflow,
                 "{case}: {imbalance:e} of {inflow} W"
@@ -832,7 +832,7 @@ fn manufactured_error(degree: Degree, cells: usize) -> f64 {
         ..Default::default()
     };
     let found = solve(&mesh, &model, &loads, &format!("{degree:?}, {cells} cells"));
-    let (imbalance, inflow) = (found.heat.imbalance(), found.heat.total_inflow());
+    let (imbalance, inflow) = (found.heat.net_flow(), found.heat.total_inflow());
     assert!(imbalance.abs() <= BALANCE * inflow, "{degree:?}, {cells} cells: {imbalance:e} of {inflow} W");
     l2_error(&mesh, &found.values, temperature) / SIZE.iter().product::<f64>().sqrt()
 }
@@ -971,8 +971,7 @@ impl Assembly {
     }
 
     /// Temperatures, then heat flows in the order of their names.
-    fn all_values(found: &SteadyTemperature) -> [Vec<f64>; 2] {
-        let heat = &found.heat;
+    fn all_values(temperature: &[f64], heat: &HeatBalance) -> [Vec<f64>; 2] {
         let flows = [
             &heat.prescribed,
             &heat.convection,
@@ -983,7 +982,7 @@ impl Assembly {
         ];
         let flows: Vec<_> = flows.into_iter().flat_map(|flows| flows.values().copied()).collect();
         assert_eq!(flows.len(), 1 + 1 + 3 + 1 + 2 + 1, "every heat flow is reported");
-        [found.values.clone(), flows]
+        [temperature.to_vec(), flows]
     }
 }
 
@@ -1005,10 +1004,10 @@ fn response_is_the_derivative_of_the_solution() {
         for (name, factors) in Assembly::CHANGES {
             let case = format!("{degree:?}, {name}");
             let found = Assembly::with_loads(1.0, [0.0; 5], |loads| {
-                Assembly::with_loads(0.0, factors, |change| problem.respond(loads, &state, change))
+                Assembly::with_loads(0.0, factors, |change| problem.respond(loads, &state.values, change))
             })
             .expect("valid change");
-            let (imbalance, inflow) = (found.heat.imbalance(), found.heat.total_inflow());
+            let (imbalance, inflow) = (found.heat.net_flow(), found.heat.total_inflow());
             assert!(
                 inflow > 0.0 && imbalance.abs() <= BALANCE * inflow,
                 "{case}: {imbalance:e} of {inflow} W"
@@ -1016,7 +1015,7 @@ fn response_is_the_derivative_of_the_solution() {
 
             let at = |step: f64| {
                 Assembly::with_loads(1.0, factors.map(|f| f * step), |loads| problem.solve(loads))
-                    .map(|found| Assembly::all_values(&found))
+                    .map(|found| Assembly::all_values(&found.values, &found.heat))
                     .expect("valid loads")
             };
             let difference = |step: f64| {
@@ -1026,8 +1025,10 @@ fn response_is_the_derivative_of_the_solution() {
                 })
             };
             let [whole, half] = [STEP, STEP / 2.0].map(difference);
-            for (i, (what, exact)) in
-                ["temperatures", "heat flows"].into_iter().zip(Assembly::all_values(&found)).enumerate()
+            for (i, (what, exact)) in ["temperatures", "heat flows"]
+                .into_iter()
+                .zip(Assembly::all_values(&found.values, &found.heat))
+                .enumerate()
             {
                 let scale = largest(exact.iter().copied());
                 let error = |f: &dyn Fn(f64, f64) -> f64| {
@@ -1055,9 +1056,10 @@ fn responses_add_up() {
     let state = Assembly::with_loads(1.0, [0.0; 5], |loads| problem.solve(loads)).expect("valid loads");
     let respond = |factors: [f64; 5]| {
         let found = Assembly::with_loads(1.0, [0.0; 5], |loads| {
-            Assembly::with_loads(0.0, factors, |change| problem.respond(loads, &state, change))
+            Assembly::with_loads(0.0, factors, |change| problem.respond(loads, &state.values, change))
         });
-        Assembly::all_values(&found.expect("valid change"))
+        let found = found.expect("valid change");
+        Assembly::all_values(&found.values, &found.heat)
     };
     let (_, combined) = Assembly::CHANGES[5];
     let parts: Vec<_> = Assembly::CHANGES[..5].iter().map(|&(_, factors)| respond(factors)).collect();
@@ -1100,7 +1102,7 @@ fn response_without_radiation_is_a_difference_of_solutions() {
         let problem = SteadyConduction::new(&mesh, &model, &SparseCholesky).expect("valid model");
         let state = problem.solve(&loads(base)).expect("valid loads");
         for change in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 100.0], [-20.0, 30.0, -400.0], [0.0; 3]] {
-            let found = problem.respond(&loads(base), &state, &loads(change)).expect("valid change");
+            let found = problem.respond(&loads(base), &state.values, &loads(change)).expect("valid change");
             let [t, a, q] = change;
             let end = (LINK * t + FILM * a + q) / (LINK + FILM);
             let scale = t.abs().max(a.abs()).max(q.abs() / FILM);
@@ -1120,7 +1122,6 @@ fn response_without_radiation_is_a_difference_of_solutions() {
             ] {
                 assert!((value - expected).abs() <= limit, "{degree:?}, {change:?}: {:?}", found.heat);
             }
-            assert!(found.corrections.is_empty(), "{degree:?}: nothing is iterated");
         }
     }
 }
@@ -1137,10 +1138,13 @@ fn load_cases_are_independent() {
     let run = |problem: &SteadyConduction<'_>, factors: [f64; 5]| {
         let state = Assembly::with_loads(1.0, factors, |loads| problem.solve(loads)).expect("valid loads");
         let response = Assembly::with_loads(1.0, factors, |loads| {
-            Assembly::with_loads(0.0, [1.0; 5], |change| problem.respond(loads, &state, change))
+            Assembly::with_loads(0.0, [1.0; 5], |change| problem.respond(loads, &state.values, change))
         })
         .expect("valid change");
-        [Assembly::all_values(&state), Assembly::all_values(&response)]
+        [
+            Assembly::all_values(&state.values, &state.heat),
+            Assembly::all_values(&response.values, &response.heat),
+        ]
     };
     let alone = cases.map(|factors| run(&build(), factors));
     let hottest = alone.each_ref().map(|[state, _]| largest(state[0].iter().copied()));

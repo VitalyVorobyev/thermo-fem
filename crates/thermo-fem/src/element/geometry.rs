@@ -11,6 +11,7 @@ const FLATNESS_LIMIT: f64 = 1e-10;
 
 /// The element mapping is not usable at a point.
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum GeometryError {
     /// The Jacobian determinant is negative, not finite, or too close to zero somewhere: the element is
     /// flat, inverted or has misplaced nodes.

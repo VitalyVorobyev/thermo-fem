@@ -151,7 +151,7 @@ impl HeatReport {
             flux: heat.fluxes.clone(),
             source: heat.sources.clone(),
             conductance: heat.interfaces.clone(),
-            imbalance: heat.imbalance() - stored,
+            imbalance: heat.net_flow() - stored,
         }
     }
 }
@@ -273,7 +273,7 @@ impl Report {
         statistics: Option<StepStatistics>,
         error: Option<String>,
     ) {
-        let steps = statistics.map(|StepStatistics { accepted, rejected, factorizations }| Steps {
+        let steps = statistics.map(|StepStatistics { accepted, rejected, factorizations, .. }| Steps {
             accepted,
             rejected,
             factorizations,
@@ -282,11 +282,20 @@ impl Report {
     }
 
     /// Writes the report as JSON. An existing file is replaced only after the new one is complete, which is `<path>.tmp` until then.
+    ///
+    /// # Errors
+    /// If the file cannot be written. The message contains its path.
     pub fn write(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        let path = path.as_ref();
+        self.replace(path)
+            .map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+    }
+
+    fn replace(&self, path: &Path) -> std::io::Result<()> {
         let mut text = serde_json::to_string_pretty(self)?;
         text.push('\n');
         // The file that a link leads to, and not the link, is replaced. Something like `/dev/stdout` cannot be.
-        let path = std::fs::canonicalize(&path).unwrap_or(path.as_ref().into());
+        let path = std::fs::canonicalize(path).unwrap_or(path.into());
         if path.exists() && !path.is_file() {
             return std::fs::write(path, text);
         }

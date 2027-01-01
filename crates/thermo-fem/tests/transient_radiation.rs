@@ -155,6 +155,7 @@ impl Scalar<'_> {
                     Stage { duration: d * step, time: end, temperature: self.root(d * step, end, load)? },
                 ])
             }
+            _ => panic!("no formulas for {method:?}"),
         }
     }
 }
@@ -340,6 +341,7 @@ fn one_step_with_all_exchanges() {
                 TimeMethod::TrBdf2 => {
                     vec![(w * STEP, 0.0, start), (w * STEP, gamma * STEP, middle), (d * STEP, STEP, end)]
                 }
+                _ => panic!("no formulas for {method:?}"),
             };
             let sum = |t: f64, temperature: f64| flows(t, temperature).iter().sum::<f64>();
             let powers = match method {
@@ -351,6 +353,7 @@ fn one_step_with_all_exchanges() {
                     let third = (CAPACITY * (end - start) - w * STEP * (first + second)) / (d * STEP);
                     vec![0.0, second - sum(gamma * STEP, middle), third - sum(STEP, end)]
                 }
+                _ => panic!("no formulas for {method:?}"),
             };
             let table: Vec<_> =
                 stages.iter().zip(&powers).map(|((_, time, _), p)| (*time, p / VOLUME)).collect();
@@ -1015,8 +1018,8 @@ fn sun_and_shadow_in_orbit() {
             .unwrap_or_else(|error| panic!("{case}: {error}"));
         println!("{case}: from {periodic:.3} K to {hottest:.3} K, {statistics:?}");
         // In the time of the faster body.
-        let scaled: Vec<_> =
-            outputs.iter().map(|o| TransientTemperature { time: o.time / SLOWER, ..o.clone() }).collect();
+        let mut scaled = outputs.clone();
+        scaled.iter_mut().for_each(|output| output.time /= SLOWER);
         let total = assert_accurate(&scaled, |end| part(end * SLOWER), TOLERANCE, case);
         println!("{case}: largest error {total:.2e} K");
         let at = |time: f64| {

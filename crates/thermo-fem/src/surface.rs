@@ -46,6 +46,7 @@ pub struct SurfacePoint {
 
 /// Point of a numerical integration over a surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct SurfaceSample {
     /// Where the fields are evaluated.
     pub point: SurfacePoint,

@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use thermo_fem::mesh::Mesh;
 
@@ -41,7 +41,7 @@ pub enum NodalError {
     #[error("cannot access {path}: {source}")]
     Io {
         /// Path as given.
-        path: String,
+        path: PathBuf,
         /// Cause.
         source: std::io::Error,
     },
@@ -76,13 +76,13 @@ pub enum NodalError {
 #[derive(Debug)]
 pub struct NodalWriter {
     file: BufWriter<File>,
-    path: String,
+    path: PathBuf,
 }
 
 impl NodalWriter {
     /// Creates the file, or replaces it.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, NodalError> {
-        let name = path.as_ref().display().to_string();
+        let name = path.as_ref().to_path_buf();
         let start = |mut file: BufWriter<File>| writeln!(file, "{COLUMNS}{NAME_COLUMNS}").map(|()| file);
         match File::create(path).map(BufWriter::new).and_then(start) {
             Ok(file) => Ok(Self { file, path: name }),
@@ -139,8 +139,8 @@ pub fn nodal_rows(mesh: &Mesh) -> Result<Vec<(usize, Option<&str>)>, NodalError>
 /// Reads nodal results.
 pub fn read_nodal(path: impl AsRef<Path>) -> Result<Vec<NodalRecord>, NodalError> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path)
-        .map_err(|source| NodalError::Io { path: path.display().to_string(), source })?;
+    let text =
+        std::fs::read_to_string(path).map_err(|source| NodalError::Io { path: path.into(), source })?;
     parse_nodal(&text)
 }
 

@@ -120,6 +120,7 @@ use crate::mechanical::{
 
 /// Content of a problem file.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Problem {
     /// Mesh file. [`read_problem`] resolves it relative to the problem file.
     pub mesh: PathBuf,
@@ -138,6 +139,7 @@ pub struct Problem {
 
 /// Loads and prescribed values of one case. Keys are names in the mesh.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct LoadCase {
     /// Prescribed temperatures in K.
     pub temperatures: BTreeMap<String, Course>,
@@ -155,6 +157,7 @@ pub struct LoadCase {
 
 /// Course of a load in time.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Course {
     /// The same at all times.
     Constant(f64),
@@ -164,6 +167,7 @@ pub enum Course {
 
 /// What a transient problem has in addition to a steady one.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Transient {
     /// Heat capacity per volume in J/(m³ K) of every region.
     pub capacities: BTreeMap<String, f64>,

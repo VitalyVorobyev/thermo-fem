@@ -162,7 +162,8 @@ fn rigid_motions_cause_no_stress() {
                 move |x: Vector| if i < 3 { axis } else { cross(axis, difference(x, [0.03, -0.02, 0.05])) };
             let values: Vec<_> = mesh.nodes().iter().map(|&x| motion(x)).collect();
             let scale = bulk_modulus(YOUNG, POISSON) * largest(values.iter().copied()) / size;
-            let given = Displacement { values, ..Default::default() };
+            let mut given = Displacement::default();
+            given.values = values;
             let loads = ElasticLoads {
                 displacements: named([("x0", VectorValue::Function(&motion))]),
                 ..Default::default()
@@ -206,7 +207,8 @@ fn volume_change_is_projected_over_the_real_volume() {
             ..Default::default()
         };
         let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
-        let given = Displacement { values: values.clone(), ..Default::default() };
+        let mut given = Displacement::default();
+        given.values = values.clone();
         let stresses = problem.stresses(&given, None).expect("a value per node");
         for (nodes, stresses) in elements.iter().zip(stresses) {
             let x = nodes.map(|n| mesh.nodes()[n]);
@@ -393,6 +395,7 @@ fn every_pressure_is_controlled_on_the_octahedron() {
                     .iter()
                     .flat_map(|&(exact, rule, count)| std::iter::repeat_n((rule, exact), count))
                     .collect(),
+                _ => panic!("no spectrum for {formulation:?}"),
             };
             assert_eq!(expected.len(), 32);
             for (found, (low, high)) in found.into_iter().zip(expected) {

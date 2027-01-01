@@ -83,7 +83,7 @@ manifest lists surfaces and node sets that are deliberately unused.
    vectors (rigid-body modes) and the parents of mid-edge nodes; `Structure` can take these without breaking callers. A block size
    alone is not enough, because a roller support removes one component of a node. Entities are nodes or faces: the nearly
    incompressible element has unknowns on faces. Every solve returns the
-   backward error and the relative residual; not converging is an error.
+   backward error; not converging is an error.
 4. **Thermal strain uses the full quadratic temperature at the four stiffness points** of Tet10. Interpolating linearly from
    the corners looks more consistent but costs one order of displacement accuracy and biases expansion. Report stress at
    those points or extrapolated linearly from them, never evaluated directly at nodes. CalculiX `C3D10` does the same;

@@ -22,6 +22,8 @@ pub use motion::RigidMotion;
 use support::{HeldNode, largest_displacement};
 
 /// Everything that determines the matrix, and that all load cases share. Keys are names in the mesh.
+///
+/// Later versions may add fields. To be prepared, create it with `..Default::default()`.
 #[derive(Debug, Clone, Default)]
 pub struct ElasticModel {
     /// Elasticity of every region.
@@ -41,6 +43,7 @@ pub struct ElasticModel {
 
 /// How the elements of a region describe the displacement. See the book chapter "Nearly incompressible materials".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Formulation {
     /// The shape functions of the element alone. Much too stiff if Poisson's ratio is close to 0.5.
     #[default]
@@ -63,6 +66,7 @@ pub struct Support {
 
 /// Vector that may depend on the position in m.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum VectorValue<'a> {
     /// The same everywhere.
     Uniform([f64; 3]),
@@ -71,6 +75,8 @@ pub enum VectorValue<'a> {
 }
 
 /// Loads and prescribed values of one case. Keys are names in the mesh.
+///
+/// Later versions may add fields. To be prepared, create it with `..Default::default()`.
 #[derive(Debug, Clone, Default)]
 pub struct ElasticLoads<'a> {
     /// Displacement in m of names in [`ElasticModel::supports`]. Only its components along the directions of the support matter, but all must be
@@ -118,6 +124,7 @@ pub struct Elastostatics<'a> {
 
 /// Displacement field of one load case.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Displacement {
     /// Displacement in m at every node of the mesh.
     pub values: Vec<[f64; 3]>,
@@ -139,6 +146,7 @@ pub struct Bubbles {
 
 /// Resultants of the forces on the body in N. Keys are names in the mesh.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ForceBalance {
     /// Of supports. Each one pushes only along its own directions. Directions at a node that several supports hold together mostly count for the first
     /// ones in alphabetical order, so the division between adjacent surfaces is accurate only to the size of the elements at their common edge.
@@ -326,10 +334,19 @@ impl ForceBalance {
     }
 }
 
+impl std::fmt::Debug for Elastostatics<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Elastostatics").finish_non_exhaustive()
+    }
+}
+
 impl<'a> Elastostatics<'a> {
     /// Checks the model and that its supports hold every part, assembles the matrix and factorizes it.
     ///
     /// Where the mesh is [split](Mesh::split), both sides have the same displacement.
+    ///
+    /// Use [`SparseCholesky`](crate::linsolve::SparseCholesky) as the solver. Conjugate gradients, which [`Automatic`](crate::linsolve::Automatic) chooses for large
+    /// models, need far too many iterations for thin parts.
     pub fn new(
         mesh: &'a Mesh,
         model: &ElasticModel,

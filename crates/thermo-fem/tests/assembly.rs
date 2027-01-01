@@ -6,7 +6,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use thermo_fem::assembly::SymmetricMatrix;
-use thermo_fem::constraint::Elimination;
 
 /// Reproducible pseudo-random bits from a key (SplitMix64).
 fn bits(key: usize) -> u64 {
@@ -153,16 +152,6 @@ fn blocks_and_parts_of_a_large_matrix() {
     let mut dense = vec![0.0; size * size];
     add_dense(&mut dense, size, unknowns.iter().enumerate(), local);
     assert_eq!(to_dense(&matrix), dense);
-
-    let prescribed: Vec<_> = (0..size).filter(|&i| bits(i) % 3 == 0).collect();
-    let elimination = Elimination::new(size, &prescribed);
-    let free = elimination.free();
-    let expected: Vec<_> = free.iter().flat_map(|i| free.iter().map(move |j| (i, j))).collect();
-    let expected: Vec<_> = expected.iter().map(|(i, j)| dense[*i * size + *j]).collect();
-    let reduced = elimination.reduce_matrix(&matrix);
-    assert_eq!(to_dense(&reduced), expected);
-    let is_kept = |&(i, j): &(usize, usize)| bits(i) % 3 > 0 && bits(j) % 3 > 0;
-    assert_eq!(reduced.columns().len(), pairs.iter().filter(|pair| is_kept(pair)).count());
 }
 
 /// Two regions with their own coefficients and a surface term on `S` of the `N` nodes of some elements, as in

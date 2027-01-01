@@ -570,6 +570,7 @@ fn changes_after_a_jump_do_not_alternate() {
                 let allowed = match method {
                     TimeMethod::BackwardEuler => 0.0,
                     TimeMethod::TrBdf2 => (1.0 + DAMPING).powi(2) * DAMPING.powi(2 * n as i32 + 1),
+                    _ => panic!("no damping factor for {method:?}"),
                 };
                 assert!(
                     *product >= -allowed - SOLVER_PRECISION,

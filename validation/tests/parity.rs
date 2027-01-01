@@ -60,7 +60,7 @@ fn two_material_block() {
 
     // The board fills 0.05 x 0.05 x 0.012 m³.
     assert!((result.heat.sources["board"] / 18.0 - 1.0).abs() <= 1e-12);
-    assert!(result.heat.imbalance().abs() <= 1e-9 * result.heat.total_inflow());
+    assert!(result.heat.net_flow().abs() <= 1e-9 * result.heat.total_inflow());
 }
 
 /// Module of resin with a source, on a panel of aluminium that radiates to a cold sky. The module radiates to the room, and its
@@ -105,7 +105,7 @@ fn radiating_module() {
 
     // The module fills 20 x 16 x 12 mm³.
     assert!((result.heat.sources["module"] / 6.144 - 1.0).abs() <= 1e-12);
-    assert!(result.heat.imbalance().abs() <= 1e-9 * result.heat.total_inflow());
+    assert!(result.heat.net_flow().abs() <= 1e-9 * result.heat.total_inflow());
     // Two thirds of the heat leave through the panel. These flows follow from the reference with 3 points per face, whose error is
     // below 3e-6 of each flow.
     for (name, heat) in [("sky", -4.027935), ("top", -0.823504), ("sides", -0.554595)] {
@@ -196,7 +196,7 @@ fn warmup_assembly() {
         assert!((state.heat.sources["module"] / source - 1.0).abs() <= 1e-10);
         assert!((state.heat.fluxes["lit"] / flux - 1.0).abs() <= 1e-10);
         // The sum of all heat flows is the heat stored. Rounding is small compared with the heat supplied.
-        assert!((state.heat.imbalance() - state.stored).abs() <= 1e-10 * (source + flux));
+        assert!((state.heat.net_flow() - state.stored).abs() <= 1e-10 * (source + flux));
     }
 }
 
@@ -257,7 +257,7 @@ fn orbiting_module(steps: [usize; 5]) -> [f64; 5] {
         // The module fills 20 x 16 x 10 mm³. More heat passes through the panel than stays.
         let supplied = 4.8 * ENDS[i];
         assert!((state.heat.sources["module"] / supplied - 1.0).abs() <= 1e-10, "{:?}", state.heat);
-        assert!((state.heat.imbalance() - state.stored).abs() <= 1e-9 * supplied, "{:?}", state.heat);
+        assert!((state.heat.net_flow() - state.stored).abs() <= 1e-9 * supplied, "{:?}", state.heat);
         largest_difference(&state.values, &expected) / range(&expected)
     })
 }

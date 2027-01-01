@@ -198,6 +198,7 @@ Stress jumps between materials. In VTU files with stress, the nodes between regi
 If anything goes wrong, the program prints the reason and ends with exit code 1.
 
 - Existing files of the same name are replaced; they are removed at the start, also `<case>.vtu` and `<case>.pvd` if the problem was steady before and is transient now, or the reverse. If an earlier run had more output times, its files with higher numbers remain. `<case>.pvd` lists those of the last run.
+- A run without `--csv` leaves an existing `nodal.csv` as it is, also one of an earlier run with other results.
 - Temperatures and displacements are written as soon as they are known, `report.json` and `<case>.pvd` at the end of each load case.
 - A load case that fails keeps the output times it has reached, `report.json` gives the reason under `error`, and the other cases are still solved.
 - If the deformation of a load case cannot be calculated, its temperature is still written, in a transient case for all output times.

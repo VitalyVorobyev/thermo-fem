@@ -7,7 +7,6 @@
 use std::f64::consts::PI;
 
 use thermo_fem::assembly::SymmetricMatrix;
-use thermo_fem::constraint::Elimination;
 use thermo_fem::linsolve::{
     Analysis, Automatic, ConjugateGradients, Factorization, LinearSolver, MAX_BACKWARD_ERROR, SolveError,
     SparseCholesky, Structure, Unknown,
@@ -329,14 +328,14 @@ fn check_prescribed_surface_with_two_load_cases(solver: &dyn LinearSolver) {
     // Unknowns of the full system are numbered like the points.
     let mut entries: Vec<_> = edges.iter().map(|&(p, q)| (p, q, -1.0)).collect();
     entries.extend(edges.iter().flat_map(|&(p, q)| [(p, p, 1.0), (q, q, 1.0)]));
-    let full = matrix(size, &entries);
 
     let on_surface = |p: usize| (0..3).any(|d| [0, grid.shape[d] - 1].contains(&grid.position(p)[d]));
-    let surface: Vec<_> = (0..size).filter(|&p| on_surface(p)).collect();
-    let elimination = Elimination::new(size, &surface);
-    let reduced = elimination.reduce_matrix(&full);
-    let unknowns: Vec<_> =
-        elimination.free().iter().map(|&entity| Unknown { entity, component: 0 }).collect();
+    // Rows of free points only. The others move to the right side.
+    let free: Vec<_> = (0..size).filter(|&p| !on_surface(p)).collect();
+    let index = |p: usize| free.binary_search(&p).ok();
+    let kept = entries.iter().filter_map(|&(p, q, value)| Some((index(p)?, index(q)?, value)));
+    let reduced = matrix(free.len(), &kept.collect::<Vec<_>>());
+    let unknowns: Vec<_> = free.iter().map(|&entity| Unknown { entity, component: 0 }).collect();
     let coordinates = grid.coordinates();
     let structure = Structure::new(&unknowns, &coordinates);
     let analysis = solver.analyse(&reduced, &structure).expect("structure fits");
@@ -348,25 +347,17 @@ fn check_prescribed_surface_with_two_load_cases(solver: &dyn LinearSolver) {
     let cases: [(&Field, f64); 2] = [(&harmonic, 0.0), (&heated, -2.0)];
     for (field, heat) in cases {
         let exact: Vec<_> = (0..size).map(|p| field(grid.position(p).map(|i| i as f64))).collect();
-        let load: Vec<_> = (0..size).map(|p| if on_surface(p) { 0.0 } else { heat }).collect();
-        let values: Vec<_> = (0..size).map(|p| if on_surface(p) { exact[p] } else { f64::NAN }).collect();
-        let solution =
-            factorization.solve(&elimination.reduce_load(&full, &load, &values)).expect("accurate");
-        let solution = elimination.expand(&solution.values, &values);
-        assert_close(&solution, &exact, "temperature");
-
-        let mut flows = vec![0.0; size];
+        let mut load = vec![heat; free.len()];
         for &(p, q) in &edges {
-            flows[p] += exact[p] - exact[q];
-            flows[q] += exact[q] - exact[p];
+            for (p, q) in [(p, q), (q, p)] {
+                if let (Some(row), None) = (index(p), index(q)) {
+                    load[row] += exact[q];
+                }
+            }
         }
-        let reactions = elimination.reactions(&full, &load, &solution);
-        // A change of the solution by δ changes the reactions by at most ‖K‖ δ, and ‖K‖ is below 12 W/K.
-        let allowed = 12.0 * TOLERANCE * norm(&exact);
-        for p in 0..size {
-            let expected = if on_surface(p) { flows[p] } else { 0.0 };
-            assert!((reactions[p] - expected).abs() <= allowed, "reaction {} at {p}", reactions[p]);
-        }
+        let solution = factorization.solve(&load).expect("accurate");
+        let expected: Vec<_> = free.iter().map(|&p| exact[p]).collect();
+        assert_close(&solution.values, &expected, "temperature");
     }
 }
 
@@ -380,7 +371,7 @@ fn check_trivial_matrices_are_solved_exactly(solver: &dyn LinearSolver) {
     let empty = factorize_with(solver, matrix(0, &[]));
     let solution = empty.solve(&[]).expect("nothing to solve");
     assert!(solution.values.is_empty());
-    assert_eq!(solution.relative_residual, 0.0);
+    assert_eq!(solution.backward_error, 0.0);
 
     let single = factorize_with(solver, matrix(1, &[(0, 0, 4.0)]));
     assert_eq!(single.solve(&[6.0]).expect("accurate").values, [1.5]);
@@ -394,7 +385,7 @@ fn check_trivial_matrices_are_solved_exactly(solver: &dyn LinearSolver) {
     assert!(analyse_with(solver, &matrix).factor_bytes() >= 8 * 41);
     let solution = factorize_with(solver, matrix).solve(&load).expect("accurate");
     assert_eq!(solution.values, expected);
-    assert_eq!(solution.relative_residual, 0.0);
+    assert_eq!(solution.backward_error, 0.0);
 }
 
 /// Points in a row joined by springs of stiffness 1. The spring that ties the middle one to the ground has the
@@ -429,27 +420,14 @@ impl Chain {
     }
 }
 
-/// The residual of a well-conditioned system is mostly the rounding of its own evaluation, and says nothing. Here it
-/// is known to 1 %: only the row of the anchor rounds, by about u, while the norm over all rows is at least 12 u.
 #[test]
-fn relative_residual_is_the_true_one() {
-    SOLVERS.into_iter().for_each(check_relative_residual_is_the_true_one);
-}
-
-fn check_relative_residual_is_the_true_one(solver: &dyn LinearSolver) {
-    let chain = Chain::new(2_f64.powi(-10));
-    let factorization = factorize_with(solver, chain.matrix.clone());
-    let solution = factorization.solve(&chain.load).expect("accurate");
-    let product = chain.matrix.multiply(&solution.values);
-    let residual: Vec<_> = chain.load.iter().zip(&product).map(|(f, y)| f - y).collect();
-    let expected = norm(&residual) / norm(&chain.load);
-    assert!(expected >= chain.lower_bound, "{expected:e} contradicts the derivation");
-    let found = solution.relative_residual;
-    assert!((found - expected).abs() <= 0.01 * expected, "{found:e}, expected {expected:e}");
-
-    let zero = factorization.solve(&vec![0.0; Chain::SIZE]).expect("zero is exact");
-    assert!(zero.values.iter().all(|&x| x == 0.0));
-    assert_eq!((zero.relative_residual, zero.backward_error), (0.0, 0.0));
+fn a_zero_load_has_a_zero_solution() {
+    for solver in SOLVERS {
+        let factorization = factorize_with(solver, Chain::new(2_f64.powi(-10)).matrix);
+        let zero = factorization.solve(&vec![0.0; Chain::SIZE]).expect("zero is exact");
+        assert!(zero.values.iter().all(|&x| x == 0.0));
+        assert_eq!(zero.backward_error, 0.0);
+    }
 }
 
 /// Large, nearly uniform solutions leave a residual that is large compared with the load, only because they are

@@ -48,7 +48,7 @@ fn solve(
 }
 
 fn model_error(mesh: &Mesh, model: &ConductionModel) -> ThermalError {
-    SteadyConduction::new(mesh, model, &SparseCholesky).err().expect("invalid model")
+    SteadyConduction::new(mesh, model, &SparseCholesky).expect_err("invalid model")
 }
 
 /// The reference tetrahedron. Node tags are ten times one plus the index.
@@ -114,7 +114,7 @@ fn one_linear_element_by_hand() {
         assert_close(flows[name], expected, 420.0);
     }
     assert_close(found.heat.total_inflow(), 420.0, 420.0);
-    assert!(found.heat.imbalance().abs() < 1e-9 * 420.0);
+    assert!(found.heat.net_flow().abs() < 1e-9 * 420.0);
 
     // Flux and source where the temperature is prescribed change only the heat that holds it: 20 W/m² on the bottom
     // are 10 W. A flux on the same surface as convection adds to it.
@@ -174,7 +174,7 @@ fn nodes_with_several_names_count_for_the_first() {
         }
         // All nodes of the set belong to another name, which is no reason to leave it out.
         assert_close(found.heat.prescribed["top"], 0.0, 200.0);
-        assert!(found.heat.imbalance().abs() < 1e-9 * 200.0);
+        assert!(found.heat.net_flow().abs() < 1e-9 * 200.0);
     }
 }
 
@@ -233,17 +233,14 @@ fn flux_on_an_internal_surface_is_released_once_to_both_sides() {
 
 #[test]
 fn balance_adds_all_flows() {
-    let heat = HeatBalance {
-        radiation: BTreeMap::new(),
-        prescribed: named([("a", -7.0), ("b", 2.0)]),
-        convection: named([("a", -4.0)]),
-        fluxes: named([("c", 3.0), ("d", -1.0)]),
-        sources: named([("body", 8.0)]),
-        interfaces: BTreeMap::new(),
-    };
-    assert_eq!(heat.imbalance(), 1.0);
+    let mut heat = HeatBalance::default();
+    heat.prescribed = named([("a", -7.0), ("b", 2.0)]);
+    heat.convection = named([("a", -4.0)]);
+    heat.fluxes = named([("c", 3.0), ("d", -1.0)]);
+    heat.sources = named([("body", 8.0)]);
+    assert_eq!(heat.net_flow(), 1.0);
     assert_eq!(heat.total_inflow(), 13.0);
-    assert_eq!((HeatBalance::default().imbalance(), HeatBalance::default().total_inflow()), (0.0, 0.0));
+    assert_eq!((HeatBalance::default().net_flow(), HeatBalance::default().total_inflow()), (0.0, 0.0));
 }
 
 /// Model and loads that are valid for [`two_elements`].
