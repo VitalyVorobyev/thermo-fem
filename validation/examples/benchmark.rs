@@ -129,18 +129,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         timed(name, || SteadyConduction::new(&mesh, &model, solver)?.solve(&loads))?;
     }
 
-    let mesh = Mesh::new(box_in_a_room(26))?;
-    let factors = timed("view factors", || ViewFactors::new(&mesh, &["room_walls", "box_walls"]))?;
-    println!(
-        "  {} faces, sums of the factors within {:.1e} of 1",
-        factors.face_count(),
-        factors.largest_deficit()
-    );
+    for degree in [Degree::Linear, Degree::Quadratic] {
+        let mesh = Mesh::new(box_in_a_room(degree, 26))?;
+        let surfaces = ["room_walls", "box_walls"];
+        let factors = timed("view factors", || ViewFactors::new(&mesh, &surfaces))?;
+        let (faces, deficit) = (factors.face_count(), factors.largest_deficit());
+        println!("  {degree:?} elements, {faces} faces, sums of the factors within {deficit:.1e} of 1");
+    }
     Ok(())
 }
 
 /// A room of 1 m with `cells` cells along each side, and a box of half its size that hides parts of the walls from each other.
-fn box_in_a_room(cells: usize) -> MeshData {
+fn box_in_a_room(degree: Degree, cells: usize) -> MeshData {
     const LOW: [f64; 3] = [0.38, 0.16, 0.29];
     let planes = |low: f64, size: f64, cells: usize| {
         (0..=cells).map(|i| low + size * i as f64 / cells as f64).collect::<Vec<_>>()
@@ -149,10 +149,10 @@ fn box_in_a_room(cells: usize) -> MeshData {
     outer.insert(0, -0.1);
     outer.push(1.1);
     let is_inside = |x: [f64; 3]| x.iter().all(|x| (-1e-9..=1.0 + 1e-9).contains(x));
-    let mut room = without(&grid(Degree::Linear, [&outer, &outer, &outer]), is_inside);
+    let mut room = without(&grid(degree, [&outer, &outer, &outer]), is_inside);
     add_outer_faces(&mut room, "walls", is_inside);
     let [x, y, z] = LOW.map(|low| planes(low, 0.5, cells / 2));
-    let mut inner = grid(Degree::Linear, [&x, &y, &z]);
+    let mut inner = grid(degree, [&x, &y, &z]);
     add_outer_faces(&mut inner, "walls", |_| true);
     join([part(room, "room"), part(inner, "box")])
 }

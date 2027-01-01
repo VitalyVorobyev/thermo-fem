@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, HashMap};
 use rayon::prelude::*;
 
 use crate::element::{TET4_FACES, TET10_FACES};
+use crate::integrate::length;
 use crate::mesh::{Elements, Face, Mesh};
-use geometry::{Polygon, Triangle, Vector, exchange_area};
+use geometry::{Polygon, Triangle, Vector, cross, exchange_area, minus};
 use shadow::{Blocker, Blockers, Side, Work, visible_share};
 
 /// The view factors of an enclosure cannot be calculated.
@@ -54,8 +55,8 @@ const TOLERANCE: f64 = 1e-11;
 
 /// How much of the radiation that leaves one face arrives at another one, for all faces of some surfaces.
 ///
-/// The surfaces are opaque and radiate the same in all directions. All outer faces of the mesh can block the view, whether they belong to the surfaces or not. A face with six nodes counts as
-/// four flat triangles between them.
+/// The surfaces are opaque and radiate the same in all directions. All outer faces of the mesh can block the view, whether they belong to the surfaces or not. A curved face counts as
+/// four flat triangles between its six nodes.
 ///
 /// The factors are not corrected: in an enclosure without an opening, those of a face add up to 1 only up to the [deficit](Self::largest_deficit).
 #[derive(Debug, Clone)]
@@ -71,7 +72,7 @@ pub struct ViewFactors {
 impl ViewFactors {
     /// Calculates the factors between all faces of `surfaces`.
     ///
-    /// Time and memory grow with the square of the number of faces: 10 000 need 0.4 GB.
+    /// Time and memory grow with the square of the number of faces: 10 000 need 0.4 GB. Curved faces take up to 16 times as long as flat ones.
     ///
     /// # Errors
     /// If a surface is unknown, given twice, shares a face with another one or lies inside the body, or if there are more than 30 000 faces.
@@ -101,21 +102,20 @@ impl ViewFactors {
         }
 
         // Rounding errors follow the distance from the origin.
-        let origin = faces
-            .first()
-            .and_then(|&face| mesh.face_nodes(face).next())
-            .map_or([0.0; 3], |node| mesh.nodes()[node]);
-        let triangles: Vec<Vec<Triangle>> = faces.iter().map(|&face| flat(mesh, face, origin)).collect();
-        let parts = triangles.first().map_or(1, Vec::len);
-        let triangles = triangles.concat();
-        let size = triangles
-            .iter()
-            .flat_map(|triangle| triangle.corners)
-            .flatten()
-            .fold(0.0, |size: f64, x| size.max(x.abs()));
-        let distance = origin.iter().fold(0.0, |size: f64, x| size.max(x.abs()));
-        let tolerance = TOLERANCE * size + 8.0 * f64::EPSILON * distance;
-        let blockers = Blockers::new(blockers(mesh, origin, &faces, &triangles, tolerance));
+        let nodes = || faces.iter().flat_map(|&face| mesh.face_nodes(face)).map(|node| mesh.nodes()[node]);
+        let origin = nodes().next().unwrap_or_default();
+        let largest = |x: Vector| x.iter().fold(0.0, |size: f64, x| size.max(x.abs()));
+        let size = nodes().map(|x| largest(minus(x, origin))).fold(0.0, f64::max);
+        let tolerance = TOLERANCE * size + 8.0 * f64::EPSILON * largest(origin);
+        let shape = Shape { mesh, origin, tolerance };
+        let mut triangles = Vec::new();
+        // The triangles of a face start here.
+        let mut first = vec![0];
+        for &face in &faces {
+            triangles.extend(shape.flat(face));
+            first.push(triangles.len());
+        }
+        let blockers = Blockers::new(shape.blockers(&faces, &first, &triangles));
 
         let mut exchange = vec![0.0; faces.len() * (faces.len() + 1) / 2];
         let mut rest = exchange.as_mut_slice();
@@ -129,16 +129,16 @@ impl ViewFactors {
             Work::default,
             |work, (row, values)| {
                 for (column, value) in values.iter_mut().enumerate() {
-                    for i in row * parts..(row + 1) * parts {
-                        for j in column * parts..(column + 1) * parts {
+                    for i in first[row]..first[row + 1] {
+                        for j in first[column]..first[column + 1] {
                             *value += between([i, j], &triangles, &blockers, tolerance, work);
                         }
                     }
                 }
             },
         );
-        let area = |face: &[Triangle]| face.iter().map(|triangle| triangle.area).sum();
-        let areas = triangles.chunks(parts).map(area).collect();
+        let area = |ends: &[usize]| triangles[ends[0]..ends[1]].iter().map(|triangle| triangle.area).sum();
+        let areas = first.windows(2).map(area).collect();
         Ok(Self { surfaces: ranges, areas, exchange })
     }
 
@@ -215,60 +215,68 @@ fn in_front(triangle: &Triangle, other: &Triangle, tolerance: f64) -> Option<Pol
     inside
 }
 
-/// Flat triangles between the nodes of a face, relative to `origin`.
-fn flat(mesh: &Mesh, face: Face, origin: Vector) -> Vec<Triangle> {
-    let nodes: Vec<Vector> = mesh
-        .face_nodes(face)
-        .map(|node| std::array::from_fn(|i| mesh.nodes()[node][i] - origin[i]))
-        .collect();
-    let corners: &[[usize; 3]] =
-        if nodes.len() == 3 { &[[0, 1, 2]] } else { &[[0, 3, 5], [3, 1, 4], [5, 4, 2], [3, 4, 5]] };
-    corners.iter().map(|corners| Triangle::new(corners.map(|corner| nodes[corner]))).collect()
+/// A mesh as seen from a point close to the enclosure.
+struct Shape<'m> {
+    mesh: &'m Mesh,
+    origin: Vector,
+    tolerance: f64,
 }
 
-/// All outer faces of the mesh that can be between two of the `triangles`, which are the flat parts of `faces`.
-fn blockers(
-    mesh: &Mesh,
-    origin: Vector,
-    faces: &[Face],
-    triangles: &[Triangle],
-    tolerance: f64,
-) -> Vec<Blocker> {
-    let corners = match mesh.elements() {
-        Elements::Tet4(_) => TET4_FACES,
-        Elements::Tet10(_) => TET10_FACES.map(|[a, b, c, ..]| [a, b, c]),
-    };
-    let mut outer: HashMap<[usize; 3], Option<Face>> = HashMap::new();
-    for element in 0..mesh.elements().len() {
-        let nodes = mesh.elements().nodes(element);
-        for (local, corners) in corners.iter().enumerate() {
-            let mut key = corners.map(|corner| nodes[corner]);
-            key.sort_unstable();
-            // The second element at a face closes it.
-            outer.entry(key).and_modify(|face| *face = None).or_insert(Some(Face { element, local }));
-        }
+impl Shape<'_> {
+    /// Flat triangles between the nodes of a face: one if its edges are straight, otherwise four.
+    fn flat(&self, face: Face) -> Vec<Triangle> {
+        let nodes: Vec<Vector> =
+            self.mesh.face_nodes(face).map(|node| minus(self.mesh.nodes()[node], self.origin)).collect();
+        // Nodes in the middle of the edges 0-1, 1-2 and 0-2.
+        let is_straight = |(&middle, [from, to]): (&Vector, [usize; 2])| {
+            let (way, edge) = (minus(middle, nodes[from]), minus(nodes[to], nodes[from]));
+            length(cross(way, edge)) <= self.tolerance * length(edge)
+        };
+        let corners: &[[usize; 3]] = if nodes[3..].iter().zip([[0, 1], [1, 2], [0, 2]]).all(is_straight) {
+            &[[0, 1, 2]]
+        } else {
+            &[[0, 3, 5], [3, 1, 4], [5, 4, 2], [3, 4, 5]]
+        };
+        corners.iter().map(|corners| Triangle::new(corners.map(|corner| nodes[corner]))).collect()
     }
-    let mut outer: Vec<Face> = outer.into_values().flatten().collect();
-    outer.sort_unstable_by_key(|face| (face.element, face.local));
 
-    let parts = triangles.len() / faces.len();
-    let indices: HashMap<(usize, usize), usize> =
-        faces.iter().enumerate().map(|(index, face)| ((face.element, face.local), index * parts)).collect();
-    let flat = |face: &Face| {
-        let first = indices.get(&(face.element, face.local));
-        let blocker = |(part, triangle)| Blocker { triangle, index: first.map(|first| first + part) };
-        flat(mesh, *face, origin).into_iter().enumerate().map(blocker).collect::<Vec<_>>()
-    };
-    // A wall that has all triangles on one side is between none of them.
-    let is_between = |blocker: &Blocker| {
-        let front = blocker.triangle.front();
-        let mut sides = [false; 2];
-        triangles.iter().flat_map(|triangle| triangle.corners).any(|x| {
-            let height = front.height(x);
-            sides[0] |= height > tolerance;
-            sides[1] |= height < -tolerance;
-            sides == [true; 2]
-        })
-    };
-    outer.par_iter().flat_map_iter(flat).filter(is_between).collect()
+    /// All outer faces of the mesh that can be between two of the `triangles`. Those of face `i` start at `first[i]`.
+    fn blockers(&self, faces: &[Face], first: &[usize], triangles: &[Triangle]) -> Vec<Blocker> {
+        let corners = match self.mesh.elements() {
+            Elements::Tet4(_) => TET4_FACES,
+            Elements::Tet10(_) => TET10_FACES.map(|[a, b, c, ..]| [a, b, c]),
+        };
+        let mut outer: HashMap<[usize; 3], Option<Face>> = HashMap::new();
+        for element in 0..self.mesh.elements().len() {
+            let nodes = self.mesh.elements().nodes(element);
+            for (local, corners) in corners.iter().enumerate() {
+                let mut key = corners.map(|corner| nodes[corner]);
+                key.sort_unstable();
+                // The second element at a face closes it.
+                outer.entry(key).and_modify(|face| *face = None).or_insert(Some(Face { element, local }));
+            }
+        }
+        let mut outer: Vec<Face> = outer.into_values().flatten().collect();
+        outer.sort_unstable_by_key(|face| (face.element, face.local));
+
+        let key = |face: &Face| (face.element, face.local);
+        let indices: HashMap<_, _> = faces.iter().map(key).zip(first).collect();
+        let flat = |face: &Face| {
+            let first = indices.get(&key(face));
+            let blocker = |(part, triangle)| Blocker { triangle, index: first.map(|&&first| first + part) };
+            self.flat(*face).into_iter().enumerate().map(blocker).collect::<Vec<_>>()
+        };
+        // A wall that has all triangles on one side is between none of them.
+        let is_between = |blocker: &Blocker| {
+            let front = blocker.triangle.front();
+            let mut sides = [false; 2];
+            triangles.iter().flat_map(|triangle| triangle.corners).any(|x| {
+                let height = front.height(x);
+                sides[0] |= height > self.tolerance;
+                sides[1] |= height < -self.tolerance;
+                sides == [true; 2]
+            })
+        };
+        outer.par_iter().flat_map_iter(flat).filter(is_between).collect()
+    }
 }

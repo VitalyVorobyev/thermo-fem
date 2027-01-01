@@ -112,9 +112,13 @@ fn hull([a, b]: [&Polygon; 2], tolerance: f64, planes: &mut Vec<Plane>) {
 }
 
 /// Weights of a rule of degree 2 that uses only the centre and the three points closest to the corners of [`TRI_7`]. Its difference from the complete rule estimates the error.
+///
+/// With the corner points at the distance `b = (6 - √15)/21` from two sides, the second moment `(2b² + (1 - 2b)²)/3` of a point there and 1/9 of the centre add up to 1/6 for the share `49 / (4 (16 + 2√15))` of the
+/// corner points.
 const COARSER: [f64; 7] = {
-    let corners = 0.5 * 0.515_885_034 / 3.0;
-    [0.5 * (1.0 - 0.515_885_034), 0.0, 0.0, 0.0, corners, corners, corners]
+    const SHARE: f64 = 0.515_877_081_724_072_9;
+    let corners = 0.5 * SHARE / 3.0;
+    [0.5 * (1.0 - SHARE), 0.0, 0.0, 0.0, corners, corners, corners]
 };
 
 /// Estimated error, as a share of the smaller area, above which the triangles are divided.
@@ -123,8 +127,9 @@ const ACCURACY: f64 = 1e-5;
 /// Number of times that a triangle is divided into four, at most.
 const MAX_DIVISIONS: usize = 3;
 
-/// Number of blockers above which a few points decide whether anything can be seen at all.
+/// Number of blockers above which a few points decide whether anything can be seen at all, if the unobstructed `A F` is below [`SMALL`] times the smaller area. This saves most of the time for fine meshes.
 const MANY: usize = 12;
+const SMALL: f64 = 1e-2;
 
 /// Buffers that are used again for every pair.
 #[derive(Default)]
@@ -162,12 +167,12 @@ pub(super) fn visible_share<'b>(
         return 1.0;
     }
 
+    // Visible and total radiation from parts of a triangle that are in front of the other one.
     let mut seen = |from: Side<'_>, to: Side<'_>, triangle: &Triangle, points: &[QuadraturePoint<2>]| {
-        // Visible and total radiation, with the rule and with the coarser one.
+        // With the rule and with the coarser one.
         let mut sums = [[0.0; 2]; 2];
         for (point, coarser) in points.iter().zip(COARSER) {
             let x = triangle.at(point.xi);
-            // Only the part in front of the other triangle sees it.
             if to.triangle.front().height(x) <= tolerance {
                 continue;
             }
@@ -182,39 +187,44 @@ pub(super) fn visible_share<'b>(
             }
             let free: f64 = visible.iter().map(|part| part.seen_from(x, from.triangle.normal)).sum();
             for (sums, weight) in sums.iter_mut().zip([point.weight, coarser]) {
-                sums[0] += weight * free;
-                sums[1] += weight * all;
+                sums[0] += triangle.area * weight * free;
+                sums[1] += triangle.area * weight * all;
             }
         }
         sums
     };
-    let share = |[free, all]: [f64; 2]| if all > 0.0 { (free / all).clamp(0.0, 1.0) } else { 0.0 };
+    let add = |sum: [f64; 2], part: [f64; 2]| [sum[0] + part[0], sum[1] + part[1]];
+    let mut shares = |parts: &[Vec<Triangle>; 2], points: &[QuadraturePoint<2>]| {
+        [(sides[0], sides[1], &parts[0]), (sides[1], sides[0], &parts[1])].map(|(from, to, parts)| {
+            let sums = parts.iter().map(|part| seen(from, to, part, points));
+            sums.fold([[0.0; 2]; 2], |sum, part| [add(sum[0], part[0]), add(sum[1], part[1])])
+                .map(|[free, all]| (all > 0.0).then(|| (free / all).clamp(0.0, 1.0)))
+        })
+    };
 
-    let [a, b] = sides;
-    if candidates.len() > MANY {
-        let first = share(seen(a, b, a.triangle, TRI_3.points)[0]);
-        let second = share(seen(b, a, b.triangle, TRI_3.points)[0]);
-        if first == second && (first == 0.0 || first == 1.0) {
-            return first;
+    let mut parts = sides.map(|side| side.part.triangles());
+    let smaller = f64::min(sides[0].triangle.area, sides[1].triangle.area);
+    if candidates.len() > MANY && value < SMALL * smaller {
+        let few = shares(&parts, TRI_3.points);
+        if few.iter().all(|few| few[0] == Some(0.0)) {
+            return 0.0;
         }
     }
-    let allowed = ACCURACY * f64::min(a.triangle.area, b.triangle.area);
-    let mut parts = [vec![*a.triangle], vec![*b.triangle]];
     for division in 0..=MAX_DIVISIONS {
-        let [first, second] = [(a, b, 0), (b, a, 1)].map(|(from, to, side)| {
-            let sums = parts[side].iter().map(|part| seen(from, to, part, TRI_7.points));
-            let add = |sum: [f64; 2], part: [f64; 2]| [sum[0] + part[0], sum[1] + part[1]];
-            sums.fold([[0.0; 2]; 2], |sum, part| [add(sum[0], part[0]), add(sum[1], part[1])]).map(share)
-        });
-        // Both sides agree by symmetry if the pair is its own mirror image, whatever the error.
-        let [low, high] =
-            [f64::min, f64::max].map(|pick| pick(pick(first[0], first[1]), pick(second[0], second[1])));
-        if (high - low) * value <= allowed || division == MAX_DIVISIONS {
-            return f64::midpoint(first[0], second[0]);
+        let found = shares(&parts, TRI_7.points);
+        // Both sides agree by symmetry if the pair is its own mirror image, whatever the error. A part as thin as the rounding errors has no points.
+        let all = || found.iter().flatten().flatten().copied();
+        let [low, high] = [all().fold(1.0, f64::min), all().fold(0.0, f64::max)];
+        if (high - low) * value <= ACCURACY * smaller || division == MAX_DIVISIONS {
+            return match found.map(|[share, _]| share) {
+                [Some(first), Some(second)] => f64::midpoint(first, second),
+                [Some(share), None] | [None, Some(share)] => share,
+                [None, None] => 1.0,
+            };
         }
         parts = parts.map(|part| part.iter().flat_map(Triangle::quarters).collect());
     }
-    0.0
+    1.0
 }
 
 /// Takes what `blocker` hides from `x` away from the `visible` parts. A face also hides what is behind it if it is seen from inside its body: where a part stands on a surface, its other faces hide everything from the points

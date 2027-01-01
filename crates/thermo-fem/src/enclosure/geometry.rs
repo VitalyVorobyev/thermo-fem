@@ -110,6 +110,13 @@ impl Polygon {
         &self.corners[..self.count]
     }
 
+    /// Triangles that make up the polygon, without those that are only a line.
+    pub fn triangles(&self) -> Vec<Triangle> {
+        let corners = self.corners();
+        let fan = corners.iter().zip(&corners[1..]).skip(1).map(|(&b, &c)| Triangle::new([corners[0], b, c]));
+        fan.filter(|triangle| triangle.area > 0.0).collect()
+    }
+
     pub fn edges(&self) -> impl Iterator<Item = [Vector; 2]> + '_ {
         let corners = self.corners();
         (0..corners.len()).map(|i| [corners[i], corners[(i + 1) % corners.len()]])

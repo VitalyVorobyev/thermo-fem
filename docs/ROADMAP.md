@@ -165,7 +165,7 @@ matrix stays sparse and symmetric. Steady, transient, and response at an operati
 - [x] Sums of a closed enclosure within 1e-3 for every face, reciprocity within 1e-12. *4.6e-4, exact by construction*
 - [ ] Heat flow between concentric spheres and through a radiation shield: closed form within 0.5 %.
 - [ ] Closed cavity against CalculiX, with a tolerance derived from its approximate view factors before comparing.
-- [x] 10 000 faces in under 30 s and 4 GB on an Apple M4 Pro. *15 s, 0.4 GB for the factors (`just bench`)*
+- [x] 10 000 faces in under 30 s and 4 GB on an Apple M4 Pro. *13 s, 0.4 GB for the factors (`just bench`); curved faces count as four*
 
 ## 12. Inertia relief
 

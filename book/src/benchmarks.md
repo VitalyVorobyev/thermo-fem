@@ -72,7 +72,7 @@ program that cuts shadows out of polygons, confirmed by ray casting.
 | Box that stands on a plate, seen from a second plate * | 0.08132 | 2.6e-5 |
 | Ten pairs of walls in an L-shaped room * | 0 to 0.32900 | 2.5e-6 |
 
-The discs with a smaller one between them and the rings differ mostly by their shape: the disc is 0.01 thick, and circles are polygons. In closed rooms, the factors of every single face add up to 1 within 2.3e-4.
+The discs with a smaller one between them and the rings differ mostly by their shape: the disc is 0.01 thick, and circles are polygons. In closed rooms, the factors of every single face add up to 1 within 4.6e-4, also with 10 000 faces.
 
 ## Thermal NAFEMS cases
 

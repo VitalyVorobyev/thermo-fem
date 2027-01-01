@@ -277,6 +277,40 @@ fn wall_partly_below_the_floor() {
     }
 }
 
+/// A floor and a wall side by side, each mostly behind the plane of the other one. They see each other only from strips of 0.1 out of 2, and a cube of 0.003 with many faces is in the way. It hides 0.692 % of the radiation according to
+/// separate ray casting, with a standard error of 0.003 %. Points spread over the whole faces miss the strips, and the result would be 0 or half as large.
+#[test]
+fn narrow_strips_behind_a_small_part() {
+    let strips = perpendicular([0.0, 0.1, 0.0, 1.0], [1.05, 2.05, 0.0, 0.1]);
+    for degree in DEGREES {
+        let floor = plate(degree, "floor", [-1.9, 0.1, 0.0, 1.0], 0.0, true, 1);
+        let wall = cuboid(degree, "wall", [-0.1, 1.05, -1.9], [0.0, 2.05, 0.1], [1; 3]);
+        let low = [0.02, 1.02, 0.02];
+        let cube = cuboid(degree, "cube", low, low.map(|x| x + 0.003), [4; 3]);
+        let factors = view_factors(&mesh(join([floor, wall, cube])), &["floor_z1", "wall_x1"], "strips");
+        // The part of the floor behind the wall sees nothing of it.
+        let (value, expected) =
+            (between(&factors, "floor_z1", "wall_x1"), strips * 0.1 / 2.0 * (1.0 - 0.006_92));
+        println!("strips, {degree:?}: {value:.4e}, expected {expected:.4e}, ratio {:.4}", value / expected);
+        assert!((value / expected - 1.0).abs() < 2e-3, "{value} instead of {expected}");
+    }
+}
+
+/// A thin plate with many faces reaches by 0.05 into the space between two coarse squares. A few points on these miss it, and the result would be that without the plate.
+///
+/// It hides 0.0012462: the integral of `1 / (π r⁴)` over all lines between both squares that cross the middle plane there, calculated separately with Gauss's rule. Over the whole plane, the same program gives the closed form
+/// 0.1998249.
+#[test]
+fn edge_of_a_fine_part() {
+    for degree in DEGREES {
+        let fine = cuboid(degree, "fine", [-0.2, -0.1, 0.5 - 5e-7], [0.05, 1.1, 0.5 + 5e-7], [5, 12, 1]);
+        let mesh = facing(degree, [UNIT; 2], 1.0, [1; 2], vec![fine]);
+        let factors = view_factors(&mesh, &FACING, "edge");
+        let expected = parallel(UNIT, UNIT, 1.0) - 0.001_246_2;
+        check(&format!("edge, {degree:?}"), between(&factors, FACING[0], FACING[1]), expected, 1e-4);
+    }
+}
+
 /// Faces that cannot see each other have the view factor zero, not only a small one: in one plane, back to back, and on the sides of one body that
 /// look away from each other.
 #[test]

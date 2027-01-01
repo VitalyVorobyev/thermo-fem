@@ -17,7 +17,7 @@ where $r$ is the distance between two points, $\theta$ the angle between their c
 
 Small errors of these sums can matter. In an example of a room, sums between 0.97 and 1.01 caused errors of the heat flux between 13 % and 376 % {{#cite taylor1993uncertainty}}.
 
-Each face counts as flat. One with six nodes, which can be curved, is replaced by four flat triangles between its nodes. The parts of a triangle behind the plane of the other one are cut off first.
+Each face counts as flat. A curved one is replaced by four flat triangles between its six nodes. The parts of a triangle behind the plane of the other one are cut off first.
 
 ## Without anything between
 
@@ -48,7 +48,7 @@ So only the integral over the points is approximate. In a comparison, cutting sh
 The visible share is calculated with 7 points on each of the two triangles. Two estimates of the error decide whether both are divided into four, up to three times: the difference between both directions, and the one from a rule with fewer points. The first alone is not enough. If the
 arrangement is its own mirror image, both directions have the same error.
 
-If many faces are between two triangles, three points on each of them are checked first. If these see nothing of the other triangle, the pair counts as hidden. This can miss a narrow gap.
+If many faces are between two small triangles, whose factor is below 1 % without them, three points on each are checked first. If these see nothing of the other triangle, the pair counts as hidden. This can miss a narrow gap.
 
 ## Use
 
@@ -60,7 +60,7 @@ let share = factors.between("chip", "lid");
 let error = factors.largest_deficit(); // without an opening
 ```
 
-Time and memory grow with the square of the number of faces. A box in a room, 10 000 faces together, takes 15 s on an Apple M4 Pro, and the factors need 0.4 GB. More than 30 000 faces are refused.
+Time and memory grow with the square of the number of faces. A box in a room, 10 000 faces together, takes 13 s on an Apple M4 Pro, and the factors need 0.4 GB. Curved faces take up to 16 times as long, because each one counts as four. More than 30 000 faces are refused.
 
 - The surfaces must be at the outside of the parts. Faces between two parts, for example at a joint, have no empty space in front of them.
 - Radiation that arrives at a face outside of the given surfaces counts as leaving the enclosure, just like radiation through an opening.
