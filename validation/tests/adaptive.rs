@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::SQRT_2;
 
 use thermo_fem::linsolve::SparseCholesky;
-use thermo_fem::material::Conductivity;
+use thermo_fem::material::{Conductivity, HeatCapacity};
 use thermo_fem::mesh::Mesh;
 use thermo_fem::thermal::{
     ConductionModel, HeatBalance, Interval, StepStatistics, ThermalLoads, TimeMethod, TransientConduction,
@@ -23,6 +23,14 @@ type Vector = [f64; 3];
 
 /// Precision of the direct solver with margin.
 const SOLVER_PRECISION: f64 = 1e-10;
+
+/// Heat capacities in J/(m³ K) that do not depend on the temperature.
+fn constant(values: &BTreeMap<String, f64>) -> BTreeMap<String, HeatCapacity> {
+    values
+        .iter()
+        .map(|(name, &value)| (name.clone(), HeatCapacity::constant(value).expect("positive")))
+        .collect()
+}
 
 fn largest_difference(a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len(), "one value per node");
@@ -151,7 +159,7 @@ fn error_follows_the_tolerance() {
         let problem = TransientConduction::new(
             &mesh,
             &model(CONDUCTIVITY, &["x0", "z1"]),
-            &capacities(CAPACITY),
+            &constant(&capacities(CAPACITY)),
             &SparseCholesky,
         )
         .expect("valid model");
@@ -210,8 +218,9 @@ fn error_of_each_step_after_a_jump() {
     const TOLERANCE: f64 = 0.1;
     let mesh = Mesh::new(block(Degree::Linear, BAR, [20, 1, 1], 0.15)).expect("valid mesh");
     let (model, loads) = hot_end();
-    let problem = TransientConduction::new(&mesh, &model, &capacities(BAR_CAPACITY), &SparseCholesky)
-        .expect("valid model");
+    let problem =
+        TransientConduction::new(&mesh, &model, &constant(&capacities(BAR_CAPACITY)), &SparseCholesky)
+            .expect("valid model");
     let volume: f64 = BAR.iter().product();
     let heat = BAR_CAPACITY * volume * HOT;
     let (outputs, statistics) = adapt(&problem, Value::Uniform(COLD), &loads, 1000.0, TOLERANCE, heat);
@@ -273,8 +282,9 @@ fn a_warm_up_over_decades_takes_few_steps() {
     for degree in [Degree::Linear, Degree::Quadratic] {
         let mesh = Mesh::new(grid(degree, [&layers, &width, &width])).expect("valid mesh");
         let (model, loads) = hot_end();
-        let problem = TransientConduction::new(&mesh, &model, &capacities(BAR_CAPACITY), &SparseCholesky)
-            .expect("valid model");
+        let problem =
+            TransientConduction::new(&mesh, &model, &constant(&capacities(BAR_CAPACITY)), &SparseCholesky)
+                .expect("valid model");
         let volume: f64 = BAR.iter().product();
         let heat = BAR_CAPACITY * volume * HOT;
         let solve = |intervals: &[Interval]| {
@@ -362,7 +372,8 @@ fn tolerance_holds_for_the_node_with_the_largest_error() {
         ..Default::default()
     };
     let capacities = ["cold", "warm"].map(|name| (name.to_owned(), CAPACITY)).into();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let source = |_: Vector, t: f64| 3.0 * CAPACITY * t * t;
     let mut loads = ThermalLoads::default();
     loads.sources.insert("warm".into(), Value::History(&source));
@@ -402,9 +413,13 @@ fn rounding_in_thin_layers_does_not_limit_the_step() {
     let width = [0.0, 0.002];
     for degree in [Degree::Linear, Degree::Quadratic] {
         let mesh = Mesh::new(grid(degree, [&layers, &width, &width])).expect("valid mesh");
-        let problem =
-            TransientConduction::new(&mesh, &model(390.0, &[]), &capacities(3.45e6), &SparseCholesky)
-                .expect("valid model");
+        let problem = TransientConduction::new(
+            &mesh,
+            &model(390.0, &[]),
+            &constant(&capacities(3.45e6)),
+            &SparseCholesky,
+        )
+        .expect("valid model");
         let heat = 3.45e6 * 0.02 * 0.002 * 0.002 * LEVEL;
         let loads = ThermalLoads::default();
         let (outputs, statistics) =

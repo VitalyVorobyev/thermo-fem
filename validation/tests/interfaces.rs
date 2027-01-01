@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use thermo_fem::linsolve::SparseCholesky;
-use thermo_fem::material::Conductivity;
+use thermo_fem::material::{Conductivity, HeatCapacity};
 use thermo_fem::mesh::{Mesh, MeshData};
 use thermo_fem::thermal::{
     ConductionModel, Interval, SteadyConduction, SteadyTemperature, ThermalError, ThermalLoads, TimeMethod,
@@ -24,6 +24,14 @@ type Vector = [f64; 3];
 const SOLVER_PRECISION: f64 = 1e-10;
 
 const DEGREES: [Degree; 2] = [Degree::Linear, Degree::Quadratic];
+
+/// Heat capacities in J/(m³ K) that do not depend on the temperature.
+fn constant(values: &BTreeMap<String, f64>) -> BTreeMap<String, HeatCapacity> {
+    values
+        .iter()
+        .map(|(name, &value)| (name.clone(), HeatCapacity::constant(value).expect("positive")))
+        .collect()
+}
 
 fn named<T, const N: usize>(pairs: [(&str, T); N]) -> BTreeMap<String, T> {
     pairs.map(|(name, value)| (name.to_owned(), value)).into()
@@ -741,8 +749,8 @@ fn transient_heat_through_an_interface_converges() {
         let mut model = wall_model(EXCHANGE);
         model.prescribed.clear();
         let capacities = named([("left", CAPACITIES[0]), ("right", CAPACITIES[1])]);
-        let problem =
-            TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+        let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+            .expect("valid model");
         let loads = ThermalLoads {
             sources: named([("left", Value::History(&source)), ("right", Value::History(&source))]),
             ..Default::default()

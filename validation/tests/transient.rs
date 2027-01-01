@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::{PI, SQRT_2};
 
 use thermo_fem::linsolve::SparseCholesky;
-use thermo_fem::material::{Conductivity, Orientation};
+use thermo_fem::material::{Conductivity, HeatCapacity, Orientation};
 use thermo_fem::mesh::Mesh;
 use thermo_fem::thermal::{
     ConductionModel, HeatBalance, Interval, SteadyConduction, ThermalLoads, TimeMethod, TransientConduction,
@@ -100,8 +100,8 @@ fn integrate(
     outputs
 }
 
-fn capacities(value: f64) -> BTreeMap<String, f64> {
-    [("body".to_owned(), value)].into()
+fn capacities(value: f64) -> BTreeMap<String, HeatCapacity> {
+    [("body".to_owned(), HeatCapacity::constant(value).expect("positive"))].into()
 }
 
 /// Value and first derivative of a function of time.
@@ -753,7 +753,7 @@ fn insulated_ball_warms_uniformly() {
     let mesh = Mesh::new(ball(Degree::Quadratic, 1)).expect("valid mesh");
     let mut model = ConductionModel::default();
     model.conductivities.insert("ball".into(), Conductivity::isotropic(10.0).expect("positive"));
-    let capacity = BTreeMap::from([("ball".to_owned(), CAPACITY)]);
+    let capacity = BTreeMap::from([("ball".to_owned(), HeatCapacity::constant(CAPACITY).expect("positive"))]);
     let problem = TransientConduction::new(&mesh, &model, &capacity, &SparseCholesky).expect("valid model");
     let mut loads = ThermalLoads::default();
     // 10 K in 100 s.

@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use thermo_fem::linsolve::{ConjugateGradients, LinearSolver, SparseCholesky};
-use thermo_fem::material::{Conductivity, Orientation};
+use thermo_fem::material::{Conductivity, HeatCapacity, Orientation};
 use thermo_fem::mesh::Mesh;
 use thermo_fem::thermal::{
     ConductionModel, HeatBalance, Interval, STEFAN_BOLTZMANN, SteadyConduction, ThermalLoads, TimeMethod,
@@ -31,6 +31,14 @@ const METHODS: [TimeMethod; 2] = [TimeMethod::TrBdf2, TimeMethod::BackwardEuler]
 /// Name of a face, its axis, and the sign of its outward normal.
 const FACES: [(&str, usize, f64); 6] =
     [("x0", 0, -1.0), ("x1", 0, 1.0), ("y0", 1, -1.0), ("y1", 1, 1.0), ("z0", 2, -1.0), ("z1", 2, 1.0)];
+
+/// Heat capacities in J/(m³ K) that do not depend on the temperature.
+fn constant(values: &BTreeMap<String, f64>) -> BTreeMap<String, HeatCapacity> {
+    values
+        .iter()
+        .map(|(name, &value)| (name.clone(), HeatCapacity::constant(value).expect("positive")))
+        .collect()
+}
 
 fn named<'a, T>(pairs: impl IntoIterator<Item = (&'a str, T)>) -> BTreeMap<String, T> {
     pairs.into_iter().map(|(name, value)| (name.to_owned(), value)).collect()
@@ -135,8 +143,8 @@ fn a_radiating_ball_cools_along_the_exact_curve() {
             ..Default::default()
         };
         let capacities = named([("ball", CAPACITY)]);
-        let problem =
-            TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+        let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+            .expect("valid model");
         for cold in [0.01_f64, 300.0] {
             let duration = 2.0 / (beta * HOT.powi(3));
             let curve = |t: f64| {
@@ -327,8 +335,8 @@ fn solve_field(
     let initial = |x: Vector| field.temperature(x, 0.0);
     let outputs = {
         let capacities = named([("body", CAPACITY)]);
-        let problem =
-            TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+        let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+            .expect("valid model");
         integrate(&problem, Value::Function(&initial), &loads, &[Interval { end: 100.0, steps }], method)
     };
     // A change by 100 K of the whole block.
@@ -509,8 +517,8 @@ fn joint_radiation_and_convection_with_a_moving_temperature() {
         let whole = Mesh::new(divide(whole, ["base", "top"], "joint", |x| x[0] > JOINT)).expect("valid mesh");
         let mesh = whole.split(&["joint"]).expect("internal surface");
         let capacities = named([("base", c[0]), ("top", c[1])]);
-        let problem =
-            TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+        let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+            .expect("valid model");
         let intervals = [Interval { end: END, steps: 3 }];
         let outputs = integrate(&problem, Value::Uniform(900.0), &loads, &intervals, TimeMethod::TrBdf2);
         for output in &outputs {
@@ -575,8 +583,8 @@ fn approaches_the_exact_steady_state() {
     for degree in DEGREES {
         let mesh = Mesh::new(distorted_grid(degree, [&x, &y, &y], 0.15, &[])).expect("valid mesh");
         let capacities = named([("body", CAPACITY)]);
-        let problem =
-            TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+        let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+            .expect("valid model");
         for method in METHODS {
             let case = format!("{degree:?}, {method:?}");
             let outputs = integrate(&problem, Value::Uniform(300.0), &loads, &intervals, method);
@@ -633,8 +641,8 @@ fn approaches_the_solution_of_the_steady_problem() {
             .solve(&steady_loads)
             .expect("valid loads");
         let capacities = named([("body", CAPACITY)]);
-        let problem =
-            TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+        let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+            .expect("valid model");
         for method in METHODS {
             let case = format!("{degree:?}, {method:?}");
             let outputs = integrate(&problem, Value::Uniform(300.0), &varying, &intervals, method);
@@ -697,7 +705,8 @@ fn slab_that_cools_faster_outside_than_inside() {
     };
     let loads = ThermalLoads { surroundings: named([("x0", Value::Uniform(300.0))]), ..Default::default() };
     let capacities = named([("body", 2e6)]);
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let mut outputs: Vec<TransientTemperature> = Vec::new();
     let statistics = problem
         .solve_adaptive(Value::Uniform(1500.0), &loads, &TIMES, 1e-3, |o| outputs.push(o.clone()))
@@ -745,7 +754,8 @@ fn one_long_step_of_a_wall() {
         ..Default::default()
     };
     let capacities = named([("body", CAPACITY)]);
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     for (start, around) in [(3000.0, 4.0), (4.0, 3000.0)] {
         for step in [1e2, 1e3, 1e5, 1e7_f64] {
             let m = (CAPACITY / (K * step)).sqrt();
@@ -800,8 +810,8 @@ fn a_radiating_body_in_equilibrium_does_not_drift() {
     for degree in DEGREES {
         let mesh = thin_layers(degree, 2e4);
         let capacities = named([("body", COPPER.1)]);
-        let problem =
-            TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+        let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+            .expect("valid model");
         let mut adapted = Vec::new();
         let statistics = problem
             .solve_adaptive(Value::Uniform(LEVEL), &loads, &[end], 1e-3, |o| adapted.push(o.clone()))
@@ -844,7 +854,8 @@ fn a_very_long_step_from_a_few_kelvin() {
             ..Default::default()
         };
         let capacities = named([("body", CAPACITY)]);
-        let problem = TransientConduction::new(&mesh, &model, &capacities, solver).expect("valid model");
+        let problem =
+            TransientConduction::new(&mesh, &model, &constant(&capacities), solver).expect("valid model");
         let other = if end == "x0" { "x1" } else { "x0" };
         for (around, flux, step) in [
             (30.0, 0.0, 1e12),
@@ -908,7 +919,7 @@ fn small_differences_decay_like_convection() {
         let mesh = thin_layers(degree, 1.0);
         for method in METHODS {
             let [found, expected] = [(&radiating, &surrounded), (&in_air, &cooled)].map(|(model, loads)| {
-                let problem = TransientConduction::new(&mesh, model, &capacities, &SparseCholesky)
+                let problem = TransientConduction::new(&mesh, model, &constant(&capacities), &SparseCholesky)
                     .expect("valid model");
                 integrate(&problem, Value::Uniform(LEVEL + SMALL), loads, &intervals, method)
             });

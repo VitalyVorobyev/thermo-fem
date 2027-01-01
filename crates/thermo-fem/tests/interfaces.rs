@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::SQRT_2;
 
 use thermo_fem::linsolve::SparseCholesky;
-use thermo_fem::material::Conductivity;
+use thermo_fem::material::{Conductivity, HeatCapacity};
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem::thermal::{
     ConductionModel, Interval, SteadyConduction, SteadyTemperature, ThermalError, ThermalLoads, TimeMethod,
@@ -17,6 +17,14 @@ const TOLERANCE: f64 = 1e-10;
 
 /// Area of the joint in m²: an equilateral triangle with the side √2 m.
 const AREA: f64 = 0.866_025_403_784_438_6;
+
+/// Heat capacities in J/(m³ K) that do not depend on the temperature.
+fn constant(values: &BTreeMap<String, f64>) -> BTreeMap<String, HeatCapacity> {
+    values
+        .iter()
+        .map(|(name, &value)| (name.clone(), HeatCapacity::constant(value).expect("positive")))
+        .collect()
+}
 
 #[track_caller]
 fn assert_close(found: f64, expected: f64, scale: f64, case: &str) {
@@ -347,7 +355,8 @@ fn assert_state(mesh: &Mesh, found: &TransientTemperature, case: &str) {
 #[test]
 fn heat_through_an_interface_step_by_step() {
     let (mesh, model, capacities, loads) = transient_problem();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let intervals = [Interval { end: 10.0, steps: 2 }, Interval { end: 40.0, steps: 3 }];
     for method in [TimeMethod::TrBdf2, TimeMethod::BackwardEuler] {
         let mut outputs = Vec::new();
@@ -403,7 +412,8 @@ fn exact_solution_satisfies_the_equations() {
 #[test]
 fn interface_with_automatic_steps() {
     let (mesh, model, capacities, loads) = transient_problem();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let mut outputs = Vec::new();
     let tolerance = 1e-3;
     problem
@@ -434,7 +444,8 @@ fn insulated_parts_reach_a_common_temperature() {
     let mesh = split(two_elements());
     let model = model(JOINT / AREA, []);
     let capacities = named([("lower", CAPACITY), ("upper", CAPACITY)]);
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     let loads = ThermalLoads {
         sources: named([("upper", Value::Table(&[(0.0, 72.0), (100.0, 72.0), (100.0, 0.0)]))]),
         ..Default::default()
@@ -495,7 +506,7 @@ fn conductances_belong_to_split_surfaces() {
     }
     // Transient problems check the same.
     let capacities = named([("lower", CAPACITY), ("upper", CAPACITY)]);
-    let error = TransientConduction::new(&parts, &without, &capacities, &SparseCholesky).err();
+    let error = TransientConduction::new(&parts, &without, &constant(&capacities), &SparseCholesky).err();
     assert_eq!(error, Some(ThermalError::MissingConductance("joint".into())));
 }
 
@@ -566,7 +577,9 @@ fn parts_behind_insulating_interfaces_float() {
     assert!(SteadyConduction::new(&mesh, &model(0.0, ["origin", "tip"]), &SparseCholesky).is_ok());
     // A transient problem has a solution in any case.
     let capacities = named([("lower", CAPACITY), ("upper", CAPACITY)]);
-    assert!(TransientConduction::new(&mesh, &model(0.0, []), &capacities, &SparseCholesky).is_ok());
+    assert!(
+        TransientConduction::new(&mesh, &model(0.0, []), &constant(&capacities), &SparseCholesky).is_ok()
+    );
 }
 
 /// A temperature prescribed on the interface itself holds both sides, although they do not exchange heat.

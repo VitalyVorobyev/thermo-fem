@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use thermo_fem::elastic::ElasticModel;
-use thermo_fem::material::{Conductivity, Orientation};
+use thermo_fem::material::{Conductivity, HeatCapacity, Orientation};
 use thermo_fem::mesh::{Facet, Mesh, MeshError};
 use thermo_fem::thermal::{ConductionModel, ThermalLoads, Value};
 
@@ -64,8 +64,8 @@ pub enum Course {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Transient {
-    /// Heat capacity per volume in J/(m³ K) of every region.
-    pub capacities: BTreeMap<String, f64>,
+    /// Heat capacity of every region.
+    pub capacities: BTreeMap<String, HeatCapacity>,
     /// Temperature in K of the whole body at time 0.
     pub initial: f64,
     /// Times of the results in s, ascending. The first one can be 0, the last one ends the calculation.
@@ -731,17 +731,18 @@ fn transient(entry: &TransientEntry, file: &File) -> Result<Transient, ProblemEr
     if !(entry.tolerance > 0.0 && entry.tolerance.is_finite()) {
         return Err(error("tolerance", format!("must be positive and finite, not {}", entry.tolerance)));
     }
-    let capacity = |region: &RegionEntry| {
-        let material = file.materials.get(&region.material)?;
-        Some(material.density? * material.specific_heat?)
-    };
-    let capacities = file.regions.iter().filter_map(|(name, region)| Some((name.clone(), capacity(region)?)));
-    Ok(Transient {
-        capacities: capacities.collect(),
-        initial,
-        output_times: times.clone(),
-        tolerance: entry.tolerance,
-    })
+    let mut capacities = BTreeMap::new();
+    for (name, region) in &file.regions {
+        let material = file.materials.get(&region.material);
+        if let Some((density, heat)) = material.and_then(|m| m.density.zip(m.specific_heat)) {
+            // Each is valid on its own, but the product can overflow.
+            let capacity = HeatCapacity::constant(density * heat).map_err(|error| {
+                invalid(format!("materials.{}.specific_heat", region.material), error.to_string())
+            })?;
+            capacities.insert(name.clone(), capacity);
+        }
+    }
+    Ok(Transient { capacities, initial, output_times: times.clone(), tolerance: entry.tolerance })
 }
 
 impl Temperature {

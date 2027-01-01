@@ -6,7 +6,7 @@ around and the reasons for choosing them; a method is available only if it appea
 | Area | Available |
 |---|---|
 | Mesh input | Gmsh `.msh` 4.1, ASCII and binary, see [below](#mesh-files) |
-| Heat conduction | Linear, [steady](#steady-heat-conduction) or [transient](#transient-heat-conduction) |
+| Heat conduction | [Steady](#steady-heat-conduction) or [transient](#transient-heat-conduction) |
 | Elasticity | Linear, static, with [mechanical loads and thermal expansion](#elasticity) |
 | Result output | VTU files with node and element fields; nodal values as CSV; collections of output times for ParaView, see [below](#result-files) |
 
@@ -36,7 +36,7 @@ Two parts that touch or overlap without any common node positions are *not* dete
 
 ## Steady heat conduction
 
-- Isotropic or orthotropic conductivity per region, orthotropic with any orientation of the material axes. From Rust, it can [depend on temperature](heat-conduction.md#conductivity-that-depends-on-temperature) in steady problems, as a table that must cover all temperatures of the region.
+- Isotropic or orthotropic conductivity per region, orthotropic with any orientation of the material axes. From Rust, it can [depend on temperature](heat-conduction.md#conductivity-that-depends-on-temperature), as a table that must cover all temperatures of the region.
 - Prescribed temperature on surfaces and node sets, heat flux, convection and [radiation to the surroundings](#radiation) on surfaces, heat sources in regions. Values may depend on position.
 - Any number of load cases that differ in their values share one factorization of the matrix, if it is solved directly. With radiation or a conductivity that depends on temperature, every case has its own iteration.
 - Every result reports the net heat flow of each surface with a condition and each region with a source. The sum is zero up to rounding, which confirms
@@ -78,6 +78,7 @@ Used from Rust or with a [problem file](usage.md#transient-problems). Everything
 - Alternatively, from Rust only, TR-BDF2 or backward Euler with step sizes you choose for each part of the time axis.
 - Each result reports the heat that entered the body through each surface and from each region since the start, and the heat stored. Their difference
   shows the influence of rounding.
+- From Rust, the heat capacity of a region can [depend on temperature](time-integration.md#heat-capacity-that-depends-on-temperature), as a table that must cover all temperatures of the region. A peak describes latent heat.
 - A part may be fully insulated.
 
 Loads may jump where two parts of the time axis meet; in a problem file, jumps are found in the tables. Automatic steps are short after a jump. If you choose the steps, take several per time constant of the body: with TR-BDF2, much

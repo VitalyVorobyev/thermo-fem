@@ -11,7 +11,7 @@ use std::f64::consts::SQRT_2;
 use std::mem::discriminant;
 
 use thermo_fem::linsolve::SparseCholesky;
-use thermo_fem::material::Conductivity;
+use thermo_fem::material::{Conductivity, HeatCapacity};
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem::thermal::{
     ConductionModel, HeatBalance, Interval, StepStatistics, ThermalError, ThermalLoads, TimeMethod,
@@ -33,6 +33,14 @@ const MANY: usize = 20_000;
 
 /// Function of the time in s.
 type History<'a> = &'a dyn Fn(f64) -> f64;
+
+/// Heat capacities in J/(m³ K) that do not depend on the temperature.
+fn constant(values: &BTreeMap<String, f64>) -> BTreeMap<String, HeatCapacity> {
+    values
+        .iter()
+        .map(|(name, &value)| (name.clone(), HeatCapacity::constant(value).expect("positive")))
+        .collect()
+}
 
 #[track_caller]
 fn assert_close(found: f64, expected: f64, tolerance: f64, case: &str) {
@@ -214,7 +222,7 @@ impl Radiator {
     }
 
     fn problem(&self) -> TransientConduction<'_> {
-        TransientConduction::new(&self.mesh, &self.model, &self.capacities, &SparseCholesky)
+        TransientConduction::new(&self.mesh, &self.model, &constant(&self.capacities), &SparseCholesky)
             .expect("valid model")
     }
 
@@ -320,7 +328,8 @@ fn one_step_with_all_exchanges() {
         ..Default::default()
     };
     let capacities = named([("body", CAPACITY / VOLUME)]);
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     // Around the skin, around the coat, and of the air, all quadratic in time.
     let around: [fn(f64) -> f64; 3] =
         [|t| 700.0 + 50.0 * t * t, |t| 1000.0 - 200.0 * t, |t| 350.0 + 30.0 * t + 10.0 * t * t];
@@ -458,7 +467,8 @@ fn steps_beside_moving_temperatures() {
         ..Default::default()
     };
     let capacities = named([("body", 3600.0)]);
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
 
     // Prescribed at the nodes 0, 1, 2.
     let held = |t: f64| [600.0 + 40.0 * t, 900.0 - 30.0 * t + 5.0 * t * t, 700.0 + 60.0 * (0.8 * t).sin()];
@@ -1114,7 +1124,9 @@ fn load_cases_do_not_influence_each_other() {
         ..Default::default()
     };
     let capacities = named([("body", 3.6e4)]);
-    let new = || TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let new = || {
+        TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky).expect("valid model")
+    };
     let loads = |front: f64, bottom: f64, source: f64| ThermalLoads {
         surroundings: named([("front", Value::Uniform(front)), ("bottom", Value::Uniform(bottom))]),
         sources: named([("body", Value::Uniform(source))]),
@@ -1205,7 +1217,7 @@ fn emissivities_are_checked() {
     let error = |name: &str, value: f64| {
         let (mut model, capacities) = valid_model();
         model.emissivities.insert(name.into(), value);
-        TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).err()
+        TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky).err()
     };
     assert_eq!(error("front", 1.0), None);
     for bad in [0.0, -0.5, 1.0 + 1e-12, f64::NAN] {
@@ -1229,7 +1241,8 @@ fn emissivities_are_checked() {
 fn surroundings_are_checked_like_ambient_temperatures() {
     let mesh = two_elements();
     let (model, capacities) = valid_model();
-    let problem = TransientConduction::new(&mesh, &model, &capacities, &SparseCholesky).expect("valid model");
+    let problem = TransientConduction::new(&mesh, &model, &constant(&capacities), &SparseCholesky)
+        .expect("valid model");
     // Errors for given and for automatic steps with outputs at 2 and 4 s, and the number of outputs.
     let errors = |loads: &ThermalLoads<'_>| {
         let mut outputs = [0; 2];
