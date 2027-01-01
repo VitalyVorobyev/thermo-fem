@@ -9,12 +9,12 @@ use std::process::ExitCode;
 
 use thermo_fem::elastic::Elastostatics;
 use thermo_fem::linsolve::{Automatic, ConjugateGradients, LinearSolver, Multigrid, SparseCholesky};
-use thermo_fem::mesh::Mesh;
+use thermo_fem::mesh::{Mesh, Tie};
 use thermo_fem::recover::{nodal_stress, von_mises};
 use thermo_fem::thermal::{SteadyConduction, ThermalError, TransientConduction, Value};
 use thermo_fem_io::{
-    Deformation, Field, FieldValues, LoadCase, MshError, NodalRecord, NodalWriter, OutputReport, Problem,
-    ProblemError, Report, nodal_rows, read_msh, read_problem, write_collection, write_vtu,
+    Deformation, Field, FieldValues, LoadCase, NodalRecord, NodalWriter, OutputReport, Problem, ProblemError,
+    Report, nodal_rows, read_problem, write_collection, write_vtu,
 };
 
 const USAGE: &str = "\
@@ -105,19 +105,18 @@ fn solve(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let problem = read_problem(path).map_err(|error| match error {
-        // This one names the file itself.
-        ProblemError::Io { .. } => error.to_string(),
+    let in_problem = |error: ProblemError| match error {
+        // These name the file themselves.
+        ProblemError::Io { .. } | ProblemError::MeshFile { .. } => error.to_string(),
         _ => format!("{}: {error}", path.display()),
-    })?;
-    let mesh = read_msh(&problem.mesh).map_err(|error| match error {
-        MshError::Io { .. } => error.to_string(),
-        _ => format!("{}: {error}", problem.mesh.display()),
-    })?;
-    let mesh = problem.prepare_mesh(mesh).map_err(|error| format!("{}: {error}", path.display()))?;
+    };
+    let problem = read_problem(path).map_err(in_problem)?;
+    let mesh = problem.read_mesh().map_err(in_problem)?;
     let rows = csv.then(|| nodal_rows(&mesh)).transpose();
-    let rows =
-        rows.map_err(|error| format!("{}: {error}, or solve without --csv", problem.mesh.display()))?;
+    let rows = rows.map_err(|error| {
+        let files: Vec<_> = problem.meshes.iter().map(|path| path.display().to_string()).collect();
+        format!("{}: {error}, or solve without --csv", files.join(", "))
+    })?;
     calculate(&mesh, &problem, solvers, &output, rows)
 }
 
@@ -333,10 +332,15 @@ struct Nodal<'a> {
     rows: Rows<'a>,
 }
 
+/// Difference between both sides of a tie without conductance, relative to the range of all temperatures, above which a message advises smaller elements there.
+const LARGE_DIFFERENCE: f64 = 0.05;
+
 /// Files with the results.
 struct Results<'a> {
     directory: &'a Path,
     mesh: &'a Mesh,
+    /// Ties without conductance, where both sides should have the same temperature.
+    bonded: Vec<&'a Tie>,
     nodal: Option<Nodal<'a>>,
     report: Report,
     messages: Vec<String>,
@@ -374,7 +378,14 @@ impl<'a> Results<'a> {
             Some(rows) => Some(Nodal { file: NodalWriter::create(directory.join("nodal.csv"))?, rows }),
             None => None,
         };
-        Ok(Self { directory, mesh, nodal, report, messages: Vec::new() })
+        let messages = mesh.ties().iter().map(|tie| {
+            let (area, gap) = (tie.covered_area(), tie.largest_gap());
+            format!("tie {}: {area:.4e} m² covered, gaps up to {gap:.1e} m", tie.name())
+        });
+        let messages = messages.collect();
+        let is_bonded = |tie: &&Tie| !problem.model.conductances.contains_key(tie.name());
+        let bonded = mesh.ties().iter().filter(is_bonded).collect();
+        Ok(Self { directory, mesh, bonded, nodal, report, messages })
     }
 
     /// Writes temperatures in K, displacements and stresses. `output` is the number and the time in s of an output, and `None` for a steady state, which has
@@ -423,7 +434,19 @@ impl<'a> Results<'a> {
         let mut parts = Vec::new();
         if let Some(values) = temperature {
             let extreme = |f: fn(f64, f64) -> f64| values.iter().copied().reduce(f).unwrap_or(f64::NAN);
-            parts.push(format!("{:.3} to {:.3} K", extreme(f64::min), extreme(f64::max)));
+            let [low, high] = [extreme(f64::min), extreme(f64::max)];
+            parts.push(format!("{low:.3} to {high:.3} K"));
+            for tie in &self.bonded {
+                // A range far below the temperature is that of rounding.
+                let share = tie.mean_difference(self.mesh, values) / (high - low).max(1e-6 * high);
+                if share > LARGE_DIFFERENCE {
+                    parts.push(format!(
+                        "temperatures on both sides of the tie {} differ by {:.0} % of this range, use smaller elements there",
+                        tie.name(),
+                        100.0 * share
+                    ));
+                }
+            }
         }
         if let Some(values) = displacement {
             let square = values.iter().map(|u| u.iter().map(|v| v * v).sum()).fold(0.0, f64::max);

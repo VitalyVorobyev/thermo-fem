@@ -13,11 +13,11 @@ use thermo_fem::elastic::Elastostatics;
 use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::surface::SurfaceView;
 use thermo_fem::thermal::SteadyConduction;
-use thermo_fem_io::{read_msh, read_problem};
+use thermo_fem_io::read_problem;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let problem = read_problem("housing.toml")?; // or describe the models in Rust
-    let mesh = problem.prepare_mesh(read_msh(&problem.mesh)?)?;
+    let mesh = problem.read_mesh()?;
     let (_, case) = &problem.cases[0];
     assert!(problem.transient.is_none(), "needs `TransientConduction`");
 

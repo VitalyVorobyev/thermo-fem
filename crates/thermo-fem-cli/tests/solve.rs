@@ -886,3 +886,91 @@ fn a_missing_support_is_reported_as_the_free_motion() {
     assert!(!result.status.success() && !output.exists());
     assert!(message.contains("free to move: rotation about"), "{message}");
 }
+
+/// A chip of 20 x 20 x 1 mm on a board of the same size and 2 mm thick, each with a mesh of its own. Everything varies only across the thickness, so all results are known.
+#[test]
+fn parts_with_meshes_of_their_own_are_solved() {
+    const AREA: f64 = 4e-4;
+    for (conductance, jump) in [("", 0.0), ("[conductance]\nglue = 5000.0\n", 2.0)] {
+        let output = directory(if jump > 0.0 { "parts_joint" } else { "parts" });
+        let problem = output.with_extension("toml");
+        // Supports on all sides, so that the parts can only become thinner.
+        let text = format!(
+            "format = 1\nmesh = ['{VALIDATION}/tests/data/tied/board.msh', '{VALIDATION}/tests/data/tied/chip.msh']\n\
+             stress_free = 300.0\n\
+             [ties]\nglue = {{ dependent = 'chip_bottom', independent = 'board_top' }}\n{conductance}\
+             [materials.board]\nconductivity = 20.0\nyoung = 20e9\npoisson = 0.25\nexpansion = 0.0\n\
+             [materials.chip]\nconductivity = 150.0\nyoung = 130e9\npoisson = 0.25\nexpansion = 0.0\n\
+             [regions]\nboard = {{ material = 'board' }}\nchip = {{ material = 'chip' }}\n\
+             [supports]\nboard_bottom = 'fixed'\nboard_x = [[1, 0, 0]]\nchip_x = [[1, 0, 0]]\n\
+             board_y = [[0, 1, 0]]\nchip_y = [[0, 1, 0]]\n\
+             [cases.operation]\ntemperature = {{ board_bottom = 300.0 }}\nsource = {{ chip = 1e7 }}\n\
+             pressure = {{ chip_top = 1e6 }}\n"
+        );
+        std::fs::write(&problem, text).expect("a file");
+        let arguments =
+            ["solve", problem.to_str().expect("UTF-8"), "--output", output.to_str().expect("UTF-8"), "--csv"];
+        let result = run(&arguments);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let messages = String::from_utf8_lossy(&result.stdout);
+        assert!(messages.contains("tie glue: 4.0000e-4 m² covered"), "{messages}");
+        assert!(!messages.contains("smaller elements"), "{messages}");
+
+        // 1e4 W/m² leave the chip and raise the board by q d / k. Inside the chip, T rises by s d² / (2 k) with the source s.
+        let temperature = |z: f64, in_chip: bool| {
+            let depth = 0.003 - z;
+            if in_chip { 301.0 + jump + 1e7 * (1e-6 - depth * depth) / 300.0 } else { 300.0 + 1e4 * z / 20.0 }
+        };
+        // Thinner by p d / M with M = E (1 - ν) / ((1 + ν) (1 - 2 ν)) = 1.2 E.
+        let sinking = |z: f64| 1e6 * (z.min(0.002) / (1.2 * 20e9) + (z - 0.002).max(0.0) / (1.2 * 130e9));
+        let records = thermo_fem_io::read_nodal(output.join("nodal.csv")).expect("nodal values");
+        let numbers: std::collections::HashSet<_> = records.iter().map(|r| r.node).collect();
+        assert_eq!(numbers.len(), records.len());
+        for record in &records {
+            let z = record.position[2];
+            let (t, u) = (record.temperature.expect("a temperature"), record.displacement.expect("a vector"));
+            let is_at_tie = (z - 0.002).abs() < 1e-9;
+            let in_chip = z > 0.0021 || (is_at_tie && (t - temperature(z, true)).abs() < 1e-8);
+            assert!((t - temperature(z, in_chip)).abs() < 1e-8, "node {}, z = {z}: {t} K", record.node);
+            assert!((u[2] + sinking(z)).abs() < 1e-10 * 9e-8, "node {}, z = {z}: {} m", record.node, u[2]);
+        }
+
+        let report = report(&output);
+        let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+        let tie = &report["ties"]["glue"];
+        assert_eq!(tie["dependent"], "chip_bottom");
+        assert!((number(&tie["covered_area"]) / AREA - 1.0).abs() < 1e-9);
+        assert!(number(&tie["largest_gap"]) < 1e-15);
+        let case = &report["cases"]["operation"];
+        assert!((number(&case["heat"]["ties"]["glue"]) - 1e4 * AREA).abs() < 1e-8, "{case}");
+        assert!(case["heat"]["conductance"].as_object().is_some_and(serde_json::Map::is_empty));
+        assert!((number(&case["tie_difference"]["glue"]) - jump).abs() < 1e-8, "{case}");
+        let deformation = &case["deformation"];
+        // The board pushes the chip up.
+        let force = vector(&deformation["force"]["ties"]["glue"]);
+        assert!((force[2] - 1e6 * AREA).abs() < 1e-6, "{force:?}");
+        assert!(number(&deformation["tie_difference"]["glue"]) < 1e-15);
+    }
+}
+
+/// The heat of a board enters a chip that conducts badly and is cooled at its sides only, in a layer far thinner than the faces.
+#[test]
+fn a_tie_that_is_too_coarse_is_mentioned() {
+    let output = directory("coarse_tie");
+    let problem = output.with_extension("toml");
+    let text = format!(
+        "format = 1\nmesh = ['{VALIDATION}/tests/data/tied/board.msh', '{VALIDATION}/tests/data/tied/chip.msh']\n\
+         unused = ['board_x', 'board_y', 'board_bottom', 'chip_x', 'chip_top']\n\
+         [ties]\nglue = {{ dependent = 'board_top', independent = 'chip_bottom' }}\n\
+         [materials.board]\nconductivity = 1000.0\n[materials.chip]\nconductivity = 0.1\n\
+         [regions]\nboard = {{ material = 'board' }}\nchip = {{ material = 'chip' }}\n\
+         [cases.operation]\ntemperature = {{ chip_y = 300.0 }}\nsource = {{ board = 1e6 }}\n"
+    );
+    std::fs::write(&problem, text).expect("a file");
+    let arguments = ["solve", problem.to_str().expect("UTF-8"), "--output", output.to_str().expect("UTF-8")];
+    let result = run(&arguments);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let messages = String::from_utf8_lossy(&result.stdout);
+    let case = &report(&output)["cases"]["operation"];
+    assert!(messages.contains("both sides of the tie glue differ by"), "{messages}{case}");
+}

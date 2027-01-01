@@ -33,7 +33,8 @@ surface     fields, area weights and rigid motion on one side of a named surface
 External tools must be able to swap CalculiX and `thermo-fem` without changing downstream code. Conventions:
 `docs/CONVENTIONS.md`.
 
-**Problem** = mesh with named regions, surfaces and node sets, plus:
+**Problem** = mesh with named regions, surfaces and node sets, from one file or one per part, plus:
+- ties between named surfaces, with an optional largest gap;
 - material per region: k (isotropic or orthotropic), ρ, c_p (needed for transient analysis), elasticity (isotropic E with ν or bulk modulus, or orthotropic), α (same), each constant or a table over temperature except ρ,
   optional orientation, optional stress-free temperature (default: one global value), element formulation (standard or nearly incompressible);
 - thermal (constant or tabulated in time): prescribed T, flux, volumetric source, convection, radiation to ambient, interface conductance;

@@ -59,6 +59,37 @@ pub(super) fn build(data: MeshData, ties: &[TiedSurfaces]) -> Result<Mesh, MeshE
     })
 }
 
+/// Checks the tags and indices of a part before others are appended. Afterwards, a wrong index could belong to a node of another part.
+pub(super) fn check_part(part: &MeshData) -> Result<(), MeshError> {
+    check_tags("node", part.nodes.len(), &part.node_tags)?;
+    check_tags("element", part.elements.len(), &part.element_tags)?;
+    check_usage(&part.elements, &part.node_tags, &part.element_tags)?;
+    for (name, members) in &part.regions {
+        check_members(GroupKind::Region, name, "element", members, &part.element_tags)?;
+    }
+    for (name, members) in &part.node_sets {
+        check_members(GroupKind::NodeSet, name, "node", members, &part.node_tags)?;
+    }
+    for (name, triangles) in &part.surfaces {
+        match triangles {
+            Triangles::Tri3(all) => check_corners(name, all.as_flattened(), part.nodes.len())?,
+            Triangles::Tri6(all) => check_corners(name, all.as_flattened(), part.nodes.len())?,
+        }
+    }
+    Ok(())
+}
+
+/// Every node of the triangles of a surface is one of `count`.
+fn check_corners(surface: &str, nodes: &[usize], count: usize) -> Result<(), MeshError> {
+    match nodes.iter().find(|&&node| node >= count) {
+        Some(&index) => {
+            let context = format!("surface `{surface}`");
+            Err(MeshError::IndexOutOfRange { context, what: "node", index, count })
+        }
+        None => Ok(()),
+    }
+}
+
 /// Checks the elements again after nodes have moved.
 pub(super) fn check_moved(mesh: &Mesh) -> Result<(), MeshError> {
     check_shapes(&mesh.nodes, &mesh.elements)
@@ -377,10 +408,7 @@ fn locate(
     let mut seen = HashSet::with_capacity(triangles.len());
     let mut facets = Vec::with_capacity(triangles.len());
     for nodes in triangles {
-        if let Some(&index) = nodes.iter().find(|&&n| n >= node_tags.len()) {
-            let context = format!("surface `{name}`");
-            return Err(MeshError::IndexOutOfRange { context, what: "node", index, count: node_tags.len() });
-        }
+        check_corners(&name, nodes, node_tags.len())?;
         let key = sorted([nodes[0], nodes[1], nodes[2]]);
         // Zip stops at once for linear triangles, which have no mid-edge nodes.
         let mids_match = nodes[3..]

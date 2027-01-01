@@ -127,9 +127,7 @@ const KINDS: [&str; 4] = ["point", "curve", "surface", "volume"];
 /// # Errors
 /// If the file cannot be read or is damaged, contains other volume elements than linear or quadratic tetrahedra, or if the mesh is [not valid](Mesh::new).
 pub fn read_msh(path: impl AsRef<Path>) -> Result<Mesh, MshError> {
-    let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| MshError::Io { path: path.into(), source })?;
-    parse_msh(&bytes)
+    Ok(Mesh::new(read_msh_data(path)?)?)
 }
 
 /// Reads a `.msh` 4.1 file from memory. Coordinates are taken as metres.
@@ -137,8 +135,25 @@ pub fn read_msh(path: impl AsRef<Path>) -> Result<Mesh, MshError> {
 /// # Errors
 /// Those of [`read_msh`], except for the access to a file.
 pub fn parse_msh(bytes: &[u8]) -> Result<Mesh, MshError> {
-    let contents = Contents::parse(&mut Cursor::new(bytes))?;
-    Ok(Mesh::new(assemble(contents)?)?)
+    Ok(Mesh::new(parse_msh_data(bytes)?)?)
+}
+
+/// Like [`read_msh`], but leaves out the checks of the mesh itself. Use it for parts that were meshed one by one, which [`MeshData::join`] and [`Mesh::with_ties`] connect.
+///
+/// # Errors
+/// If the file cannot be read or is damaged, or contains other volume elements than linear or quadratic tetrahedra.
+pub fn read_msh_data(path: impl AsRef<Path>) -> Result<MeshData, MshError> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path).map_err(|source| MshError::Io { path: path.into(), source })?;
+    parse_msh_data(&bytes)
+}
+
+/// Like [`read_msh_data`], from memory.
+///
+/// # Errors
+/// Those of [`read_msh_data`], except for the access to a file.
+pub fn parse_msh_data(bytes: &[u8]) -> Result<MeshData, MshError> {
+    assemble(Contents::parse(&mut Cursor::new(bytes))?)
 }
 
 fn assemble(contents: Contents) -> Result<MeshData, MshError> {

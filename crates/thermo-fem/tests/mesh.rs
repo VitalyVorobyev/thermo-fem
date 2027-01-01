@@ -585,3 +585,63 @@ fn split_needs_internal_surfaces() {
         assert_eq!(mesh.split(&["joint", name]), Err(MeshError::SplitAtBoundary(name.into())));
     }
 }
+
+#[test]
+fn parts_are_joined() {
+    for data in [linear(), quadratic()] {
+        let mut above = data.clone();
+        above.nodes.iter_mut().for_each(|x| x[2] += 5.0);
+        above.regions = vec![("third".into(), vec![1]), ("fourth".into(), vec![0])];
+        above.surfaces.truncate(1);
+        above.surfaces[0].0 = "top".into();
+        above.node_sets[0].0 = "above".into();
+        let joined = MeshData::join([data.clone(), above.clone()]).expect("the same degree");
+        let last = data.node_tags.iter().max().expect("nodes");
+        let tags: Vec<_> = above.node_tags.iter().map(|tag| tag + last).collect();
+        assert_eq!(joined.node_tags, [data.node_tags.clone(), tags].concat());
+        assert_eq!(joined.element_tags, [101, 102, 203, 204]);
+        let mesh = Mesh::new(joined).expect("valid mesh");
+        let part = Mesh::new(above).expect("valid mesh");
+        for (name, element) in [("lower", 0), ("upper", 1), ("fourth", 2), ("third", 3)] {
+            assert_eq!(mesh.region(name).expect("region").elements(), [element]);
+        }
+        for surface in part.surfaces() {
+            let found = mesh.surface(surface.name()).expect("surface");
+            assert_eq!(mesh.area_vector(found), part.area_vector(surface));
+        }
+        let [node, expected] =
+            [&mesh, &part].map(|mesh| mesh.nodes()[mesh.node_set("above").expect("a set").nodes()[0]]);
+        assert_eq!(node, expected);
+    }
+    // Tags that start at zero stay different.
+    let mut zero_based = linear();
+    zero_based.node_tags = (0..zero_based.nodes.len() as u64).collect();
+    zero_based.element_tags = vec![0, 1];
+    let joined = MeshData::join([zero_based.clone(), zero_based]).expect("the same degree");
+    assert!((0..joined.nodes.len() as u64).eq(joined.node_tags));
+    assert_eq!(joined.element_tags, [0, 1, 2, 3]);
+    // An index after the last node must not become a node of the next part.
+    let count = linear().nodes.len();
+    let change: [fn(&mut MeshData, usize); 3] = [
+        |data, index| data.node_sets[0].1[0] = index,
+        |data, index| match &mut data.surfaces[0].1 {
+            Triangles::Tri3(all) => all[0][0] = index,
+            Triangles::Tri6(all) => all[0][0] = index,
+        },
+        |data, index| match &mut data.elements {
+            Elements::Tet4(all) => all[0][0] = index,
+            Elements::Tet10(all) => all[0][0] = index,
+        },
+    ];
+    for change in change {
+        let mut wrong = linear();
+        change(&mut wrong, count);
+        let error = MeshData::join([wrong, linear()]).expect_err("an index of the next part");
+        assert!(matches!(error, MeshError::IndexOutOfRange { index, .. } if index == count), "{error}");
+    }
+    assert_eq!(MeshData::join([linear(), quadratic()]), Err(MeshError::MixedParts));
+    assert_eq!(MeshData::join([]), Err(MeshError::NoElements));
+    // The same names twice.
+    let twice = MeshData::join([linear(), linear()]).expect("the same degree");
+    assert!(matches!(Mesh::new(twice), Err(MeshError::DuplicateName { .. })));
+}

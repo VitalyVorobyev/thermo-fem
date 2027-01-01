@@ -51,7 +51,7 @@ fn uniform(value: &Course) -> f64 {
 #[test]
 fn a_problem_file_is_read_with_its_units() {
     let problem = parse_problem(VALID).expect("valid");
-    assert_eq!(problem.mesh.to_str(), Some("part.msh"));
+    assert_eq!(problem.meshes, [std::path::Path::new("part.msh")]);
     assert_eq!(problem.unused, ["joint"]);
     assert_eq!(problem.model.conductivities["cover"].tensor(300.0).expect("constant")[1], [0.0, 167.0, 0.0]);
     // k = Σ kₘ aₘ aₘᵀ with the axes a₁ = (0.8, 0.6, 0) and a₂ = (-0.6, 0.8, 0): a transposed matrix would give -7.2.
@@ -82,8 +82,11 @@ fn the_example_in_the_book_is_valid() {
     let problem = parse_problem(example).expect("valid");
     assert_eq!((problem.model.conductivities.len(), problem.cases.len()), (2, 1));
     let part = |n| book.split("```toml\n").nth(n).and_then(|rest| rest.split("```").next()).expect("a part");
-    let transient = part(2);
-    // The second part shows only what a transient problem has in addition.
+    let simple = "[materials.m]\nconductivity = 1.0\n[regions]\nboard = { material = \"m\" }\n[cases.a]\n";
+    let problem = parse_problem(&format!("format = 1\n{}\n{simple}", part(2))).expect("valid");
+    assert_eq!((problem.meshes.len(), problem.ties.len(), problem.model.conductances.len()), (2, 1, 1));
+    let transient = part(3);
+    // This part shows only what a transient problem has in addition.
     let materials = "\nformat = 1\nmesh = \"block.msh\"\nregions = { board = { material = \"board\" } }\n";
     let problem = parse_problem(&format!("{materials}{transient}")).expect("valid");
     assert!(problem.transient.is_some());
@@ -94,11 +97,11 @@ fn the_example_in_the_book_is_valid() {
              [cases.on]\nsource = {{ body = 1.0 }}\n"
         )
     };
-    let problem = parse_problem(&around(part(3))).expect("valid");
+    let problem = parse_problem(&around(part(4))).expect("valid");
     let tables = problem.elastic.expect("supports");
     assert!(tables.elasticities["body"].matrix(300.0).is_some());
     assert!(tables.elasticities["body"].matrix(500.0).is_none());
-    let problem = parse_problem(&format!("format = 1\nmesh = \"block.msh\"\n{}", part(4))).expect("valid");
+    let problem = parse_problem(&format!("format = 1\nmesh = \"block.msh\"\n{}", part(5))).expect("valid");
     assert_eq!(problem.elastic.expect("supports").supports.len(), 2);
 }
 
@@ -227,7 +230,7 @@ fn names_are_those_of_the_mesh() {
 fn the_mesh_path_is_relative_to_the_problem_file() {
     let case = concat!(env!("CARGO_MANIFEST_DIR"), "/../../validation/cases/two_material_block");
     let problem = read_problem(format!("{case}/problem.toml")).expect("valid");
-    let mesh = thermo_fem_io::read_msh(&problem.mesh).expect("the mesh of the case");
+    let mesh = thermo_fem_io::read_msh(&problem.meshes[0]).expect("the mesh of the case");
     problem.prepare_mesh(mesh.clone()).expect("the names of the case");
 
     let missing = read_problem(format!("{case}/missing.toml")).expect_err("no file");
@@ -399,7 +402,7 @@ fn radiating_surfaces_have_an_emissivity_and_surroundings() {
 fn joints_lie_between_regions() {
     let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../validation/cases/pressed_module/problem.toml");
     let mut problem = read_problem(file).expect("valid");
-    let mesh = thermo_fem_io::read_msh(&problem.mesh).expect("the mesh of the case");
+    let mesh = thermo_fem_io::read_msh(&problem.meshes[0]).expect("the mesh of the case");
     let prepared = problem.prepare_mesh(mesh.clone()).expect("a joint between base and layer");
     // Each side of the joint has nodes of its own.
     assert_eq!(prepared, mesh.split(&["seat"]).expect("a joint"));
@@ -443,4 +446,142 @@ fn joints_do_not_cut_a_region() {
         let result = problem.prepare_mesh(mesh.clone());
         assert_eq!(result.is_err_and(|e| e.to_string().starts_with("conductance.joint: ")), is_cut);
     }
+}
+
+/// Two parts with a mesh file each, tied to each other.
+fn parts(mesh: &str, ties: &str) -> String {
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../validation/tests/data/tied");
+    let mesh = mesh.replace("DATA", data);
+    format!(
+        "format = 1\nmesh = {mesh}\nunused = ['board_x', 'board_y', 'chip_x', 'chip_y']\n{ties}\n\
+         [materials.m]\nconductivity = 20.0\n\
+         [regions]\nboard = {{ material = 'm' }}\nchip = {{ material = 'm' }}\n\
+         [cases.a]\ntemperature = {{ board_bottom = 300.0, chip_top = 310.0 }}\n"
+    )
+}
+
+const PARTS: &str = "['DATA/board.msh', 'DATA/chip.msh']";
+const GLUE: &str = "[ties]\nglue = { dependent = 'chip_bottom', independent = 'board_top' }";
+
+#[test]
+fn parts_are_tied() {
+    let ties = "[ties]\nglue = { dependent = 'chip_bottom', independent = 'board_top', max_gap = 1e-4 }\n\
+                [conductance]\nglue = 5000.0";
+    let problem = parse_problem(&parts(PARTS, ties)).expect("valid");
+    assert_eq!(problem.meshes.len(), 2);
+    assert_eq!(problem.ties[0].max_gap, Some(1e-4));
+    let mesh = problem.read_mesh().expect("two parts");
+    let glue = mesh.tie("glue").expect("the tie");
+    assert_eq!((glue.dependent(), glue.independent()), ("chip_bottom", "board_top"));
+    assert!((glue.covered_area() / 4e-4 - 1.0).abs() < 1e-9);
+    // Numbers go on after those of the first file.
+    let numbers = |file: &str| {
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../validation/tests/data/tied");
+        thermo_fem_io::read_msh(format!("{directory}/{file}.msh")).expect("a mesh").node_tags().to_vec()
+    };
+    let [board, chip] = ["board", "chip"].map(numbers);
+    let last = board.iter().max().expect("nodes");
+    assert!(mesh.node_tags().iter().copied().eq(board.iter().copied().chain(chip.iter().map(|n| n + last))));
+
+    // The mesh must have been built with the ties of the problem.
+    let untied = parse_problem(&parts(PARTS, "")).expect("valid");
+    let message = untied.prepare_mesh(mesh.clone()).expect_err("no ties").to_string();
+    assert_eq!(message, "ties: the tie `glue` of the mesh is missing");
+    let mut other = problem;
+    other.ties[0].name = "solder".into();
+    let message = other.prepare_mesh(mesh).expect_err("another name").to_string();
+    assert_eq!(message, "ties.solder: the mesh was built without this tie");
+}
+
+#[test]
+fn errors_of_parts_are_located() {
+    let tie = |dependent: &str, rest: &str| format!("[ties]\nglue = {{ dependent = '{dependent}', {rest} }}");
+    let top = "independent = 'board_top'";
+    for (mesh, ties, expected) in [
+        ("[]", GLUE.to_owned(), "mesh: the list is empty"),
+        ("3", GLUE.to_owned(), "expected the path of a mesh file or a list of paths"),
+        (PARTS, tie("chip_bottom", ""), "missing field `independent`"),
+        (PARTS, tie("chip_bottom", "independent = 'board_top', gap = 1"), "unknown field `gap`"),
+        (PARTS, tie("chip", top), "ties.glue.dependent: the mesh has no surface `chip`"),
+        (PARTS, tie("chip_x", top), "unused: `chip_x` is used in ties.glue.dependent"),
+        (PARTS, GLUE.replace("glue", "chip_x"), "`chip_x`"),
+        (PARTS, String::new(), "the mesh of all parts: nodes "),
+        (PARTS, "[conductance]\nglue = 1.0".to_owned(), "the mesh of all parts: nodes "),
+        ("['DATA/board.msh', 'DATA/board.msh']", GLUE.to_owned(), "the mesh has no surface `chip_bottom`"),
+        ("['DATA/board.msh', 'DATA/chip.msh', 'DATA/chip.msh']", GLUE.to_owned(), "the mesh of all parts: "),
+        ("['DATA/board.msh', 'DATA/none.msh']", GLUE.to_owned(), "cannot read "),
+    ] {
+        let message = match parse_problem(&parts(mesh, &ties)) {
+            Ok(problem) => problem.read_mesh().expect_err(expected).to_string(),
+            Err(error) => error.to_string(),
+        };
+        assert!(message.contains(expected), "{message}\ndoes not contain {expected}");
+    }
+}
+
+/// An error inside one file names that file.
+#[test]
+fn a_damaged_part_is_named() {
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/../../validation/tests/data/tied/chip.msh");
+    let text = std::fs::read_to_string(source).expect("the mesh");
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("twice.msh");
+    std::fs::write(&path, text.replace("\"chip_y\"", "\"chip_x\"")).expect("a file");
+    let path = path.to_str().expect("UTF-8");
+    let problem = parse_problem(&parts(&PARTS.replace("DATA/chip.msh", path), GLUE)).expect("valid");
+    let message = problem.read_mesh().expect_err("two groups `chip_x`").to_string();
+    assert!(message.starts_with(path) && message.contains("`chip_x`"), "{message}");
+}
+
+/// A mesh file with one linear tetrahedron for each name, whose first three nodes form the surface `NAME_side`.
+fn tetrahedra(parts: &[(&str, [[f64; 3]; 4])]) -> String {
+    let n = parts.len();
+    let mut names = String::new();
+    let (mut faces, mut volumes) = (String::new(), String::new());
+    let (mut nodes, mut elements) = (String::new(), String::new());
+    for (i, (name, corners)) in parts.iter().enumerate() {
+        let (k, tags) = (i + 1, [1, 2, 3, 4].map(|corner| 4 * i + corner));
+        names += &format!("2 {k} \"{name}_side\"\n3 {k} \"{name}\"\n");
+        faces += &format!("{k} 0 0 0 1 1 1 1 {k} 0\n");
+        volumes += &format!("{k} 0 0 0 1 1 1 1 {k} 1 {k}\n");
+        nodes += &format!("3 {k} 0 4\n{}\n", tags.map(|tag| tag.to_string()).join("\n"));
+        nodes += &corners.map(|[x, y, z]| format!("{x} {y} {z}\n")).concat();
+        let [a, b, c, d] = tags;
+        elements += &format!("2 {k} 2 1\n{} {a} {b} {c}\n3 {k} 4 1\n{} {a} {b} {c} {d}\n", 2 * k - 1, 2 * k);
+    }
+    format!(
+        "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n$PhysicalNames\n{}\n{names}$EndPhysicalNames\n\
+         $Entities\n0 0 {n} {n}\n{faces}{volumes}$EndEntities\n\
+         $Nodes\n{n} {} 1 {}\n{nodes}$EndNodes\n$Elements\n{} {} 1 {}\n{elements}$EndElements\n",
+        2 * n,
+        4 * n,
+        4 * n,
+        2 * n,
+        2 * n,
+        2 * n
+    )
+}
+
+/// Two parts of one file touch along an edge, and both are tied to parts of another file, which are too far away. The edge is not the mistake.
+#[test]
+fn errors_of_ties_do_not_blame_a_file() {
+    let directory = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("touching_parts");
+    std::fs::create_dir_all(&directory).expect("a directory");
+    let corner = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let below = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, -1.0]];
+    let far = |x: f64| corner.map(|[a, b, c]| [a + x, b, c - 50.0]);
+    let write = |name: &str, parts: &[_]| {
+        std::fs::write(directory.join(name), tetrahedra(parts)).expect("a file");
+    };
+    write("house.msh", &[("floor", corner), ("wall", below)]);
+    write("block.msh", &[("left", far(10.0)), ("right", far(20.0))]);
+    let file = format!(
+        "format = 1\nmesh = ['{0}/house.msh', '{0}/block.msh']\n[ties]\n\
+         a = {{ dependent = 'floor_side', independent = 'left_side' }}\n\
+         b = {{ dependent = 'wall_side', independent = 'right_side' }}\n[materials.m]\nconductivity = 1.0\n\
+         [regions]\nfloor = {{ material = 'm' }}\nwall = {{ material = 'm' }}\nleft = {{ material = 'm' }}\n\
+         right = {{ material = 'm' }}\n[cases.a]\nsource = {{ floor = 1.0 }}\n",
+        directory.display()
+    );
+    let error = parse_problem(&file).expect("valid").read_mesh().expect_err("far apart").to_string();
+    assert!(error.contains("lies opposite surface") && !error.contains("house.msh"), "{error}");
 }

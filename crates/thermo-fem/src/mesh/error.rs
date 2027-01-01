@@ -132,6 +132,9 @@ pub enum MeshError {
         /// Second region.
         second: String,
     },
+    /// Parts with linear and with quadratic elements are joined.
+    #[error("one part has linear and another one quadratic tetrahedra")]
+    MixedParts,
     /// Surface triangles and volume elements differ in polynomial degree.
     #[error("surface `{surface}` has triangles of a different degree than the volume elements")]
     MixedDegree {

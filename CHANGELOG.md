@@ -10,12 +10,14 @@ All three packages share one version. In 0.x releases, the interface and the fil
 - `Elastostatics::solver_name`.
 - `Mesh::with_ties` connects surfaces whose triangles do not match, for heat conduction and elasticity, so that parts can be meshed one by one. `ForceBalance::ties` has the forces.
 - Transients can start from temperatures by node, such as an earlier result: `TransientConduction::solve` and its variants take an `InitialTemperature`, into which a `Value` and a slice convert.
+- Problem files can have a list of meshes and a section `[ties]`, and the report describes each tie. From Rust, `read_msh_data` and `MeshData::join` put parts together.
 - Conductivity, heat capacity, elasticity and thermal expansion can depend on temperature: `Conductivity::table`, `HeatCapacity::table`, `Elasticity::table`, `Expansion::table`, and lists of temperatures and values in problem files.
 
 ### Changed
 
 - The program no longer solves every deformation directly. Large models take the automatic choice, which needs far less memory. It is slower for large plates of flat cells; `--solver direct` gives the previous behaviour.
 - `--solver` applies to temperature and deformation.
+- `Problem::read_mesh` replaces `read_msh` followed by `Problem::prepare_mesh`, which remains for meshes that do not come from a file. `Problem::meshes` replaces `Problem::mesh`.
 - `TransientConduction::new` and `thermo_fem_io::Transient` hold a `HeatCapacity` for each region instead of a number. `HeatCapacity::constant` converts one.
 - `Conductivity::tensor`, `Expansion::tensor` and `Elasticity::matrix` need a temperature and return nothing outside a table. These types are no longer `Copy`.
 - `Multigrid` takes up to 10 000 iterations by default instead of 1000, which was too few for plates of very flat cells.
