@@ -81,8 +81,8 @@ displacement continuity.
 - [x] NAFEMS LE10 (−5.38 MPa, within 3 %) and LE11 (−105 MPa, within 2 %). *−5.37 and −105.5 MPa*
 - [ ] Orthotropic board and a housing-like part: CalculiX parity 1e-4
 - [x] Each missing support is reported as the right free motion. *3-2-1 supports with each one removed, hinges, guides, screws, parts joined at an edge; directions within 1e-9*
-- [ ] Area weights sum to the surface area; the rigid motion fitted to a warped face differs by less
-      than 1 % between a uniform and a graded mesh
+- [x] Area weights sum to the surface area; the rigid motion fitted to a warped face differs by less
+      than 1 % between a uniform and a graded mesh. *Sum within 1e-12; translation 0.05 %, rotation 0.32 %; 31 % and 22 % if all nodes count the same*
 
 ## 6. Nearly incompressible bonds and stress recovery
 

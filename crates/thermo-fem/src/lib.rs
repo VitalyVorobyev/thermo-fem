@@ -11,4 +11,5 @@ mod integrate;
 pub mod linsolve;
 pub mod material;
 pub mod mesh;
+pub mod surface;
 pub mod thermal;

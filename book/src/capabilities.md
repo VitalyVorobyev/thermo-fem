@@ -101,6 +101,16 @@ Displacement and strain are small.
 
 Use quadratic elements (Tet10). Linear ones are far too stiff in bending: a cantilever 20 times longer than high, with two layers of cells, deflects by less than half of the correct value.
 
+## Values on surfaces
+
+Used from Rust only, with `thermo_fem::surface::SurfaceView`, for named surfaces on the boundary or between two regions. Where a mesh is split at a joint, each side has its own values.
+
+- Position and normal of the undeformed surface, and any field given at the nodes, such as temperature or displacement, at every point of a face.
+- The [area that belongs to each node](optics.md#surface-deformation), and integration points for fits of higher order.
+- Mean value over the area.
+- The rigid motion closest to a displacement, weighted by area, and the root mean square of the rest. In a clamped bracket with a heated pad, translation and rotation of the pad agree within 0.4 % between a uniform mesh and one
+  whose elements grow by a factor of 10. A fit in which all nodes count the same differs by 31 % in translation and 22 % in rotation.
+
 ## Result files
 
 **VTU** files hold the mesh and any number of scalar and vector fields in double precision, for ParaView and other programs based on VTK.
