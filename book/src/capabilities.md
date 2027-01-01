@@ -64,7 +64,7 @@ have two values at each of its nodes. Several joints can meet or cross, but not 
 - In a problem file, a joint must lie between two regions. From Rust, a cut inside one region is possible too, but the heat reported for it has no meaning.
 - Conductance does not depend on temperature, pressure or time. The faces of both parts must match, as everywhere in the mesh.
 - A joint cannot have a heat flux, convection or radiation of its own. A prescribed temperature applies to both sides.
-- Temperatures given as functions of position are the same on both sides, so an initial temperature that jumps at a joint cannot be described.
+- Temperatures given as functions of position are the same on both sides, so they cannot describe an initial temperature that jumps at a joint. Initial temperatures by node can.
 
 ### Ties
 
@@ -80,7 +80,7 @@ From Rust, [two surfaces whose triangles do not match](ties.md) can be tied for 
 
 Used from Rust or with a [problem file](usage.md#transient-problems). Everything said about steady conduction applies, and in addition:
 
-- Heat capacity per region. The initial temperature may depend on position, from Rust only.
+- Heat capacity per region. The initial temperature is uniform in problem files. From Rust, it may also depend on position or be given by node, for example to start from a steady result or to continue an earlier run.
 - Loads, ambient and prescribed temperatures and those of the surroundings may depend on time, as tables or, from Rust, functions. Film coefficients and emissivities are constant.
 - Integration with [TR-BDF2](time-integration.md#tr-bdf2-for-the-heat-equation) and automatic [step sizes](time-integration.md#step-size), which keep the estimated error of each step below a
   tolerance in kelvin and meet given output times exactly. The errors of many steps add up: repeat the calculation with a smaller tolerance to judge the result.
