@@ -3,11 +3,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    Elements, Face, Facet, GroupKind, Mesh, MeshData, MeshError, NodeSet, Region, Surface, Triangles,
+    Elements, Face, Facet, GroupKind, Mesh, MeshData, MeshError, NodeSet, Region, Surface, TiedSurfaces,
+    Triangles,
 };
 use crate::element::{GeometryError, TET_EDGES, TET4_FACES, Tet4, check_everywhere, map_volume};
 
-pub(super) fn build(data: MeshData) -> Result<Mesh, MeshError> {
+pub(super) fn build(data: MeshData, ties: &[TiedSurfaces]) -> Result<Mesh, MeshError> {
     let MeshData { nodes, node_tags, elements, element_tags, regions, surfaces, node_sets } = data;
     if elements.is_empty() {
         return Err(MeshError::NoElements);
@@ -31,7 +32,7 @@ pub(super) fn build(data: MeshData) -> Result<Mesh, MeshError> {
         Elements::Tet10(all) => match_edges(all, &node_tags, &element_tags)?,
     };
     let faces = match_faces(&elements, &element_regions, &element_tags)?;
-    check_coincidence(&nodes, &elements, &node_tags)?;
+    check_coincidence(&nodes, &elements, &node_tags, &tied_nodes(&surfaces, ties))?;
 
     check_names(GroupKind::Surface, surfaces.iter().map(|s| s.0.as_str()))?;
     let surfaces = surfaces
@@ -54,7 +55,26 @@ pub(super) fn build(data: MeshData) -> Result<Mesh, MeshError> {
         surfaces,
         node_sets: node_sets.into_iter().map(|(name, nodes)| NodeSet { name, nodes }).collect(),
         split: Vec::new(),
+        ties: Vec::new(),
     })
+}
+
+/// Checks the elements again after nodes have moved.
+pub(super) fn check_moved(mesh: &Mesh) -> Result<(), MeshError> {
+    check_shapes(&mesh.nodes, &mesh.elements)
+        .map_err(|(e, _)| MeshError::TieFoldsElement { element: mesh.element_tags[e] })
+}
+
+/// Nodes of all surfaces that are tied.
+fn tied_nodes(surfaces: &[(String, Triangles)], ties: &[TiedSurfaces]) -> HashSet<usize> {
+    let names: HashSet<_> = ties.iter().flat_map(|tie| [&tie.dependent, &tie.independent]).collect();
+    let tied = surfaces.iter().filter(|(name, _)| names.contains(name));
+    tied.flat_map(|(_, triangles)| match triangles {
+        Triangles::Tri3(all) => all.as_flattened(),
+        Triangles::Tri6(all) => all.as_flattened(),
+    })
+    .copied()
+    .collect()
 }
 
 fn check_tags(what: &'static str, count: usize, tags: &[u64]) -> Result<(), MeshError> {
@@ -244,7 +264,14 @@ fn match_faces(
 
 /// Finds nodes at the same place: parts that touch without being connected, or a part that was not cut out
 /// of the one around it.
-fn check_coincidence(nodes: &[[f64; 3]], elements: &Elements, node_tags: &[u64]) -> Result<(), MeshError> {
+/// Nodes of `tied` surfaces may coincide: with those of the other side, and where two parts meet at the edge of a third one.
+fn check_coincidence(
+    nodes: &[[f64; 3]],
+    elements: &Elements,
+    node_tags: &[u64],
+    tied: &HashSet<usize>,
+) -> Result<(), MeshError> {
+    let is_tied = |a: usize, b: usize| tied.contains(&a) && tied.contains(&b);
     let distance = |a: usize, b: usize| {
         let squares = nodes[a].iter().zip(nodes[b]).map(|(a, b)| (a - b).powi(2));
         squares.sum::<f64>().sqrt()
@@ -257,16 +284,22 @@ fn check_coincidence(nodes: &[[f64; 3]], elements: &Elements, node_tags: &[u64])
     // Nodes closer than the tolerance are in the same or in neighbouring cells of this grid.
     let cell = |n: usize| nodes[n].map(|x| (x / tolerance).floor() as i64);
     let mut cells: HashMap<[i64; 3], usize> = HashMap::with_capacity(nodes.len());
+    // Further nodes of a cell, which only ties allow.
+    let mut more: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
     for n in 0..nodes.len() {
         let [x, y, z] = cell(n);
         for i in 0..27 {
             let shift = |c: i64, step: i64| c.saturating_add(i / step % 3 - 1);
-            let neighbour = cells.get(&[shift(x, 1), shift(y, 3), shift(z, 9)]);
-            if let Some(&other) = neighbour.filter(|&&other| distance(other, n) <= tolerance) {
+            let cell = [shift(x, 1), shift(y, 3), shift(z, 9)];
+            let near = cells.get(&cell).into_iter().chain(more.get(&cell).into_iter().flatten()).copied();
+            let mut near = near.filter(|&other| distance(other, n) <= tolerance && !is_tied(other, n));
+            if let Some(other) = near.next() {
                 return Err(MeshError::CoincidentNodes { nodes: [other, n].map(|n| node_tags[n]) });
             }
         }
-        cells.insert([x, y, z], n);
+        if let Some(other) = cells.insert([x, y, z], n) {
+            more.entry([x, y, z]).or_default().push(other);
+        }
     }
     Ok(())
 }

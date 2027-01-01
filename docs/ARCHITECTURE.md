@@ -19,7 +19,7 @@ element     shape functions, quadrature, geometry mapping (Tet4, Tet10, Tri3, Tr
 mesh        nodes, elements, named regions / surfaces / node sets
 material    conductivity, elasticity and expansion tensors with orientation
 assembly    sparsity pattern, parallel assembly, block structure
-constraint  prescribed values, elimination
+constraint  prescribed values and ties, eliminated as `u = T x`
 integrate   integrals over regions and surfaces for loads (private)
 linsolve    solver trait, direct and iterative solvers, orderings
 thermal     steady, nonlinear and transient conduction (one private `System` holds matrix, loads and heat flows of all)
@@ -69,9 +69,11 @@ manifest lists surfaces and node sets that are deliberately unused.
    Regions share nodes, so perfect bonding needs nothing. An interface with finite conductance is made by
    duplicating nodes along a named internal surface; by default displacement stays continuous. Coincident nodes
    that are not shared are an error, because an unmerged assembly would act as an insulating crack. Parts that
-   touch or overlap without coincident nodes are not recognized. Non-matching meshes are out of scope.
+   touch or overlap without coincident nodes are not recognized. Surfaces whose triangles do not match are tied by name (`Mesh::with_ties`), never by proximity alone;
+   a tie moves the dependent nodes once to close gaps, so the mesh holds the final coordinates and physics sees only weights.
 2. **Global matrices are symmetric positive definite.** Constraints are eliminated, never penalized or enforced with
-   multipliers. Nearly incompressible regions use the 3D Crouzeix-Raviart element (quadratic plus face and cell bubbles,
+   multipliers. Ties use the mortar method with continuous linear multipliers at the vertices (`book/src/ties.md`): joining nodes to faces fails the patch test, and
+   biorthogonal functions for all nodes of a quadratic triangle contain only constants, which costs half an order in the flux. Nearly incompressible regions use the 3D Crouzeix-Raviart element (quadratic plus face and cell bubbles,
    discontinuous linear pressure), with pressure and cell bubble condensed out. The simpler quadratic / constant-pressure
    element (B-bar) is unstable in 3D; do not use it (`book/src/incompressibility.md`). Elements of other regions carry the
    bubbles of the faces they share with such a region and need a rule of degree 3 or more. One Cholesky or CG path

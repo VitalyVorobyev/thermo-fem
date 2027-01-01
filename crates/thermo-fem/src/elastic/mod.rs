@@ -10,7 +10,7 @@ mod support;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::assembly::SymmetricMatrix;
-use crate::constraint::Elimination;
+use crate::constraint::{Elimination, residual};
 use crate::element::quadrature::{QuadratureRule, TET_1, TET_4};
 use crate::element::{ReferenceElement, TET_EDGES, Tet4, Tet10, map_volume};
 use crate::integrate::{self, Point};
@@ -187,6 +187,9 @@ pub enum ElasticError {
     /// The mesh has both a surface and a node set of this name.
     #[error("`{0}` is the name of a surface and of a node set")]
     AmbiguousName(String),
+    /// The mesh has a tie, which only heat conduction supports.
+    #[error("deformation cannot be calculated on a mesh with ties, and the mesh has the tie `{0}`")]
+    Tied(String),
     /// A region of linear tetrahedra has a formulation that needs quadratic ones.
     #[error("the formulation of region `{0}` needs quadratic elements (Tet10)")]
     LinearElements(String),
@@ -385,6 +388,9 @@ impl<'a> Elastostatics<'a> {
         model: &ElasticModel,
         solver: &dyn LinearSolver,
     ) -> Result<Self, ElasticError> {
+        if let Some(tie) = mesh.ties().first() {
+            return Err(ElasticError::Tied(tie.name().into()));
+        }
         for name in model.elasticities.keys() {
             mesh.find_region(name)?;
         }
@@ -535,7 +541,7 @@ impl<'a> Elastostatics<'a> {
         let solution = factorization.solve(&reduced)?;
         let unknowns = self.elimination.expand(&solution.values, &prescribed);
 
-        let reactions = self.elimination.reactions(matrix, &load, &unknowns);
+        let reactions = self.elimination.reactions(&residual(matrix, &load, &unknowns)).prescribed;
         // The shape functions of the nodes alone add up to one, so their forces already balance the loads.
         for (&node, held) in self.held.range(..self.owners.len()) {
             held.add_reactions(triple(&reactions, node), &mut forces.supports);

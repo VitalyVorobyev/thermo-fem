@@ -158,6 +158,66 @@ pub enum MeshError {
         "surface `{0}` or a separate patch of it has no node away from its edge at which the mesh could be split; use smaller elements there"
     )]
     CannotOpen(String),
+    /// The name of a tie is empty or belongs to another tie, a surface or a node set.
+    #[error("the name `{0}` of a tie is empty or already used")]
+    TieName(String),
+    /// A tie refers to a surface that does not exist.
+    #[error("tie `{tie}`: the mesh has no surface `{surface}`")]
+    TieSurface {
+        /// Name of the tie.
+        tie: String,
+        /// Name given.
+        surface: String,
+    },
+    /// A face of a tied surface lies inside the body or belongs to two ties.
+    #[error("tie `{tie}`: surface `{surface}` lies inside the body or has a face that is already tied")]
+    TiedFace {
+        /// Name of the tie.
+        tie: String,
+        /// Name of the surface.
+        surface: String,
+    },
+    /// Two surfaces that are tied share a node, so they are already connected there.
+    #[error("tie `{tie}`: both surfaces contain node {node}; only parts with nodes of their own can be tied")]
+    TieSharesNodes {
+        /// Name of the tie.
+        tie: String,
+        /// Node tag.
+        node: u64,
+    },
+    /// No faces of the two surfaces lie opposite each other.
+    #[error(
+        "tie `{tie}`: no part of surface `{}` lies opposite surface `{}` within a tenth of the element size",
+        .surfaces[0], .surfaces[1]
+    )]
+    TieDoesNotTouch {
+        /// Name of the tie.
+        tie: String,
+        /// Names of the dependent and the independent surface.
+        surfaces: [String; 2],
+    },
+    /// The dependent surface has too few vertices away from prescribed values, other ties and its uncovered parts.
+    #[error(
+        "tie `{0}`: every vertex near some part of the dependent surface has a prescribed value, belongs to another tie, or is not \
+         covered by the other surface; use smaller elements there or exchange the surfaces"
+    )]
+    TieTooCoarse(String),
+    /// A curved face cannot be projected onto its plane.
+    #[error("tie `{tie}`: a face of element {element} is curved too much; use smaller elements there")]
+    TieTooCurved {
+        /// Name of the tie.
+        tie: String,
+        /// Element tag.
+        element: u64,
+    },
+    /// Closing the gap at a tie would invert an element.
+    #[error(
+        "element {element} would fold when the gap at a tie is closed; use smaller elements at curved surfaces"
+    )]
+    TieFoldsElement {
+        /// Element tag.
+        element: u64,
+    },
 }
 
 /// Kind of a named group.

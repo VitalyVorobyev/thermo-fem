@@ -66,6 +66,16 @@ have two values at each of its nodes. Several joints can meet or cross, but not 
 - A joint cannot have a heat flux, convection or radiation of its own. A prescribed temperature applies to both sides.
 - Temperatures given as functions of position are the same on both sides, so an initial temperature that jumps at a joint cannot be described.
 
+### Ties
+
+From Rust, [two surfaces whose triangles do not match](ties.md) can be tied for heat conduction, steady or transient, perfectly or with a conductance. So parts can be meshed one by one. The heat through each tie is reported.
+
+- Across a flat interface, a uniform flux passes exactly, also if the sizes of the elements differ. The error has the same order as on a matching mesh.
+- Ties are always declared. Parts that touch without a tie are an error if nodes coincide, and stay separate otherwise.
+- Surfaces may be of different size and up to a tenth of the element size apart. Several ties can meet at an edge.
+- A tied surface cannot have a heat flux, convection or radiation, not even on its uncovered part. Divide the surface in the mesh instead.
+- Deformation cannot be calculated on a mesh with ties.
+
 ## Transient heat conduction
 
 Used from Rust or with a [problem file](usage.md#transient-problems). Everything said about steady conduction applies, and in addition:
@@ -168,4 +178,3 @@ VTU files are read back with [meshio](https://github.com/nschloe/meshio), which 
 - Contact, friction, bolt preload, plasticity and large deformation.
 - Fluid flow. Convection enters through film coefficients.
 - Two-way coupling. Deformation does not change the heat conduction problem.
-- Meshes that do not match at part interfaces.

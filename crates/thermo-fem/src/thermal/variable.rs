@@ -473,7 +473,8 @@ impl Derivative<'_, '_> {
     /// Change of the free equations for a change of all nodes.
     pub(super) fn apply(&self, direction: &[f64]) -> Vec<f64> {
         let (symmetric, rest) = (self.symmetric.multiply(direction), self.rest(direction));
-        self.system.elimination.free().iter().map(|&node| symmetric[node] + rest[node]).collect()
+        let sum: Vec<_> = symmetric.iter().zip(rest).map(|(symmetric, rest)| symmetric + rest).collect();
+        self.system.elimination.reduce(&sum)
     }
 
     /// Solves for the free unknowns; `start` is the solution with the matrix that was factorized.
@@ -671,7 +672,6 @@ impl System<'_> {
         factorization: &mut Option<Box<dyn Factorization>>,
         analysis: &dyn Analysis,
     ) -> Result<usize, ThermalError> {
-        let free = self.elimination.free();
         let zero = vec![0.0; temperature.len()];
         let mut factorizations = 0;
         let mut last_change = 1.0;
@@ -687,7 +687,7 @@ impl System<'_> {
             let reference = stage.case.reference;
             let net = self.net(stage, temperature)?;
             let symmetric = self.stage_tangent(stage, temperature);
-            let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
+            let reduced = self.elimination.reduce(&net);
             let is_new = factorization.is_none();
             let current = match factorization.take() {
                 Some(known) => Ok(known),
@@ -707,7 +707,7 @@ impl System<'_> {
                     // In a very long step, only radiation holds the temperature, and hardly does so at a few kelvin.
                     is_second_attempt = true;
                     let warm = self.warm_start(stage.case, stage.time, temperature)?;
-                    free.iter().for_each(|&node| temperature[node] = warm);
+                    *temperature = self.elimination.with_uniform(warm, temperature);
                     continue;
                 }
                 Err(error) => return Err(error.into()),
@@ -809,8 +809,9 @@ impl System<'_> {
         let mut factor = 1.0;
         while factor >= shortest {
             let change = self.transformed(temperature, equations.case.reference, factor, direction);
+            let change = self.elimination.tied(change);
             let net = self.net(equations, &moved(temperature, 1.0, &change))?;
-            let net: Vec<_> = self.elimination.free().iter().map(|&node| net[node]).collect();
+            let net = self.elimination.reduce(&net);
             // Without an answer, the calculation can still start again in stages.
             let Ok(left) = factorization.solve_correction(&net) else { return Ok(None) };
             if norm(&left.values) <= (1.0 - SUFFICIENT_DECREASE * factor) * size {

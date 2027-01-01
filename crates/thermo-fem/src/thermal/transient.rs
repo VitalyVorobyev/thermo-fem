@@ -224,7 +224,7 @@ impl<'a> TransientConduction<'a> {
     ///
     /// Loads may jump only at the ends of intervals. There, a step uses the values that its own interval gives.
     /// Prescribed temperatures take effect at once, also at time 0, where they replace
-    /// `initial`. Other nodes do not jump. The output at the end of an interval shows the state before a jump there.
+    /// `initial`. So does a [tie](crate::mesh::Tie) without conductance: its dependent side starts from the temperature of the other one. Other nodes do not jump. The output at the end of an interval shows the state before a jump there.
     ///
     /// Each call factorizes once for each step size; sizes that differ only by rounding count as the same. With radiation, a factorization is also
     /// replaced when the temperature has changed too much for it. The same holds for conductivities and heat capacities that depend on the temperature.
@@ -543,6 +543,7 @@ impl<'a> TransientConduction<'a> {
         // If no heat capacity is constant, the reference moves with the solution anyway.
         let capacity: f64 = self.nodal_capacity.iter().sum();
         let weighted: f64 = initial.iter().zip(&self.nodal_capacity).map(|(value, c)| value * c).sum();
+        let initial = self.system.elimination.tied(initial);
         let reference = if capacity > 0.0 { weighted / capacity } else { initial[0] };
         let values: Vec<f64> = initial.iter().map(|value| value - reference).collect();
         // The heat of a jump at time 0 starts from these, also where temperatures are prescribed.
@@ -572,8 +573,13 @@ impl<'a> TransientConduction<'a> {
         let conductance = system.tangent(&conductance, 1.0, temperature, case.reference);
         let capacity = system.with_capacity(&self.capacity, temperature, case.reference);
         let mut step = f64::INFINITY;
-        for &node in self.system.elimination.free() {
-            let change = (after.residual[node] - before.map_or(0.0, |flows| flows.residual[node])).abs();
+        let jump: Vec<_> = match before {
+            Some(before) => after.residual.iter().zip(&before.residual).map(|(a, b)| a - b).collect(),
+            None => after.residual.clone(),
+        };
+        let elimination = &self.system.elimination;
+        for (&node, change) in elimination.free().iter().zip(elimination.reduce(&jump)) {
+            let change = change.abs();
             let [capacity, conductance] = [&*capacity, &conductance].map(|m| m.diagonal(node));
             if change > tolerance * conductance {
                 let error =
@@ -594,19 +600,20 @@ impl<'a> TransientConduction<'a> {
     ) -> Result<Flows, ThermalError> {
         let time = Instant::After { time: state.time, distance };
         let (values, owners) = self.system.prescribed_values(case, time)?;
-        let mut heat = vec![0.0; values.len()];
+        let elimination = &self.system.elimination;
         let before = state.values.clone();
-        for node in (0..values.len()).filter(|&node| owners[node].is_some()) {
-            heat[node] = self.nodal_capacity[node] * (values[node] - before[node]);
-            state.values[node] = values[node];
-        }
+        // Dependent nodes of ties follow.
+        state.values = elimination.expand(&elimination.restrict(&before), &values);
+        let change: Vec<_> = state.values.iter().zip(&before).map(|(now, before)| now - before).collect();
+        let mut heat: Vec<_> =
+            self.nodal_capacity.iter().zip(&change).map(|(c, change)| c * change).collect();
         if state.values != before {
             let before = Before { temperature: &before, reference: case.reference };
             let stored = self.system.variable_stored_by_cause(&state.values, case.reference, before);
             heat.iter_mut().zip(stored).for_each(|(heat, stored)| *heat += stored);
         }
         self.system.check_tables(&state.values, case.reference)?;
-        state.heat.add_prescribed(&owners, &heat);
+        state.heat.add_prescribed(&owners, &elimination.by_cause(&heat, &change));
         let (load, heat) = self.system.load(case, time)?;
         self.flows(case, time, &state.values, &load, heat)
     }
@@ -668,9 +675,8 @@ impl<'a> TransientConduction<'a> {
             } else {
                 // Start from the stage before, whose reference can be another one.
                 let shift = attempt.case.reference - case.reference;
-                let start: Vec<_> =
-                    elimination.free().iter().map(|&node| attempt.values[node] + shift).collect();
-                attempt.values = elimination.expand(&start, &values);
+                let start: Vec<_> = attempt.values.iter().map(|value| value + shift).collect();
+                attempt.values = elimination.expand(&elimination.restrict(&start), &values);
                 let weight = step * method.diagonal;
                 let uniform = self.nodal_capacity.iter().zip(&self.nodal_convection);
                 let uniform: Vec<_> = uniform.map(|(capacity, film)| capacity + weight * film).collect();
@@ -716,13 +722,16 @@ impl<'a> TransientConduction<'a> {
         let Some(weights) = method.error else { return Ok(f64::INFINITY) };
         let difference = attempt.weighted_residuals(weights, matrix.step);
         // Prescribed temperatures have no error.
-        let free: Vec<f64> = self.system.elimination.free().iter().map(|&node| difference[node]).collect();
+        let free = self.system.elimination.reduce(&difference);
         // An estimate needs no more than its first digit.
         let weight = method.diagonal * matrix.step;
         let factorization = matrix.factorized(&self.system.elimination, self.analysis.as_ref())?;
-        let mut error = factorization.solve_correction(&free)?.values;
+        let error = factorization.solve_correction(&free)?.values;
+        let zero = vec![0.0; difference.len()];
         let mut later: f64 = 0.0;
-        if !self.system.variable.is_empty() {
+        let error = if self.system.variable.is_empty() {
+            self.system.elimination.expand(&error, &zero)
+        } else {
             // The factorization can belong to a temperature at which the heat capacity was much larger.
             let (temperature, reference) = (&attempt.values[..], attempt.case.reference);
             let conducting = self.system.with_conduction(&matrix.matrix, weight, temperature, reference);
@@ -743,10 +752,10 @@ impl<'a> TransientConduction<'a> {
                 found = derivative.useful(factorization, &start, CHANGE);
             }
             let Some(found) = found else { return Ok(f64::INFINITY) };
-            let all = self.system.elimination.expand(&found, &vec![0.0; temperature.len()]);
+            let all = self.system.elimination.expand(&found, &zero);
             later = self.system.later_error(temperature, reference, &all);
-            error = found;
-        }
+            all
+        };
         Ok(error.iter().fold(later, |largest, error| error.abs().max(largest)))
     }
 
@@ -775,7 +784,7 @@ impl<'a> TransientConduction<'a> {
             warmed.iter_mut().zip(stored).for_each(|(warmed, stored)| *warmed += stored);
         }
         let supplied: Vec<f64> = warmed.iter().zip(explained).map(|(warmed, sum)| warmed - sum).collect();
-        state.heat.add_prescribed(&attempt.owners, &supplied);
+        state.heat.add_reactions(&attempt.owners, &self.system, &supplied);
         for (weight, stage) in weights.iter().zip(&attempt.stages) {
             state.heat.add_scaled(step * weight, &stage.heat);
         }
