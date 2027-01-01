@@ -5,6 +5,7 @@
 
 mod radiation;
 mod transient;
+mod variable;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -18,6 +19,9 @@ use crate::integrate::{self, Point, dot, face_array, length};
 use crate::linsolve::{Analysis, Factorization, LinearSolver, SolveError, Structure, Unknown};
 use crate::material::Conductivity;
 use crate::mesh::{Elements, Face, Facet, LookupError, Mesh, Region, Surface};
+use crate::table::Table;
+use radiation::Equations;
+use variable::{Derivative, Variable};
 
 /// Stefan-Boltzmann constant σ in W/(m² K⁴), exact in the SI since 2019 up to the digits given.
 pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
@@ -27,7 +31,7 @@ pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
 /// Later versions may add fields. To be prepared, create it with `..Default::default()`.
 #[derive(Debug, Clone, Default)]
 pub struct ConductionModel {
-    /// Conductivity of every region.
+    /// Conductivity of every region. It can [depend on the temperature](Conductivity::table).
     pub conductivities: BTreeMap<String, Conductivity>,
     /// Film coefficient `h` in W/(m² K) of surfaces with convection, `q = h (T_ambient - T)`. Where surfaces
     /// overlap, their heat flows add.
@@ -187,11 +191,12 @@ pub struct SteadyConduction<'a> {
 enum SteadySolver {
     /// The matrix is the same for all load cases.
     Linear(Box<dyn Factorization>),
-    /// With radiation, the matrix depends on the temperature, but not its pattern.
+    /// With radiation or a conductivity that depends on it, the matrix changes with the temperature, but not its pattern.
     Newton(Box<dyn Analysis>),
 }
 
 /// What steady and transient problems share: `K T = f` with its loads and heat flows.
+#[derive(Clone)]
 struct System<'a> {
     mesh: &'a Mesh,
     /// Surfaces with convection and their film coefficients.
@@ -202,7 +207,9 @@ struct System<'a> {
     interfaces: BTreeMap<String, (&'a Surface, f64)>,
     /// Nodes with a prescribed temperature by name; a node can have several names.
     prescribed: BTreeMap<String, Vec<usize>>,
-    /// Matrix of all nodes, before elimination.
+    /// Conductivities that depend on the temperature.
+    variable: Variable,
+    /// Matrix of all nodes, before elimination, without the conduction in `variable`.
     matrix: SymmetricMatrix,
     elimination: Elimination,
 }
@@ -256,11 +263,11 @@ pub struct SteadyTemperature {
     /// Where the heat comes from and where it goes.
     pub heat: HeatBalance,
     /// See [`crate::linsolve::Solution::backward_error`]. With radiation, the largest net heat into a node that is not prescribed, relative to
-    /// `‖K + J‖ ‖T‖ + ‖f‖` with the tangent `J` of radiation and absolute temperatures.
+    /// `‖K + J‖ ‖T‖ + ‖f‖` with the tangent `J` of radiation and absolute temperatures. The same holds with a conductivity that depends on the temperature.
     pub backward_error: f64,
-    /// Largest change of any nodal temperature in K in each step of Newton's method. Empty without radiation. Close to the
+    /// Largest change of any nodal temperature in K in each step of Newton's method. Empty if the equations are linear. Close to the
     /// solution, each entry is proportional to the square of the one before, until rounding dominates. The last corrections, which
-    /// only remove rounding errors, are not listed.
+    /// only remove rounding errors, and the steps of abandoned attempts are not listed.
     pub corrections: Vec<f64>,
 }
 
@@ -388,10 +395,30 @@ pub enum ThermalError {
         /// Temperatures given.
         found: usize,
     },
+    /// Transient problems need constant properties.
+    #[error(
+        "the conductivity of region `{0}` depends on the temperature, which transient problems do not support"
+    )]
+    TransientTable(String),
+    /// The solution has a temperature for which a property is not known.
+    #[error(
+        "region `{region}` reaches {temperature} K, but the table of its {property} only covers {} K to {} K",
+        range[0], range[1]
+    )]
+    OutsideTable {
+        /// Name of the property.
+        property: &'static str,
+        /// Name of the region.
+        region: String,
+        /// Temperature in K.
+        temperature: f64,
+        /// Lowest and highest temperature of the table in K.
+        range: [f64; 2],
+    },
     /// Newton's method did not reach the solution.
     #[error("the temperatures still change by {correction} K after {iterations} steps of Newton's method")]
     NoConvergence {
-        /// Steps done.
+        /// Steps of the last attempt.
         iterations: usize,
         /// Largest change of a temperature in the last step in K.
         correction: f64,
@@ -567,7 +594,7 @@ impl<'a> SteadyConduction<'a> {
         let reduced = system.elimination.reduce_matrix(&system.matrix);
         let analysis = system.analyse(&reduced, solver)?;
         let solver_name = analysis.name();
-        let solver = match system.radiators.is_empty() {
+        let solver = match system.is_linear() {
             true => SteadySolver::Linear(analysis.factorize(reduced)?),
             false => SteadySolver::Newton(analysis),
         };
@@ -579,11 +606,11 @@ impl<'a> SteadyConduction<'a> {
         self.solver_name
     }
 
-    /// Solves one load case. With radiation, this takes a few steps of Newton's method, each with a factorization of its own.
+    /// Solves one load case. With radiation or a conductivity that depends on the temperature, this takes a few steps of Newton's method, each with a factorization of its own.
     ///
     /// # Errors
     /// If the names are not those of the model, a value is not valid, two prescribed temperatures contradict each other, or the solution is not accurate. With radiation also
-    /// if a temperature falls below absolute zero, or Newton's method does not converge.
+    /// if a temperature falls below absolute zero. With a table of the conductivity, a solution outside it is an error. Newton's method may not converge if the conductivity changes about tenfold or more within a few kelvin.
     pub fn solve(&self, loads: &ThermalLoads<'_>) -> Result<SteadyTemperature, ThermalError> {
         self.system.check_names(loads)?;
         match &self.solver {
@@ -592,7 +619,7 @@ impl<'a> SteadyConduction<'a> {
                 let case = Case { loads, reference: low.midpoint(high), is_change: false };
                 self.solve_linear(case, factorization.as_ref())
             }
-            SteadySolver::Newton(analysis) => self.system.solve_radiating(loads, analysis.as_ref()),
+            SteadySolver::Newton(analysis) => self.system.solve_nonlinear(loads, analysis.as_ref()),
         }
     }
 
@@ -624,8 +651,8 @@ impl<'a> SteadyConduction<'a> {
     /// of the change: temperatures, ambient temperatures and surroundings in K, fluxes in W/m² and sources in W/m³. Every name of
     /// the model must have a value, which can be zero or negative.
     ///
-    /// `state` is the temperature in K at every node of the mesh that solves `loads`, such as [`SteadyTemperature::values`]. Without radiation the response does not depend on it. With radiation it is the derivative at this
-    /// state, `∫ 4 ε σ T³ N N dA` being the conductance to the surroundings.
+    /// `state` is the temperature in K at every node of the mesh that solves `loads`, such as [`SteadyTemperature::values`]. If the equations are linear, the response does not depend on it. Otherwise it is the derivative at this
+    /// state, with `∫ 4 ε σ T³ N N dA` as the conductance to the surroundings and with the change of the conductivity.
     ///
     /// # Errors
     /// Those of [`solve`](Self::solve), and [`ThermalError::StateSize`] if the state does not fit the mesh.
@@ -660,7 +687,7 @@ impl<'a> System<'a> {
             mesh.find_region(name)?;
         }
         let conductivity = |region: &Region| match model.conductivities.get(region.name()) {
-            Some(conductivity) => Ok(conductivity.tensor()),
+            Some(conductivity) => Ok(conductivity.tensors().clone()),
             None => Err(ThermalError::MissingConductivity(region.name().into())),
         };
         let conductivities = mesh.regions().iter().map(conductivity).collect::<Result<Vec<_>, _>>()?;
@@ -721,22 +748,25 @@ impl<'a> System<'a> {
             prescribed.insert(name.clone(), mesh.named_nodes(name)?);
         }
 
+        let constant = |table: &Table<3, 3>| table.as_constant().unwrap_or_default();
+        let (constant, variable): (Vec<_>, _) =
+            (conductivities.iter().map(constant).collect(), Variable::new(mesh, conductivities));
         let matrix = match mesh.elements() {
             Elements::Tet4(elements) => {
-                assemble::<Tet4, Tri3, 4, 3, 6>(mesh, elements, &TET_1, &conductivities, &films, &interfaces)
+                assemble::<Tet4, Tri3, 4, 3, 6>(mesh, elements, &TET_1, &constant, &films, &interfaces)
             }
-            Elements::Tet10(elements) => assemble::<Tet10, Tri6, 10, 6, 12>(
-                mesh,
-                elements,
-                &TET_4,
-                &conductivities,
-                &films,
-                &interfaces,
-            ),
+            Elements::Tet10(elements) => {
+                assemble::<Tet10, Tri6, 10, 6, 12>(mesh, elements, &TET_4, &constant, &films, &interfaces)
+            }
         };
         let all: Vec<_> = prescribed.values().flatten().copied().collect();
         let elimination = Elimination::new(matrix.size(), &all);
-        Ok(Self { mesh, films, radiators, interfaces, prescribed, matrix, elimination })
+        Ok(Self { mesh, films, radiators, interfaces, prescribed, variable, matrix, elimination })
+    }
+
+    /// Whether one matrix serves all temperatures.
+    fn is_linear(&self) -> bool {
+        self.radiators.is_empty() && self.variable.is_empty()
     }
 
     /// Prepares the solver for `reduced`, the free part of a matrix with the pattern of [`matrix`](Self::matrix).

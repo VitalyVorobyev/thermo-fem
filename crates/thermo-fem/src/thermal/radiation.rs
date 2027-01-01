@@ -1,14 +1,14 @@
-//! Steady conduction with radiation to the surroundings, and its response to small changes of the load.
+//! Steady conduction with radiation to the surroundings or conductivities that depend on the temperature, and its response to small changes of the load.
 //!
-//! The discrete equations `K T = f + ∫ ε σ (T_s⁴ - |T| T³) N dA` are those of the minimum of a convex function, so the solution is
+//! With constant conductivities, the discrete equations `K T = f + ∫ ε σ (T_s⁴ - |T| T³) N dA` are those of the minimum of a convex function, so the solution is
 //! unique (book chapter "Heat conduction"). `|T| T³` continues `T⁴` to negative temperatures, which iterates can have.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::{
-    Case, HeatBalance, Instant, STEFAN_BOLTZMANN, SteadyTemperature, System, TemperatureChange, ThermalError,
-    ThermalLoads, face_array, integrate_surface,
+    Case, Derivative, HeatBalance, Instant, STEFAN_BOLTZMANN, SteadyTemperature, System, TemperatureChange,
+    ThermalError, ThermalLoads, face_array, integrate_surface,
 };
 use crate::assembly::SymmetricMatrix;
 use crate::element::quadrature::TRI_7;
@@ -19,6 +19,14 @@ use crate::mesh::{Elements, Mesh, Surface};
 /// Steps of Newton's method before it gives up. Far above the solution, a step reduces the temperature to about 3/4: from
 /// 10000 K to 4 K, that takes 27 steps, and a few more reach full precision.
 const MAX_ITERATIONS: usize = 60;
+
+/// The same with conductivities that depend on the temperature, without radiation, before they are restored [in stages](System::solve_in_stages) instead. Where the steps work, they need far fewer.
+const MAX_VARIABLE_ITERATIONS: usize = 25;
+
+/// First part of the variation of the conductivities that is restored at once.
+const FIRST_STAGE: f64 = 0.25;
+/// Smallest such part before the iteration gives up.
+const SMALLEST_STAGE: f64 = 1e-3;
 
 /// Relative change after which the next one would be about its square, below the precision of the numbers.
 const CONVERGED_CHANGE: f64 = 1e-8;
@@ -37,6 +45,22 @@ struct Iterate<'l> {
     net: Vec<f64>,
 }
 
+/// Where an iteration starts.
+#[derive(Clone)]
+struct Begin<'l> {
+    case: Case<'l>,
+    temperature: Vec<f64>,
+    /// For a uniform start, a second one that is used if radiation hardly holds the temperature at the first one.
+    warmer: Option<Vec<f64>>,
+}
+
+/// Where it ends, with the last tangent and the largest change of the temperature in every step.
+struct Solved<'l> {
+    iterate: Iterate<'l>,
+    factorization: Box<dyn Factorization>,
+    corrections: Vec<f64>,
+}
+
 /// `A T = f + weight ∫ ε σ (T_s⁴ - |T| T³) N dA`. For a steady problem, `A` is `K` and `weight` is 1. For a stage of a time step, `A` is `C + s K`, and
 /// `s` in s is the weight.
 pub(super) struct Equations<'e, 'l> {
@@ -48,7 +72,7 @@ pub(super) struct Equations<'e, 'l> {
 }
 
 /// `temperature + factor * direction`.
-fn moved(temperature: &[f64], factor: f64, direction: &[f64]) -> Vec<f64> {
+pub(super) fn moved(temperature: &[f64], factor: f64, direction: &[f64]) -> Vec<f64> {
     temperature.iter().zip(direction).map(|(value, step)| value + factor * step).collect()
 }
 
@@ -137,6 +161,9 @@ impl System<'_> {
     /// that receives the heat beside a large cold one is much hotter. At the second one, the surface that emits least would emit
     /// all heat alone, so no part needs to be hotter to get rid of its heat. From there the iteration takes more steps.
     fn starts(&self, case: Case<'_>, highest: f64, heat: &HeatBalance) -> [f64; 2] {
+        if self.radiators.is_empty() {
+            return [0.0; 2];
+        }
         let supplied: f64 = heat.sources.values().chain(heat.fluxes.values()).map(|flow| flow.max(0.0)).sum();
         let emitting = self
             .radiators
@@ -146,8 +173,142 @@ impl System<'_> {
             .map(|emitting| (highest.powi(4) + supplied / emitting).sqrt().sqrt() - case.reference)
     }
 
-    /// Solves a load case with radiation by Newton's method.
-    pub(super) fn solve_radiating(
+    /// Steps of Newton's method from any start before it gives up.
+    fn max_iterations(&self) -> usize {
+        // Radiation alone can need many steps, whatever the conductivity.
+        let is_simple = self.variable.is_empty() || !self.radiators.is_empty();
+        if is_simple { MAX_ITERATIONS } else { MAX_VARIABLE_ITERATIONS }
+    }
+
+    /// Newton's method from a given temperature.
+    fn iterate<'l>(&self, begin: Begin<'l>, analysis: &dyn Analysis) -> Result<Solved<'l>, ThermalError> {
+        let free = self.elimination.free();
+        let Begin { case: given, temperature, mut warmer } = begin;
+        // A uniform start says nothing about the gradients that the exact derivative needs.
+        let mut is_uniform = warmer.is_some();
+        let mut iterate = self.centred(given, temperature)?;
+
+        let zero = vec![0.0; self.mesh.nodes().len()];
+        let mut corrections: Vec<f64> = Vec::new();
+        let mut last_change = 1.0_f64;
+        let max_iterations = self.max_iterations();
+        loop {
+            let Iterate { case, load, temperature, net } = &iterate;
+            let frozen = self.with_conduction(&self.matrix, 1.0, temperature, case.reference);
+            let symmetric = self.tangent(&frozen, 1.0, temperature, case.reference);
+            let tangent = self.elimination.reduce_matrix(&symmetric);
+            let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
+            // An iterative solver finds out only while it solves.
+            let solved = analysis.factorize(tangent).and_then(|factorization| {
+                let direction = factorization.solve_correction(&reduced)?;
+                Ok((factorization, direction))
+            });
+            let (factorization, direction) = match solved {
+                Err(error) if is_hardly_held(&error) && !self.radiators.is_empty() => {
+                    let Some(warmer) = warmer.take() else { return Err(error.into()) };
+                    iterate = self.centred(given, warmer)?;
+                    is_uniform = true;
+                    corrections.clear();
+                    continue;
+                }
+                result => result?,
+            };
+            let is_exact = !self.variable.is_empty() && !is_uniform;
+            is_uniform = false;
+            let start = direction.values;
+            let mut direction = self.elimination.expand(&start, &zero);
+            let mut change = 0.0;
+            if is_exact {
+                let reference = case.reference;
+                let derivative =
+                    Derivative { system: self, symmetric: &symmetric, weight: 1.0, temperature, reference };
+                // The last step must be accurate, whatever the step before it suggested.
+                for last_change in [last_change, 0.0] {
+                    let step = derivative.step(factorization.as_ref(), &start, last_change);
+                    direction = self.elimination.expand(&step, &zero);
+                    change = self.relative_change(*case, Instant::Steady, temperature, &direction)?;
+                    if change > CONVERGED_CHANGE {
+                        break;
+                    }
+                }
+            } else {
+                change = self.relative_change(*case, Instant::Steady, temperature, &direction)?;
+            }
+
+            let equations = self.steady_equations(*case, load);
+            let is_rounding = self.is_rounding(&frozen, load, temperature, net);
+            let is_checked = change > QUADRATIC_CHANGE && !is_rounding;
+            let step = if is_checked && is_exact {
+                let steps = (&start[..], &direction[..]);
+                match self.damped_length(&equations, factorization.as_ref(), temperature, steps)? {
+                    Some(step) => step,
+                    None => {
+                        let correction =
+                            direction.iter().fold(0.0, |largest: f64, step| largest.max(step.abs()));
+                        return Err(ThermalError::NoConvergence {
+                            iterations: corrections.len(),
+                            correction,
+                        });
+                    }
+                }
+            } else if is_checked && !self.radiators.is_empty() {
+                let factor = self.step_length(&equations, temperature, net, &direction)?;
+                direction.iter().map(|step| factor * step).collect()
+            } else {
+                direction
+            };
+            last_change = change;
+            let next = moved(temperature, 1.0, &step);
+            let correction = step.iter().fold(0.0, |largest: f64, step| largest.max(step.abs()));
+            iterate = self.centred(*case, next)?;
+            // Changes also decrease slowly if rounding makes the tangent too stiff. Then the solution is still far away, which the residual shows.
+            let stagnates = corrections.last().is_some_and(|&last| correction >= 0.5 * last);
+            corrections.push(correction);
+            if change <= CONVERGED_CHANGE || is_rounding && stagnates {
+                return Ok(Solved { iterate, factorization, corrections });
+            }
+            if corrections.len() == max_iterations {
+                return Err(ThermalError::NoConvergence { iterations: max_iterations, correction });
+            }
+        }
+    }
+
+    /// Solves with conductivities that vary little first, and then restores their variation in stages, each of which starts at the solution of the one before. This also works where they change by orders of
+    /// magnitude within a few kelvin, and a start far from the solution is of no use (book chapter "Heat conduction").
+    fn solve_in_stages<'l>(
+        &self,
+        begin: Begin<'l>,
+        analysis: &dyn Analysis,
+    ) -> Result<Solved<'l>, ThermalError> {
+        let mut solved = self.with_variation(0.0).iterate(begin, analysis)?;
+        let mut corrections = std::mem::take(&mut solved.corrections);
+        let (mut variation, mut stage) = (0.0, FIRST_STAGE);
+        loop {
+            let next = f64::min(variation + stage, 1.0);
+            let Iterate { case, temperature, .. } = &solved.iterate;
+            let begin = Begin { case: *case, temperature: temperature.clone(), warmer: None };
+            let result = if next < 1.0 {
+                self.with_variation(next).iterate(begin, analysis)
+            } else {
+                self.iterate(begin, analysis)
+            };
+            match result {
+                Ok(mut found) => {
+                    corrections.append(&mut found.corrections);
+                    solved = found;
+                    if next == 1.0 {
+                        return Ok(Solved { corrections, ..solved });
+                    }
+                    (variation, stage) = (next, 2.0 * stage);
+                }
+                Err(ThermalError::NoConvergence { .. }) if stage > SMALLEST_STAGE => stage *= 0.25,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Solves a load case with radiation or conductivities that depend on the temperature by Newton's method.
+    pub(super) fn solve_nonlinear(
         &self,
         loads: &ThermalLoads<'_>,
         analysis: &dyn Analysis,
@@ -159,76 +320,54 @@ impl System<'_> {
         let [start, high_start] = self.starts(given, high, &heat).map(|start| {
             self.elimination.expand(&vec![start; free.len()], &vec![0.0; self.mesh.nodes().len()])
         });
-        let mut iterate = self.centred(given, start)?;
-        let mut is_second_attempt = false;
-
-        let zero = vec![0.0; self.mesh.nodes().len()];
-        let mut corrections: Vec<f64> = Vec::new();
-        let factorization = loop {
-            let Iterate { case, load, temperature, net } = &iterate;
-            let tangent = self.tangent(&self.matrix, 1.0, temperature, case.reference);
-            let tangent = self.elimination.reduce_matrix(&tangent);
-            let reduced: Vec<_> = free.iter().map(|&i| net[i]).collect();
-            // An iterative solver finds out only while it solves.
-            let solved = analysis.factorize(tangent).and_then(|factorization| {
-                let direction = factorization.solve_correction(&reduced)?;
-                Ok((factorization, direction))
-            });
-            let (factorization, direction) = match solved {
-                Err(error) if is_hardly_held(&error) && !is_second_attempt => {
-                    is_second_attempt = true;
-                    iterate = self.centred(given, high_start.clone())?;
-                    corrections.clear();
-                    continue;
-                }
-                result => result?,
-            };
-            let direction = self.elimination.expand(&direction.values, &zero);
-            let change = self.relative_change(*case, Instant::Steady, temperature, &direction)?;
-
-            let equations = self.steady_equations(*case, load);
-            let is_rounding = self.is_rounding(&equations, temperature, net);
-            let factor = if change > QUADRATIC_CHANGE && !is_rounding {
-                self.step_length(&equations, temperature, net, &direction)?
-            } else {
-                1.0
-            };
-            let next = moved(temperature, factor, &direction);
-            let correction =
-                direction.iter().fold(0.0, |largest: f64, step| largest.max((factor * step).abs()));
-            iterate = self.centred(*case, next)?;
-            // Changes also decrease slowly if rounding makes the tangent too stiff. Then the solution is still far away, which the residual shows.
-            let stagnates = corrections.last().is_some_and(|&last| correction >= 0.5 * last);
-            corrections.push(correction);
-            if change <= CONVERGED_CHANGE || is_rounding && stagnates {
-                break factorization;
+        let begin = Begin { case: given, temperature: start, warmer: Some(high_start) };
+        let solved = match self.iterate(begin.clone(), analysis) {
+            Err(ThermalError::NoConvergence { .. }) if !self.variable.is_empty() => {
+                self.solve_in_stages(begin, analysis)?
             }
-            if corrections.len() == MAX_ITERATIONS {
-                return Err(ThermalError::NoConvergence { iterations: MAX_ITERATIONS, correction });
-            }
+            result => result?,
         };
+        let Solved { iterate, factorization, corrections } = solved;
 
         // The last step was relative to the iterate before it. If this was far away, rounding errors remain that one more correction
         // removes. The last tangent is accurate enough for it. If it cannot be calculated or is not small, it consists of rounding errors itself. The result is checked either way.
         let Iterate { case, load, mut temperature, net } = iterate;
         let rest: Vec<_> = free.iter().map(|&i| net[i]).collect();
+        // Only a complete solution checks whether rounding could change it. With radiation, the residual decides.
+        if self.radiators.is_empty() {
+            // Relative to the given temperatures. From the middle of the solution, a weakly held uniform change would be invisible.
+            let shift = case.reference - given.reference;
+            let solution: Vec<_> = free.iter().map(|&node| temperature[node] + shift).collect();
+            factorization.solve(&factorization.matrix().multiply(&solution))?;
+        }
         if let Ok(correction) = factorization.solve_correction(&rest) {
-            let size = correction.values.iter().fold(0.0, |largest: f64, step| largest.max(step.abs()));
+            let mut correction = correction.values;
+            if !self.variable.is_empty() {
+                let frozen = self.with_conduction(&self.matrix, 1.0, &temperature, case.reference);
+                let symmetric = self.tangent(&frozen, 1.0, &temperature, case.reference);
+                let (temperature, reference) = (&temperature[..], case.reference);
+                let derivative =
+                    Derivative { system: self, symmetric: &symmetric, weight: 1.0, temperature, reference };
+                correction = derivative.step(factorization.as_ref(), &correction, 0.0);
+            }
+            let size = correction.iter().fold(0.0, |largest: f64, step| largest.max(step.abs()));
             if corrections.last().is_some_and(|&last| size <= last) {
-                free.iter().zip(&correction.values).for_each(|(&node, change)| temperature[node] += change);
+                free.iter().zip(&correction).for_each(|(&node, change)| temperature[node] += change);
             }
         }
 
         let (_, mut heat) = self.load(case, Instant::Steady)?;
         let (_, owners) = self.prescribed_values(case, Instant::Steady)?;
         let net = self.net(&self.steady_equations(case, &load), &temperature)?;
+        let frozen = self.with_conduction(&self.matrix, 1.0, &temperature, case.reference);
         let given_load = load.clone();
         let mut total = load;
         self.add_radiation(case, Instant::Steady, &temperature, &mut total, &mut heat.radiation)?;
-        heat.add_prescribed(&owners, &self.elimination.reactions(&self.matrix, &total, &temperature));
+        heat.add_prescribed(&owners, &self.elimination.reactions(&frozen, &total, &temperature));
         self.add_exchange(case, Instant::Steady, &temperature, &mut heat)?;
         temperature.iter_mut().for_each(|value| *value += case.reference);
         self.check_result(&temperature, 0.0, &heat)?;
+        self.check_tables(&temperature, 0.0)?;
         let largest = |values: &[f64]| free.iter().fold(0.0, |max: f64, &node| max.max(values[node].abs()));
         let backward_error = match largest(&net) {
             0.0 => 0.0,
@@ -244,12 +383,7 @@ impl System<'_> {
 
     /// Whether what the equations lack at the nodes is no more than rounding errors can cause: a sum of `n` products has an error of up to about `n ε` times the
     /// sum of their absolute values. Then the size of a step says nothing about the distance from the solution.
-    fn is_rounding(
-        &self,
-        Equations { matrix, load, .. }: &Equations<'_, '_>,
-        temperature: &[f64],
-        net: &[f64],
-    ) -> bool {
+    fn is_rounding(&self, matrix: &SymmetricMatrix, load: &[f64], temperature: &[f64], net: &[f64]) -> bool {
         self.elimination.free().iter().all(|&node| {
             let (count, size) =
                 matrix.row(node).fold((1.0, load[node].abs()), |(count, size), (column, value)| {
@@ -340,7 +474,7 @@ impl System<'_> {
             };
             let direction = self.elimination.expand(&direction.values, &zero);
             let change = self.relative_change(stage.case, stage.time, temperature, &direction)?;
-            let is_rounding = self.is_rounding(stage, temperature, &net);
+            let is_rounding = self.is_rounding(stage.matrix, &stage.load, temperature, &net);
             let ratio = last.map(|last| change / last);
             if !is_new && !is_rounding && ratio.is_some_and(|ratio| ratio > SLOW_RATIO) {
                 last = None;
@@ -417,10 +551,15 @@ impl System<'_> {
 
     /// What the equations lack at every node, which is zero at the free ones for the solution: `f - A T` plus radiation. For a steady
     /// problem, this is the net heat in W into the node.
-    fn net(&self, equations: &Equations<'_, '_>, temperature: &[f64]) -> Result<Vec<f64>, ThermalError> {
+    pub(super) fn net(
+        &self,
+        equations: &Equations<'_, '_>,
+        temperature: &[f64],
+    ) -> Result<Vec<f64>, ThermalError> {
         let Equations { case, time, matrix, load, weight } = equations;
         let mut net = vec![0.0; load.len()];
         self.add_radiation(*case, *time, temperature, &mut net, &mut BTreeMap::new())?;
+        let matrix = self.with_conduction(matrix, *weight, temperature, case.reference);
         for ((net, load), conducted) in net.iter_mut().zip(load.iter()).zip(matrix.multiply(temperature)) {
             *net = load - conducted + weight * *net;
         }
@@ -451,7 +590,7 @@ impl System<'_> {
     }
 
     /// Largest change by a full step relative to the temperature, or to that of the surroundings if this is higher, over
-    /// all points of radiating surfaces. Without radiation there, one step solves the equations.
+    /// all points of radiating surfaces, and largest relative change of a conductivity. Where there is neither, one step solves the equations.
     fn relative_change(
         &self,
         case: Case<'_>,
@@ -459,7 +598,7 @@ impl System<'_> {
         temperature: &[f64],
         direction: &[f64],
     ) -> Result<f64, ThermalError> {
-        let mut largest = 0.0_f64;
+        let mut largest = self.conductivity_change(temperature, direction, case.reference);
         for (name, value) in &case.loads.surroundings {
             integrate_surface(self.mesh, self.radiators[name].0, |point| {
                 let at = point.position;
@@ -497,11 +636,31 @@ impl System<'_> {
                 Ok(())
             })?;
         }
-        let tangent = self.tangent(&self.matrix, 1.0, state, 0.0);
-        let reduced = self.elimination.reduce_load(&tangent, &load, &values);
+        self.check_tables(state, 0.0)?;
+        let frozen = self.with_conduction(&self.matrix, 1.0, state, 0.0);
+        let tangent = self.tangent(&frozen, 1.0, state, 0.0);
         let factorization = analysis.factorize(self.elimination.reduce_matrix(&tangent))?;
-        let solution = factorization.solve(&reduced)?;
-        let response = self.elimination.expand(&solution.values, &values);
+        let (response, backward_error) = if self.variable.is_empty() {
+            let reduced = self.elimination.reduce_load(&tangent, &load, &values);
+            let solution = factorization.solve(&reduced)?;
+            (self.elimination.expand(&solution.values, &values), solution.backward_error)
+        } else {
+            let derivative = Derivative {
+                system: self,
+                symmetric: &tangent,
+                weight: 1.0,
+                temperature: state,
+                reference: 0.0,
+            };
+            let free = self.elimination.free();
+            let held = derivative.apply(&values);
+            let reduced: Vec<_> = free.iter().zip(held).map(|(&node, held)| load[node] - held).collect();
+            let (solution, backward_error) = derivative.solve(factorization.as_ref(), &reduced)?;
+            let response = self.elimination.expand(&solution, &values);
+            // With the change of the conductivity as a load, the symmetric matrix gives the heat flows.
+            load.iter_mut().zip(derivative.rest(&response)).for_each(|(load, rest)| *load -= rest);
+            (response, backward_error)
+        };
 
         for (name, value) in &change.surroundings {
             let (surface, emissivity) = self.radiators[name];
@@ -521,7 +680,6 @@ impl System<'_> {
         }
         heat.add_prescribed(&owners, &self.elimination.reactions(&tangent, &load, &response));
         self.add_exchange(case, Instant::Steady, &response, &mut heat)?;
-        let backward_error = solution.backward_error;
         Ok(TemperatureChange { values: response, heat, backward_error })
     }
 }

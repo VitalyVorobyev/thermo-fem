@@ -53,9 +53,9 @@ fn a_problem_file_is_read_with_its_units() {
     let problem = parse_problem(VALID).expect("valid");
     assert_eq!(problem.mesh.to_str(), Some("part.msh"));
     assert_eq!(problem.unused, ["joint"]);
-    assert_eq!(problem.model.conductivities["cover"].tensor()[1], [0.0, 167.0, 0.0]);
+    assert_eq!(problem.model.conductivities["cover"].tensor(300.0).expect("constant")[1], [0.0, 167.0, 0.0]);
     // k = Σ kₘ aₘ aₘᵀ with the axes a₁ = (0.8, 0.6, 0) and a₂ = (-0.6, 0.8, 0): a transposed matrix would give -7.2.
-    let board = problem.model.conductivities["board"].tensor();
+    let board = problem.model.conductivities["board"].tensor(300.0).expect("constant");
     let expected = [[14.6, 7.2, 0.0], [7.2, 10.4, 0.0], [0.0, 0.0, 0.4]];
     for (found, expected) in board.iter().flatten().zip(expected.iter().flatten()) {
         assert!((found - expected).abs() < 1e-12, "{board:?}");
@@ -334,7 +334,7 @@ fn joints_have_a_conductance() {
 
     // The name is one of a surface of the mesh, not of a node set.
     let mut problem = with("tip = 5000.0", "").expect("valid");
-    problem.model.conductivities = [("body".into(), problem.model.conductivities["housing"])].into();
+    problem.model.conductivities = [("body".into(), problem.model.conductivities["housing"].clone())].into();
     let message = problem.prepare_mesh(mesh("tip")).expect_err("a node set").to_string();
     assert!(message.contains("no surface `"), "{message}");
 }
@@ -412,11 +412,12 @@ fn joints_do_not_cut_a_region() {
         .replace("unused = [\"joint\"]", "")
         .replace("[convection]", "[conductance]\njoint = 5.0\n\n[convection]");
     let mut problem = parse_problem(&text).expect("valid");
-    let metal = problem.model.conductivities["housing"];
+    let metal = problem.model.conductivities["housing"].clone();
     problem.model.film_coefficients.clear();
     problem.cases.clear();
     for regions in [vec![("body", vec![0, 1])], vec![("lower", vec![0]), ("upper", vec![1])]] {
-        problem.model.conductivities = regions.iter().map(|(name, _)| ((*name).into(), metal)).collect();
+        problem.model.conductivities =
+            regions.iter().map(|(name, _)| ((*name).into(), metal.clone())).collect();
         let is_cut = regions.len() == 1;
         let mesh = Mesh::new(MeshData {
             nodes: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0; 3]],

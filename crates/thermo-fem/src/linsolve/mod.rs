@@ -9,6 +9,7 @@ mod automatic;
 mod cholesky;
 mod conjugate_gradients;
 mod dissection;
+pub(crate) mod gmres;
 mod multigrid;
 
 pub use automatic::Automatic;

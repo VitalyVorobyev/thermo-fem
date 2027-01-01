@@ -36,13 +36,13 @@ Two parts that touch or overlap without any common node positions are *not* dete
 
 ## Steady heat conduction
 
-- Isotropic or orthotropic conductivity per region, orthotropic with any orientation of the material axes.
+- Isotropic or orthotropic conductivity per region, orthotropic with any orientation of the material axes. From Rust, it can [depend on temperature](heat-conduction.md#conductivity-that-depends-on-temperature) in steady problems, as a table that must cover all temperatures of the region.
 - Prescribed temperature on surfaces and node sets, heat flux, convection and [radiation to the surroundings](#radiation) on surfaces, heat sources in regions. Values may depend on position.
-- Any number of load cases that differ in their values share one factorization of the matrix, if it is solved directly. With radiation, every case has its own iteration.
+- Any number of load cases that differ in their values share one factorization of the matrix, if it is solved directly. With radiation or a conductivity that depends on temperature, every case has its own iteration.
 - Every result reports the net heat flow of each surface with a condition and each region with a source. The sum is zero up to rounding, which confirms
   the solution of the equations but not the mesh or the input. Between adjacent surfaces with prescribed temperature, the division is approximate.
 
-The system is solved directly with sparse Cholesky factorization, or with conjugate gradients if the factor would need more than 2 GB, which is the case for compact models from about 300 000 nodes ([comparison](linear-solvers.md#conjugate-gradients)). Conductivity does not depend on temperature. Parts that share faces are perfectly bonded, unless the surface between them has a [conductance](#joints).
+The system is solved directly with sparse Cholesky factorization, or with conjugate gradients if the factor would need more than 2 GB, which is the case for compact models from about 300 000 nodes ([comparison](linear-solvers.md#conjugate-gradients)). Parts that share faces are perfectly bonded, unless the surface between them has a [conductance](#joints).
 Parts that share only an edge or a node should be separated by a gap: heat crossing such a contact depends on the mesh and is not reported. A part that touches a [joint](#joints) only along the edge of the joint is separated from both sides.
 A hot and a cold surface cannot share an edge. A part without a prescribed temperature, convection, radiation or a joint to a part that has them is reported by the name of its region before anything is solved. It is
 used from Rust or with a [problem file](usage.md) and the program `thermo-fem`. Values that depend on position are available only from Rust.

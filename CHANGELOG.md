@@ -8,11 +8,13 @@ All three packages share one version. In 0.x releases, the interface and the fil
 
 - `Automatic` also solves elastic problems: directly if the factor needs less than 2 GB, or 8 GB with nearly incompressible regions, and otherwise with multigrid.
 - `Elastostatics::solver_name`.
+- Conductivity can depend on temperature in steady problems: `Conductivity::table`.
 
 ### Changed
 
 - The program no longer solves every deformation directly. Large models take the automatic choice, which needs far less memory. It is slower for large plates of flat cells; `--solver direct` gives the previous behaviour.
 - `--solver` applies to temperature and deformation.
+- `Conductivity::tensor` needs a temperature and returns nothing outside a table. `Conductivity` is no longer `Copy`.
 - `Multigrid` takes up to 10 000 iterations by default instead of 1000, which was too few for plates of very flat cells.
 
 ## 0.1.0 (2027-01-01)

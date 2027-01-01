@@ -37,9 +37,9 @@ fn diagonal([a, b, c]: [f64; 3]) -> Matrix {
 #[test]
 fn conductivity_in_the_global_axes() {
     let isotropic = Conductivity::isotropic(167.0).expect("valid");
-    assert_eq!(isotropic.tensor(), diagonal([167.0; 3]));
+    assert_eq!(isotropic.tensor(300.0).expect("constant"), diagonal([167.0; 3]));
     let orthotropic = Conductivity::orthotropic(VALUES, &Orientation::GLOBAL).expect("valid");
-    assert_close(orthotropic.tensor(), diagonal(VALUES));
+    assert_close(orthotropic.tensor(300.0).expect("constant"), diagonal(VALUES));
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn conductivity_in_rotated_axes() {
     let r = rotation();
     let orientation = Orientation::from_matrix(r).expect("a rotation");
     assert_close(orientation.matrix(), r);
-    let k = Conductivity::orthotropic(VALUES, &orientation).expect("valid").tensor();
+    let k = Conductivity::orthotropic(VALUES, &orientation).expect("valid").tensor(300.0).expect("constant");
     assert_close(k, rotated());
     let transposed: Matrix = std::array::from_fn(|i| std::array::from_fn(|j| k[j][i]));
     assert_eq!(k, transposed, "symmetric without round-off");
@@ -62,7 +62,7 @@ fn conductivity_in_rotated_axes() {
 
     // Equal conductivities make the orientation irrelevant.
     let equal = Conductivity::orthotropic([7.0; 3], &orientation).expect("valid");
-    assert_close(equal.tensor(), diagonal([7.0; 3]));
+    assert_close(equal.tensor(300.0).expect("constant"), diagonal([7.0; 3]));
 }
 
 #[test]

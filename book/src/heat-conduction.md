@@ -55,6 +55,42 @@ Bolted joints are much worse than this ideal, because bolts press only locally. 
 6000 W/(m² K) bare and 1160 W/(m² K) with a 0.2 mm silicone layer {{#cite yeh2001experimental}}. Large plates with bolts at the edge can be
 far lower away from the bolts. Vary the value over its plausible range before trusting a result.
 
+## Conductivity that depends on temperature
+
+The conductivity of a region can be a table over temperature, linear in between. Then $\mathbf K(\mathbf T)\, \mathbf T = \mathbf f$ is nonlinear. The derivative
+
+$$ J_{ij} = K_{ij}(\mathbf T) + \int_\Omega \nabla N_i \cdot \mathbf k'(T)\, \nabla T \, N_j \,dV $$
+
+is not symmetric, so the [solvers](linear-solvers.md) for symmetric matrices cannot factorize it. Repeated solutions with $\mathbf K(\mathbf T)$ alone approach the solution, but each one only
+reduces the error by about the relative change of the conductivity across the model. The library uses Newton's method with the exact derivative instead. Each step is calculated with the method of generalized minimal residuals (GMRES)
+{{#cite saad1986gmres}}, which needs no symmetry, with the factorization of $\mathbf K(\mathbf T)$ as its preconditioner. Radiation enters the factorized matrix, because its derivative is symmetric.
+
+A full step can be too long if the conductivity varies strongly. With the preconditioner $\mathbf M$ and the part $\alpha$ of the step $\mathbf d$, the residual $\mathbf r$ must fulfil
+
+$$ \lVert \mathbf M^{-1} \mathbf r(\mathbf T + \alpha \mathbf d) \rVert \le (1 - 10^{-4} \alpha) \lVert \mathbf M^{-1} \mathbf r(\mathbf T) \rVert , $$
+
+otherwise $\alpha$ is halved. Where the conductivity is smooth, a sufficiently short step always passes {{#cite eisenstat1994globally}}. Two measures reduce the number of short steps:
+
+- For one material without sources, $\Theta = \int k \,dT$ satisfies a linear equation (Kirchhoff's transformation). So the step is taken along $\Theta$ at every node, with $\Delta\Theta = \alpha\, k(T)\, d$. At a joint of several materials, $k$ is the sum of theirs,
+  and in an orthotropic one the sum of the three conductivities. For short steps, this is the same as $\Delta T = \alpha\, d$.
+- If less than a tenth of a step passes, the calculation starts again with tables whose variation is reduced: each conductivity is multiplied by $(\bar k / k)^{1 - p}$, where $\bar k$ is a mean value of the table. From the solution for $p = 0$, $p$ rises to 1 in stages, and
+  every stage starts at the solution of the one before.
+
+In test slabs, tables similar to those of copper and sapphire at low temperature, and changes by a factor of 3 within 10 K, always led to a solution, mostly within 10 steps and at most in about 25. With a factor of 10 within 10 K, about one case in seven failed on coarse meshes, and with 100 more.
+Such a failure is reported as an error. The reason is the discrete equations: where an element spans more than about $2k/k'$ in temperature, warming one of its corners can reduce the heat that flows away from it. A table with a less abrupt change helps, and for moderate factors a finer mesh.
+
+**A solution on a coarse mesh can still be far from the truth, and nothing reports this.** In a slab from 280 K to 400 K with 6 linear elements across, each spans 20 K. If the conductivity falls 10-fold between 300 K and 310 K, the heat flow is about 10 % too small, and with a 100-fold fall it is only about a quarter of the
+correct one. So the elements must resolve the temperature range of a steep change: repeat the calculation with a finer mesh.
+
+**What is known about the solution.** If $k$ is bounded and changes at a bounded rate, the continuous problem has exactly one solution {{#cite hlavacek1994galerkin}}. For smooth $k$ and fine enough meshes, so has the
+discrete one, with the same orders of convergence as for constant conductivity, and the quadrature rules of the [constant case](elements.md#quadrature) suffice {{#cite abdulle2012priori}}. On coarse meshes, several discrete solutions
+can exist {{#cite andre1996uniqueness}}. For tables, whose slope jumps, these results on the discrete solution do not hold as they stand. In our tests with a fine enough mesh, the error still falls with the expected order.
+
+The table must cover every temperature in the region. While the iteration is on its way, it may leave the table, and the value at its end is used. If the solution is outside, this is an error: a conductivity that is
+continued without notice would look like a result.
+
+The [linear response](#linear-response) uses the same exact derivative.
+
 ## Radiation to the surroundings
 
 A small convex surface at $T$ in large surroundings at $T_\infty$ loses the net flux $\varepsilon\sigma(T^4 - T_\infty^4)$

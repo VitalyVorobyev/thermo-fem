@@ -358,7 +358,7 @@ fn tolerance_holds_for_the_node_with_the_largest_error() {
     let mesh = Mesh::new(divide(whole, ["cold", "warm"], "joint", corner)).expect("valid mesh");
     let conductivity = Conductivity::isotropic(1e-9).expect("positive");
     let model = ConductionModel {
-        conductivities: ["cold", "warm"].map(|name| (name.to_owned(), conductivity)).into(),
+        conductivities: ["cold", "warm"].map(|name| (name.to_owned(), conductivity.clone())).into(),
         ..Default::default()
     };
     let capacities = ["cold", "warm"].map(|name| (name.to_owned(), CAPACITY)).into();
