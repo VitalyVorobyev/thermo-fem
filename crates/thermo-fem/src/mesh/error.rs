@@ -218,6 +218,25 @@ pub enum MeshError {
         /// Node tag.
         node: u64,
     },
+    /// Parts of the surfaces are farther apart than usual for the smaller elements, but not for the larger ones.
+    #[error(
+        "tie `{tie}`: where the surfaces are {:.1e} to {:.1e} m apart, it is not clear whether this is a gap or whether large elements follow a curve; set `max_gap`, beyond which the surfaces are not tied",
+        .gaps[0], .gaps[1]
+    )]
+    TieUnclear {
+        /// Name of the tie.
+        tie: String,
+        /// Smallest and largest distance in m of these parts.
+        gaps: [f64; 2],
+    },
+    /// The largest gap of a tie is not a length.
+    #[error("tie `{tie}`: `max_gap` must be positive and finite, not {gap}")]
+    TieMaxGap {
+        /// Name of the tie.
+        tie: String,
+        /// Value given in m.
+        gap: f64,
+    },
     /// Two surfaces that are tied share a node, so they are already connected there.
     #[error("tie `{tie}`: both surfaces contain node {node}; only parts with nodes of their own can be tied")]
     TieSharesNodes {
@@ -228,7 +247,7 @@ pub enum MeshError {
     },
     /// No faces of the two surfaces lie opposite each other.
     #[error(
-        "tie `{tie}`: no part of surface `{}` lies opposite surface `{}` within a tenth of the size of the smaller elements, or what the curvature of the surfaces explains",
+        "tie `{tie}`: no part of surface `{}` lies opposite surface `{}` and close enough, which means within `max_gap` or a tenth of the size of the elements",
         .surfaces[0], .surfaces[1]
     )]
     TieDoesNotTouch {

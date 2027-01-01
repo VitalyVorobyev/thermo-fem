@@ -307,7 +307,12 @@ pub fn shells(degree: Degree, radii: [f64; 3], height: f64, cells: [[usize; 3]; 
 
 /// Tie with the given name, dependent and independent surface.
 pub fn tie(name: &str, dependent: &str, independent: &str) -> TiedSurfaces {
-    TiedSurfaces { name: name.into(), dependent: dependent.into(), independent: independent.into() }
+    TiedSurfaces {
+        name: name.into(),
+        dependent: dependent.into(),
+        independent: independent.into(),
+        max_gap: None,
+    }
 }
 
 /// `(∫ |∇T_h - g|² dV)^½` over the mesh, for the field `T_h` with the given `values` at the nodes and the exact gradient `g`, a function of the index

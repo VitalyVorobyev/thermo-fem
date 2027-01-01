@@ -204,7 +204,7 @@ impl Mesh {
     }
 
     /// Like [`new`](Self::new), and ties pairs of surfaces whose triangles do not match, for parts that were meshed one by one. Each part of the dependent surface follows the face of the other
-    /// one that lies opposite, so a surface can be larger than the other. Faces belong to the tie if they are closer than a tenth of the longest edge of both and their normals point at each other. Others are left out without an error, so check [`Tie::covered_area`].
+    /// one that lies opposite, so a surface can be larger than the other. Faces belong to the tie if they are close, see [`TiedSurfaces::max_gap`], and their normals point at each other. Others are left out without an error, so check [`Tie::covered_area`].
     ///
     /// Nodes of both surfaces may coincide, but must not be shared. If the surfaces do not fit exactly, as with curved ones, the nodes of the dependent
     /// surface move so that gaps and overlaps vanish on average, as they have to for a rotation of the whole body to fit.

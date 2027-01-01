@@ -40,7 +40,12 @@ The integrands have kinks along the edges of both meshes. Ignoring this fails fo
 common part of both triangles is divided into triangles, and a rule of degree 5 is used on each. Both sides use the same points. On curved faces, the points are found on the real faces. Edges that are curved within
 the surface, as at the rim of a disc, are replaced by up to ten chords each. For a uniform flux between two rings with four and six elements per quarter, single chords would cause an error of 1.4 % of the temperature range. With up to ten it is 0.03 %, and falls quickly with the element size.
 
-Two faces belong together if they are closer than a tenth of the edges of the smaller one and the angle between their normals is above 120°. Where faces opposite are tilted against a larger one, touch it somewhere, and are connected with each other, they follow a curve. Then the distance may be larger by what the angle explains, up to a tenth of the edges of the larger face. So fine faces stay tied to a coarse polygon, but a real gap above a large flat face stays open. Farther faces are left out without an error, because a surface may leave the other one. So compare the covered area that the library reports with the expected one. A face that lies opposite several layers is an error.
+Two faces belong together if they are closer than a tenth of the edges of the smaller one and the angle between their normals is above 120°. Farther ones are left out, because a surface may leave the other one. So compare the covered area that the library reports with the expected one. Leave chamfers out of a tied surface: next to the contact they are still close enough, and would be pulled flat.
+
+If elements of very different size meet at a curve, small faces can lie farther from a large one than that, up to a tenth of its edges. This cannot be told from a real gap: a small pad above the middle of a long chord looks like a shelf above a flat plate. Therefore it is an error that gives the distances, and `max_gap` has to decide. Faces up to this distance then belong together, and
+those beyond stay open. A chord of length $L$ lies up to $L^2 / (8R)$ away from a curve with the radius $R$.
+
+A face that lies opposite several layers is an error.
 
 ## Edges of the tie
 

@@ -66,6 +66,27 @@ trait Exact: Sync {
     }
 }
 
+/// Ties surfaces of which the user knows that gaps up to `max_gap` stand for one curved surface. Without this information, the library must either find the same faces or ask, but never leave some out.
+#[track_caller]
+fn tied_within(data: MeshData, ties: &TiedSurfaces, max_gap: f64) -> Mesh {
+    let ties = [TiedSurfaces { max_gap: Some(max_gap), ..ties.clone() }];
+    let mesh = Mesh::with_ties(data.clone(), &ties).unwrap_or_else(|error| panic!("{ties:?}: {error}"));
+    let unknown = [TiedSurfaces { max_gap: None, ..ties[0].clone() }];
+    match Mesh::with_ties(data, &unknown) {
+        Ok(found) => assert_eq!(found.ties()[0].covered_area(), mesh.ties()[0].covered_area()),
+        Err(MeshError::TieUnclear { gaps: [low, high], .. }) => {
+            assert!(0.0 < low && low <= high && high <= max_gap, "{low}, {high}");
+        }
+        Err(error) => panic!("{error}"),
+    }
+    mesh
+}
+
+/// Distance between a chord and its arc.
+fn sagitta(radius: f64, chord: f64) -> f64 {
+    radius - (radius * radius - 0.25 * chord * chord).sqrt()
+}
+
 /// Index of the region to which a surface belongs, see [`validation::ties`].
 fn part_of(mesh: &Mesh, surface: &str) -> usize {
     let is_part = |name: &str| surface.strip_prefix(name).is_some_and(|rest| rest.starts_with('_'));
@@ -1366,7 +1387,8 @@ fn check_rings(degree: Degree, cells: [[usize; 3]; 2], levels: &[usize]) {
         for &level in levels {
             let cells = cells.map(|cells| cells.map(|n| n * level));
             let data = shells(degree, Rings::RADII, Rings::HEIGHT, cells);
-            let mesh = tied(data, std::slice::from_ref(&ties));
+            // The coarsest chords of about 30° have 3.3 mm.
+            let mesh = tied_within(data, &ties, 0.004);
             let conductivities =
                 named([("inside", 0), ("outside", 1)].map(|(name, part)| (name, Rings.material(part))));
             let [inner, outer] = [0, 1].map(|part| move |x: Vector| Rings.temperature(part, x));
@@ -2189,9 +2211,7 @@ fn surfaces_curved_in_two_directions_are_covered_once() {
                 [x, y, z + 0.5 * (dx * dx + dy * dy) / radius]
             });
             for ties in both_ways("lower_z1", "upper_z0") {
-                let mesh = Mesh::with_ties(bent.clone(), std::slice::from_ref(&ties));
-                let mesh =
-                    mesh.unwrap_or_else(|error| panic!("{radius}, {coarse}:{fine}, {ties:?}: {error}"));
+                let mesh = tied_within(bent.clone(), &ties, 1e-3);
                 // Area of the paraboloid, by the midpoint rule with 200 x 200 cells of 0.1 mm.
                 let cell = 1e-4;
                 let slope = |i: usize| ((i as f64 + 0.5) * cell - 0.01) / radius;
@@ -2236,6 +2256,16 @@ fn large_flat_faces_do_not_close_a_real_gap() {
                         "{degree:?}, {cells} cells, chamfers {of_base}, {of_foot}, {of_shelf}, {} depends",
                         ties.dependent
                     );
+                    match Mesh::with_ties(data.clone(), std::slice::from_ref(&ties)) {
+                        // The shelf, or chamfers.
+                        Err(MeshError::TieUnclear { gaps: [_, high], .. }) => assert!(high < 0.004),
+                        Ok(mesh) => {
+                            let covered = mesh.ties()[0].covered_area() / 0.0008;
+                            assert!((covered - 1.0).abs() < 1e-9, "{case}: {covered}");
+                        }
+                        Err(error) => assert_eq!(error, MeshError::TieTooCoarse("joint".into()), "{case}"),
+                    }
+                    let ties = TiedSurfaces { max_gap: Some(1e-6), ..ties };
                     let mesh = match Mesh::with_ties(data.clone(), std::slice::from_ref(&ties)) {
                         Ok(mesh) => mesh,
                         Err(error) => {
@@ -2248,6 +2278,8 @@ fn large_flat_faces_do_not_close_a_real_gap() {
                     let covered = tie.covered_area() / 0.0008;
                     println!("{case}: covered {covered:.4}, gap {:.1e} m", tie.largest_gap());
                     assert!((covered - 1.0).abs() < 1e-9 && tie.largest_gap() < 1e-15, "{case}: {covered}");
+                    let moved = mesh.nodes().iter().zip(&data.nodes).map(|(&a, &b)| length(difference(a, b)));
+                    assert!(moved.fold(0.0, f64::max) < 1e-15, "{case}");
                 }
             }
         }
@@ -2281,12 +2313,63 @@ fn a_tiny_pin_is_a_contact() {
     }
 }
 
+/// Pads that lie on a polygon of 6 chords instead of a round shaft. Some touch no chord, and look to the library like a shelf above a flat face.
+#[test]
+fn pads_on_a_coarse_shaft_are_not_left_out() {
+    const RADII: [f64; 3] = [0.01, 0.02, 0.025];
+    for degree in DEGREES {
+        let sector = |name: &str, radii: [f64; 2], angles: [f64; 2], cells: [usize; 3]| {
+            let low = [radii[0], angles[0].to_radians(), 0.0];
+            let data = cuboid(Degree::Linear, name, low, [radii[1], angles[1].to_radians(), 0.02], cells);
+            let data = moved(data, |[r, angle, z]| [r * angle.cos(), r * angle.sin(), z]);
+            if degree == Degree::Linear { data } else { straight_quadratic(data) }
+        };
+        let mut parts = vec![sector("shaft", [RADII[0], RADII[1]], [0.0, 120.0], [2, 6, 3])];
+        let names: Vec<_> = (0..8).map(|i| format!("pad{i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            let start = 15.0 * i as f64 + 2.25;
+            parts.push(sector(name, [RADII[1], RADII[2]], [start, start + 10.5], [2, 6, 12]));
+        }
+        let mut data = join(parts);
+        let names: Vec<_> = names.iter().map(|name| format!("{name}_x0")).collect();
+        add_union(&mut data, "pads", &names.iter().map(String::as_str).collect::<Vec<_>>());
+        let pads = tie("joint", "pads", "shaft_x1");
+        let error = Mesh::with_ties(data.clone(), std::slice::from_ref(&pads)).expect_err("unclear");
+        assert!(matches!(error, MeshError::TieUnclear { .. }), "{error}");
+        // Distorted chords of 20° reach up to 26°.
+        let max_gap = sagitta(RADII[1], 2.0 * RADII[1] * 13_f64.to_radians().sin());
+        let covered = tied_within(data, &pads, max_gap).ties()[0].covered_area();
+        let covered = covered / (8.0 * RADII[1] * 10.5_f64.to_radians() * 0.02);
+        println!("{degree:?}: covered {covered:.5}");
+        assert!((covered - 1.0).abs() < 0.001, "{covered}");
+    }
+}
+
+/// Fine faces opposite a single curved one around a quarter of a cylinder, which is tilted by up to 45° against the plane through its corners.
+#[test]
+fn a_curved_face_around_a_quarter_is_covered() {
+    let data = shells(Degree::Quadratic, [0.01, 0.02, 0.03], 0.02, [[2, 1, 2], [2, 24, 20]]);
+    let mesh = tied_within(data, &tie("joint", "outside_inner", "inside_outer"), 1e-3);
+    let covered = mesh.ties()[0].covered_area() / (0.02 * FRAC_PI_2 * 0.02);
+    println!("covered {covered:.4}, gap {:.1e} m", mesh.ties()[0].largest_gap());
+    assert!((covered - 1.0).abs() < 0.01, "{covered}");
+}
+
+#[test]
+fn the_largest_gap_must_be_a_length() {
+    for max_gap in [0.0, -1e-3, f64::NAN, f64::INFINITY] {
+        let ties = TiedSurfaces { max_gap: Some(max_gap), ..tie("glue", "lower_z1", "upper_z0") };
+        let error = Mesh::with_ties(cubes(Degree::Linear, [0.0; 3]), &[ties]).expect_err("no length");
+        assert!(matches!(error, MeshError::TieMaxGap { .. }), "{error}");
+    }
+}
+
 /// Two layers on a sphere with faces close to equilateral, which lie farther below the sphere than others of the same size. With a conductance, every face that is left out insulates.
 #[test]
 fn equilateral_faces_on_a_sphere_stay_tied() {
     const SIDE: f64 = 0.02;
     for degree in DEGREES {
-        for (radius, coarse, fine) in [(0.05, 3, 15), (0.05, 2, 12), (0.03, 4, 20)] {
+        for (radius, coarse, fine) in [(0.05, 3_u32, 15), (0.05, 2, 12), (0.03, 4, 20)] {
             // Lines of the grid meet at 60°, and edges are straight.
             let layer = |name: &str, cells: usize, heights: [f64; 2]| {
                 let mut data = cuboid(
@@ -2307,8 +2390,11 @@ fn equilateral_faces_on_a_sphere_stay_tied() {
                     Degree::Quadratic => straight_quadratic(data),
                 }
             };
-            let data = join([layer("lower", coarse, [-0.002, 0.0]), layer("upper", fine, [0.0, 0.002])]);
-            let whole = tied(data.clone(), &[tie("joint", "upper_z0", "lower_z1")]);
+            let data =
+                join([layer("lower", coarse as usize, [-0.002, 0.0]), layer("upper", fine, [0.0, 0.002])]);
+            // At the centre of an equilateral face, 1/√3 of the edge from its corners. Distorted edges are up to 20 % longer.
+            let max_gap = 1.2_f64.powi(2) * sagitta(radius, 2.0 / 3.0_f64.sqrt() * SIDE / f64::from(coarse));
+            let whole = tied_within(data.clone(), &tie("joint", "upper_z0", "lower_z1"), max_gap);
             let area: f64 = whole
                 .surface("upper_z0")
                 .expect("surface")
@@ -2321,7 +2407,7 @@ fn equilateral_faces_on_a_sphere_stay_tied() {
                 })
                 .sum();
             for ties in both_ways("lower_z1", "upper_z0") {
-                let covered = tied(data.clone(), std::slice::from_ref(&ties)).ties()[0].covered_area() / area;
+                let covered = tied_within(data.clone(), &ties, max_gap).ties()[0].covered_area() / area;
                 println!(
                     "{degree:?}, R = {radius}, {coarse}:{fine}, {} depends: covered {covered:.4}",
                     ties.dependent
@@ -2350,7 +2436,8 @@ fn a_single_chord_stays_tied_to_fine_faces() {
             join([sector("inside", [RADII[0], RADII[1]], 1), sector("outside", [RADII[1], RADII[2]], fine)]);
         let arc = RADII[1] * degrees.to_radians() * 0.01;
         for ties in both_ways("inside_x1", "outside_x0") {
-            let covered = tied(data.clone(), std::slice::from_ref(&ties)).ties()[0].covered_area() / arc;
+            let max_gap = 1.01 * sagitta(RADII[1], 2.0 * RADII[1] * (0.5 * degrees.to_radians()).sin());
+            let covered = tied_within(data.clone(), &ties, max_gap).ties()[0].covered_area() / arc;
             println!("{degrees}°, 1:{fine}, {} depends: covered {covered:.4}", ties.dependent);
             assert!((covered - 1.0).abs() < 0.04, "{covered}");
         }
@@ -2386,7 +2473,8 @@ fn much_finer_faces_stay_tied_to_coarse_chords() {
     let resistance = (RADII[2] / RADII[0]).ln() / (k * FRAC_PI_2 * HEIGHT) + 1.0 / (conductance * area);
     for (around, along) in [(24, 16), (36, 24), (54, 36)] {
         let data = shells(Degree::Linear, RADII, HEIGHT, [[2, around, along], [2, 6, 4]]);
-        let mesh = tied(data, &[tie("joint", "inside_outer", "outside_inner")]);
+        let max_gap = 1.01 * sagitta(RADII[1], 2.0 * RADII[1] * 7.5_f64.to_radians().sin());
+        let mesh = tied_within(data, &tie("joint", "inside_outer", "outside_inner"), max_gap);
         let covered = mesh.ties()[0].covered_area() / area;
         let model = ConductionModel {
             conductivities: named([("inside", isotropic(k)), ("outside", isotropic(k))]),
