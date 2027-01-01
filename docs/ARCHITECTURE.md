@@ -79,8 +79,8 @@ manifest lists surfaces and node sets that are deliberately unused.
 3. **Physics never names a solver.** `linsolve` offers a trait with separate analyse, factorize and solve steps, so
    time stepping and Newton iterations reuse work. A factorization owns its matrix, so that every solve can check the
    true residual; copies of a matrix share its pattern. The solver receives a problem description, not a bare matrix: the
-   matrix, a map from each unknown to (entity, component) and entity coordinates. Multigrid will also need near-nullspace
-   vectors (rigid-body modes) and the parents of mid-edge nodes; `Structure` can take these without breaking callers. A block size
+   matrix, a map from each unknown to (entity, component) and entity coordinates. For multigrid, `Structure` also
+   tells which entities are mid-edge nodes, with their two ends, and along which axes the unknowns of held nodes point; rigid-body modes follow from that. A block size
    alone is not enough, because a roller support removes one component of a node. Entities are nodes or faces: the nearly
    incompressible element has unknowns on faces. Every solve returns the
    backward error; not converging is an error.
@@ -120,9 +120,14 @@ Measured with faer 0.24 on Tet10 elasticity, Apple M4 Pro:
 - **faer details**: supernodes are factorized one after another (only dense kernels are parallel), pivot indices in errors refer
   to the permuted matrix (counted from one for simplicial, from zero for supernodal factors), and its built-in CG has no iteration limit by default.
 - **CG with block-Jacobi is not a general fallback.** It needed 1200 iterations on the cube and did not converge on the
-  plate within 2100 (relative residual 0.17). Thin bending parts are the main use case, so large elasticity problems
-  need multigrid with rigid-body modes. For conduction, CG with diagonal scaling is
-  enough: incomplete Cholesky saves iterations but no time, since its triangular solves are serial. `Automatic` picks it above a
+  plate within 2100 (relative residual 0.17). On a smaller plate held at one end, with 112k DoF, it took 2500.
+- **Multigrid for large elasticity** (`linsolve/multigrid`): Tet10 → Tet4 on the same mesh → smoothed aggregation with rigid-body modes →
+  Cholesky at 3000 unknowns, 17 to 18 iterations from 50k to 970k DoF. The strength threshold must fall from level to level, or coarse levels
+  become dense. Coarse matrices need exact symmetry: where a stiff part moves rigidly in a soft one, rounding makes their triangles differ. Flat elements in
+  freely bending parts (10:1: 290 iterations) and nearly incompressible regions (ν 0.4999: 820) belong to the direct solver.
+- **A small residual does not prove that a part is held.** `check_held` estimates the change by rounding, once per factorization, for an arbitrary load: the real one can hide a loose part. Pivots and coarse
+  levels miss hinges, whose motion involves many nodes. A fixed limit for `xᵀKx / xᵀDx` does not work: it falls with refinement while the sensitivity stays the same, so it refused valid slender beams.
+- **For conduction, CG with diagonal scaling is enough**: incomplete Cholesky saves iterations but no time, since its triangular solves are serial. `Automatic` picks it above a
   predicted factor of 2 GB. Flat elements slow it down. Flat parts have small factors and stay direct, but a compact model
   with a thin conducting layer can exceed the limit and need many iterations; `--solver direct` is the way out.
 - **Only final solutions need a limit on the smallest eigenvalue.** A Newton correction may be 10 % wrong, and radiation at a

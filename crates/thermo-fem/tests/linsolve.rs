@@ -8,14 +8,15 @@ use std::f64::consts::PI;
 
 use thermo_fem::assembly::SymmetricMatrix;
 use thermo_fem::linsolve::{
-    Analysis, Automatic, ConjugateGradients, Factorization, LinearSolver, MAX_BACKWARD_ERROR, SolveError,
-    SparseCholesky, Structure, Unknown,
+    Analysis, Automatic, ConjugateGradients, Factorization, LinearSolver, MAX_BACKWARD_ERROR, Multigrid,
+    SolveError, SparseCholesky, Structure, Unknown,
 };
 
 const TOLERANCE: f64 = 1e-12;
 
-/// Everything that does not concern the factor itself holds for both.
-const SOLVERS: [&dyn LinearSolver; 2] = [&SparseCholesky, &ConjugateGradients { max_iterations: 100_000 }];
+/// Everything that does not concern the factor itself holds for all of them.
+const SOLVERS: [&dyn LinearSolver; 3] =
+    [&SparseCholesky, &ConjugateGradients { max_iterations: 100_000 }, &Multigrid { max_iterations: 1000 }];
 
 /// Reproducible pseudo-random bits from a key (SplitMix64).
 fn bits(key: usize) -> u64 {

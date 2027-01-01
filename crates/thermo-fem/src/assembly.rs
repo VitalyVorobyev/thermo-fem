@@ -52,6 +52,11 @@ impl Pattern {
     pub(crate) fn size(&self) -> usize {
         self.row_starts.len() - 1
     }
+
+    /// Number of entries.
+    pub(crate) fn entries(&self) -> usize {
+        self.columns.len()
+    }
 }
 
 /// Number of rows in each block of a matrix.
@@ -144,6 +149,11 @@ impl SymmetricMatrix {
             }
         };
         Self::zero(Pattern::new(components * size, |row| components * connected(row).len(), fill))
+    }
+
+    /// Matrix from the start of each row, and the ascending columns and values of all rows, which must be symmetric.
+    pub(crate) fn from_rows(row_starts: Vec<usize>, columns: Vec<usize>, values: Vec<f64>) -> Self {
+        Self { pattern: Arc::new(Pattern { row_starts, columns }), values }
     }
 
     /// Rows and columns `kept`, which must ascend, renumbered by their positions there.
