@@ -90,12 +90,15 @@ pub(crate) enum SupportEntry {
     Directions(Vec<Vec<f64>>),
 }
 
-/// Reads everything that the cases share, or `None` if the problem has no supports and so is purely thermal.
+const ONLY_DEFORMATION: &str =
+    "only used for deformation, which needs the section `[supports]` or `inertia_relief = true`";
+
+/// Reads everything that the cases share, or `None` if the problem has neither supports nor inertia relief and so is purely thermal.
 pub(crate) fn elastic_model(
     file: &File,
     has_temperature: bool,
 ) -> Result<Option<ElasticModel>, ProblemError> {
-    let Some(supports) = &file.supports else {
+    if !file.has_deformation() {
         let own = file.regions.iter().find_map(|(name, region)| {
             let key = match (&region.stress_free, &region.formulation) {
                 (Some(_), _) => "stress_free",
@@ -106,12 +109,18 @@ pub(crate) fn elastic_model(
         });
         let at = own.or_else(|| file.stress_free.as_ref().map(|_| "stress_free".to_owned()));
         return match at {
-            Some(at) => Err(invalid(at, "only used for deformation, which needs the section `[supports]`")),
+            Some(at) => Err(invalid(at, ONLY_DEFORMATION)),
             None => Ok(None),
         };
-    };
+    }
+    if file.inertia_relief && file.supports.is_some() {
+        return Err(invalid(
+            "supports",
+            "not possible with `inertia_relief`, for which inertia alone balances the loads",
+        ));
+    }
     let mut model = ElasticModel::default();
-    for (name, entry) in supports {
+    for (name, entry) in file.supports.iter().flatten() {
         model.supports.insert(name.clone(), support(&format!("supports.{name}"), entry)?);
     }
     let common = file.stress_free.as_ref().map(|entry| entry.kelvin().map_err(|e| invalid("stress_free", e)));
@@ -128,6 +137,8 @@ pub(crate) fn elastic_model(
         }
         if let Some(density) = material.density {
             model.densities.insert(name.clone(), density);
+        } else if file.inertia_relief {
+            return Err(invalid(format!("{at}.density"), "missing, but needed for `inertia_relief`"));
         }
         if let Some(expansion) = &material.expansion {
             let constant = |value: &PrincipalValues| match value {
@@ -441,10 +452,7 @@ pub(crate) fn mechanical_loads(
             ("gravity", loads.gravity.is_some()),
         ];
         return match given.iter().find(|(_, is_given)| *is_given) {
-            Some((key, _)) => Err(invalid(
-                format!("{at}.{key}"),
-                "only used for deformation, which needs the section `[supports]`",
-            )),
+            Some((key, _)) => Err(invalid(format!("{at}.{key}"), ONLY_DEFORMATION)),
             None => Ok(loads),
         };
     };

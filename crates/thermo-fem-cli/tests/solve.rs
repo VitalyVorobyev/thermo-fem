@@ -383,6 +383,44 @@ fn radiation_between_surfaces_is_solved_and_reported() {
     );
 }
 
+/// A bracket without supports whose inertia balances the loads, against CalculiX. Limit as in the parity test in `validation`.
+#[test]
+fn a_body_without_supports_is_solved_and_reported() {
+    let output = directory("free");
+    let case = format!("{VALIDATION}/cases/free_bracket/problem.toml");
+    let result = run(&["solve", &case, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let displacements = |path: &Path| -> HashMap<_, _> {
+        let records = thermo_fem_io::read_nodal(path).expect("nodal values");
+        records.iter().map(|r| (r.node, r.displacement.expect("a displacement"))).collect()
+    };
+    let expected = displacements(&Path::new(VALIDATION).join("reference/free_bracket/nodal.csv"));
+    let found = displacements(&output.join("nodal.csv"));
+    let length = |v: [f64; 3]| v.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let largest = expected.values().map(|u| length(*u)).fold(0.0, f64::max);
+    assert_eq!(found.len(), expected.len());
+    for (node, u) in &found {
+        let difference = length([0, 1, 2].map(|i| u[i] - expected[node][i]));
+        assert!(difference <= 1e-4 * largest, "node {node}: {difference} m");
+    }
+
+    let report = self::report(&output);
+    let deformation = &report["cases"]["pushed"]["deformation"];
+    let vector =
+        |value: &serde_json::Value| -> [f64; 3] { [0, 1, 2].map(|i| value[i].as_f64().expect("a number")) };
+    let acceleration = &deformation["acceleration"];
+    let mass = acceleration["mass"].as_f64().expect("a number");
+    // Closed form: three cuboids.
+    assert!((mass / 0.031_422_4 - 1.0).abs() < 1e-9, "{acceleration}");
+    let inertia = &deformation["force"]["inertia"];
+    let (of_bracket, of_boss) = (vector(&inertia["bracket"]), vector(&inertia["boss"]));
+    for (i, a) in vector(&acceleration["linear"]).into_iter().enumerate() {
+        assert!((of_bracket[i] + of_boss[i] + mass * a).abs() < 1e-9, "{deformation}");
+    }
+    assert!(length(vector(&acceleration["angular"])) > 1e5, "{acceleration}");
+    assert!(length(vector(&deformation["force"]["imbalance"])) < 1e-9, "{deformation}");
+}
+
 /// A radiating assembly that passes from sun to shadow, against CalculiX. Limits as in the parity test with many steps in `validation`.
 #[test]
 fn a_transient_problem_with_radiation_is_solved_and_written() {

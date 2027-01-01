@@ -681,3 +681,58 @@ fn bonded_board() {
         assert!(deviation_u <= 1e-4, "{name}: u {deviation_u:e}");
     }
 }
+
+/// Free bracket of aluminium with a boss of steel, pushed at two faces and a corner off its centre of mass. CalculiX gets the forces of inertia as nodal loads from a separate program,
+/// `inertia.py`, and supports that carry nothing. The program also removes the mean motion of the mass from the displacement. Both codes have the same elements and consistent
+/// loads, so that only the solvers and the rounding of the output differ.
+///
+/// The accelerations are closed forms: the body consists of three cuboids, and each load acts at the centre of its face. They were evaluated with numpy.
+#[test]
+fn free_bracket() {
+    const CASE: &str = "free_bracket";
+    let mesh = read_msh(reference_path(CASE, "mesh.msh")).expect("mesh");
+    let model = ElasticModel {
+        elasticities: [
+            ("bracket".into(), Elasticity::isotropic(70e9, 0.33).expect("stable")),
+            ("boss".into(), Elasticity::isotropic(200e9, 0.28).expect("stable")),
+        ]
+        .into(),
+        densities: [("bracket".into(), 2700.0), ("boss".into(), 7850.0)].into(),
+        ..Default::default()
+    };
+    let loads = ElasticLoads {
+        tractions: [
+            ("lug".into(), VectorValue::Uniform([4e5, -1.5e5, 2e5])),
+            ("pad".into(), VectorValue::Uniform([1e5, 3e5, -6e5])),
+        ]
+        .into(),
+        forces: [("corner".into(), VectorValue::Uniform([-2.0, 3.0, 5.0]))].into(),
+        ..Default::default()
+    };
+    let problem = Elastostatics::unsupported(&mesh, &model, &SparseCholesky).expect("valid model");
+    let found = problem.solve(&loads).expect("solvable");
+
+    let acceleration = found.acceleration.expect("a body without supports");
+    assert!((acceleration.mass / 0.031_422_4 - 1.0).abs() <= 1e-9, "{} kg", acceleration.mass);
+    let linear = [1_565.762_004_175, 343.703_854_575_1, -681.042_822_954_3];
+    let angular = [-42_430.684_660_42, 259_338.114_067_2, 106_116.629_792_1];
+    for (found, expected) in [(acceleration.linear, linear), (acceleration.angular, angular)] {
+        let scale = expected.iter().fold(0.0, |max: f64, v: &f64| max.max(v.abs()));
+        // The mesh file rounds coordinates to 16 digits, and the numbers above have 10.
+        assert!(largest_difference(&found, &expected) <= 1e-9 * scale, "{found:?} instead of {expected:?}");
+    }
+
+    let reference: HashMap<_, _> =
+        read_nodal(CASE).expect("reference").into_iter().map(|record| (record.node, record)).collect();
+    assert_eq!(reference.len(), mesh.nodes().len());
+    let norm = |v: [f64; 3]| v.iter().map(|c| c * c).sum::<f64>().sqrt();
+    let (mut difference, mut largest) = (0.0_f64, 0.0_f64);
+    for (u, tag) in found.values.iter().zip(mesh.node_tags()) {
+        let v = reference[tag].displacement.expect("a displacement");
+        difference = difference.max(norm([0, 1, 2].map(|i| u[i] - v[i])));
+        largest = largest.max(norm(v));
+    }
+    let deviation = difference / largest;
+    println!("deviation {deviation:.2e} of {:.3} µm", 1e6 * largest);
+    assert!(deviation <= 1e-4, "{deviation:e}");
+}

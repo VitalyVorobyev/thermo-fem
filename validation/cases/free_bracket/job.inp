@@ -1,0 +1,32 @@
+** A free bracket with a boss, pushed at three places off its centre of mass. The loads accelerate it, and the forces of inertia balance them.
+** CalculiX gets these forces as loads from inertia.py, so the supports only prevent rigid motions and carry nothing. The result is given
+** relative to the mean motion of the mass.
+*INCLUDE, INPUT=mesh.inp
+*MATERIAL, NAME=ALU
+*ELASTIC
+70.E9, 0.33
+*MATERIAL, NAME=STEEL
+*ELASTIC
+200.E9, 0.28
+*SOLID SECTION, ELSET=bracket, MATERIAL=ALU
+*SOLID SECTION, ELSET=boss, MATERIAL=STEEL
+*BOUNDARY
+p_fixed, 1, 3, 0.
+p_guide, 2, 3, 0.
+p_rest, 3, 3, 0.
+*STEP
+*STATIC
+*CLOAD
+** Forces per area in Pa, and a force in N.
+@TRACTION lug, 4.E5, -1.5E5, 2.E5
+@TRACTION pad, 1.E5, 3.E5, -6.E5
+corner, 1, -2.
+corner, 2, 3.
+corner, 3, 5.
+** Densities in kg/m3.
+@INERTIA bracket, 2700., boss, 7850.
+*NODE OUTPUT
+U, RF
+*ELEMENT OUTPUT
+S
+*END STEP

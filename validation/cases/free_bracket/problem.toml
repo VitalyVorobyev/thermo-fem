@@ -1,0 +1,23 @@
+# The same problem as job.inp, for `thermo-fem solve`. Nothing holds the bracket: inertia balances the loads.
+format = 1
+mesh = "../../reference/free_bracket/mesh.msh"
+unused = ["p_fixed", "p_guide", "p_rest"]
+inertia_relief = true
+
+[materials.aluminium]
+density = 2700.0
+young = 70e9
+poisson = 0.33
+
+[materials.steel]
+density = 7850.0
+young = 200e9
+poisson = 0.28
+
+[regions]
+bracket = { material = "aluminium" }
+boss = { material = "steel" }
+
+[cases.pushed]
+traction = { lug = [4e5, -1.5e5, 2e5], pad = [1e5, 3e5, -6e5] }
+force = { corner = [-2.0, 3.0, 5.0] }

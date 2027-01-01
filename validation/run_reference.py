@@ -10,6 +10,11 @@ Each case directory holds `mesh.geo` and `job.inp`. In `job.inp`:
                                 group, e.g. `@FACES hot, F{n}, 300., 25.` in *FILM
   @TRACTION group, x, y, z      data lines of *CLOAD: nodal forces of a uniform force per area on
                                 a surface group, because CalculiX has no such load on solids
+  @INERTIA region, density, ...
+                                further lines of the same *CLOAD, after all other loads: the forces of inertia
+                                that balance them in a body without supports, see inertia.py. Supports of
+                                CalculiX then carry nothing, and the displacement is written without the mean
+                                motion of the mass. There must be no other loads
   @INCREMENTS n, period         data line of *HEAT TRANSFER, DIRECT: n equal increments
   @RUN                          solves what follows, up to the next @RUN, in a run of its own, together
                                 with everything above the first @RUN. Every run needs other output times
@@ -42,6 +47,8 @@ import struct
 import subprocess
 import sys
 
+import inertia
+
 HERE = pathlib.Path(__file__).resolve().parent
 # CalculiX tetrahedron faces as zero-based corner positions.
 TET_FACES = [(0, 1, 2), (0, 3, 1), (1, 3, 2), (2, 3, 0)]
@@ -72,7 +79,8 @@ def traction_weights(triangles, xyz):
 def convert_mesh(raw, out):
     """Drop surface elements from a Gmsh .inp file.
 
-    Return {surface: [(element, face)]}, {surface: [nodes of each triangle]} and the coordinates of the nodes.
+    Return {surface: [(element, face)]}, {surface: [nodes of each triangle]}, the coordinates of the nodes,
+    {region: [nodes of each element]} and {group: nodes}.
     """
     blocks, sets, nsets, nodes = [], {}, [], []
     kind = None
@@ -109,7 +117,7 @@ def convert_mesh(raw, out):
     for e, conn in volume.items():
         for n, corners in enumerate(TET_FACES, start=1):
             face_of.setdefault(frozenset(conn[i] for i in corners), []).append((e, n))
-    faces, triangles = {}, {}
+    faces, triangles, regions = {}, {}, {}
     with out.open("w") as f:
         f.write("*NODE, NSET=Nall\n" + "\n".join(nodes) + "\n")
         for etype, block in blocks:
@@ -118,13 +126,20 @@ def convert_mesh(raw, out):
                 f.writelines(", ".join(map(str, [e, *c])) + "\n" for e, c in block.items())
         for name, ids in sets.items():
             if all(i in volume for i in ids):
+                regions[name] = [volume[i] for i in ids]
                 f.write(f"*ELSET, ELSET={name}\n" + "".join(f"{i},\n" for i in ids))
             else:
                 faces[name] = [face_of[frozenset(surface[i][:3])][0] for i in ids]
                 triangles[name] = [surface[i] for i in ids]
         f.write("\n".join(nsets) + "\n")
     xyz = {int(n): tuple(map(float, x)) for n, *x in (line.split(",") for line in nodes)}
-    return faces, triangles, xyz
+    members = {}
+    for line in nsets:
+        if line.startswith("*"):
+            current = members.setdefault(re.search(r"NSET\s*=\s*([^,\s]+)", line.split(",", 1)[1])[1], [])
+        else:
+            current += [int(v) for v in line.split(",") if v.strip()]
+    return faces, triangles, xyz, regions, members
 
 
 def split_runs(job):
@@ -133,9 +148,18 @@ def split_runs(job):
     return [shared + run for run in runs] or [shared]
 
 
+def body_of(line, mesh):
+    """Return the mass distribution that an @INERTIA line describes."""
+    words = [word.strip() for word in line[len("@INERTIA"):].split(",")]
+    densities = dict(zip(words[::2], map(float, words[1::2]), strict=True))
+    if densities.keys() != mesh[3].keys():
+        raise ValueError("@INERTIA needs the density of every region")
+    return inertia.Body(mesh[2], [(mesh[3][name], density) for name, density in densities.items()])
+
+
 def expand_job(job, dst, mesh, refine=1):
     """Write the job with all directives expanded and `refine` times the given numbers of increments."""
-    faces, triangles, xyz = mesh
+    faces, triangles, xyz, _, members = mesh
     lines = []
     for line in job.splitlines():
         if line.startswith("@FACES"):
@@ -145,6 +169,17 @@ def expand_job(job, dst, mesh, refine=1):
             group, *traction = line[len("@TRACTION"):].split(",")
             weights = traction_weights(triangles[group.strip()], xyz)
             lines += [f"{n}, {d}, {w * float(t)!r}" for n, w in weights.items() for d, t in enumerate(traction, 1)]
+        elif line.startswith("@INERTIA"):
+            loads = {}
+            start = max(i for i, other in enumerate(lines) if other.upper().startswith("*CLOAD"))
+            for load in (other.split(",") for other in lines[start + 1:] if not other.startswith("**")):
+                name, direction, force = load[0].strip(), int(load[1]), float(load[2])
+                for node in members[name] if name in members else [int(name)]:
+                    loads[node, direction] = loads.get((node, direction), 0.0) + force
+            forces, linear, angular = inertia.balance(body_of(line, mesh), loads)
+            lines.append(f"** a = {linear.tolist()} m/s2, alpha = {angular.tolist()} rad/s2")
+            # CalculiX reads at most 20 characters.
+            lines += [f"{n}, {d}, {f:.12e}" for n, force in forces.items() for d, f in enumerate(force, 1)]
         elif line.startswith("@INCREMENTS"):
             count, period = line[len("@INCREMENTS"):].split(",")
             lines.append(f"{float(period) / (refine * int(count))!r}, {float(period)!r}")
@@ -245,6 +280,11 @@ def solve(case, work, remesh):
             if steps.keys() & found.keys():
                 raise ValueError(f"{case}: two runs have the same output time")
             steps |= found
+        if directive := re.search(r"^@INERTIA.*$", job, flags=re.MULTILINE):
+            body = body_of(directive[0], mesh)
+            for fields in steps.values():
+                values = body.without_mean_motion(inertia.np.array([fields["DISP"][n] for n in body.tags]))
+                fields["DISP"] = dict(zip(body.tags, values.tolist(), strict=True))
         # CalculiX adds a node of its own for every displacement prescribed in the axes of *TRANSFORM.
         return {n: x for n, x in nodes.items() if n in mesh[2]}, steps
 

@@ -101,6 +101,28 @@ The result does not depend on the material, unlike a test by the factorization. 
 
 If the solver still reports that the matrix is not positive definite, rounding errors would decide the result. Possible causes are an extremely slender body (a beam 3000 times longer than high) or extremely different stiffnesses.
 
+## Inertia relief
+
+A body without supports, such as a satellite or a drone in flight, accelerates under its loads. Holding it at some points instead would change its stress and deformation, as a comparison for the structure of a drone shows {{#cite lassoperdomo2024influence}}. With `Elastostatics::unsupported`, or `inertia_relief = true` in a problem file, its inertia balances the loads instead.
+
+The loads have a resultant $\mathbf F$ and a moment $\mathbf M$ about the centre of mass $\mathbf c$. With the mass $m$ and the inertia tensor $\mathbf J$ about $\mathbf c$, they accelerate the body as a whole:
+
+$$ \mathbf a = \mathbf F / m, \qquad \boldsymbol\alpha = \mathbf J^{-1} \mathbf M . $$
+
+In axes that move with the body, the volume force $-\rho\, (\mathbf a + \boldsymbol\alpha \times (\mathbf x - \mathbf c))$ acts in addition to the loads. Together they are in balance, so the body deforms as in a static problem. This determines the displacement up to a rigid motion. The library gives the one relative to the mean motion of the mass:
+
+$$ \int \rho\, \mathbf u \, dV = \mathbf 0, \qquad \int \rho\, (\mathbf x - \mathbf c) \times \mathbf u \, dV = \mathbf 0 . $$
+
+The second condition makes the mean rotation $\mathbf J^{-1} \int \rho\, (\mathbf x - \mathbf c) \times \mathbf u \, dV$ zero, in which the mass counts more the farther it is from the centre. This is not the mean of the local rotation. In [nearly incompressible](incompressibility.md) regions, $\mathbf u$ includes what moves between the nodes, so the same sums over the nodal values alone are only approximately zero. Parts joined by ties count as they are meshed.
+
+To solve the equations, three nodes far from each other get 3-2-1 supports. Mass, inertia tensor and volume force are integrated with the same points, and the shape functions contain all rigid motions, so the discrete forces balance up to rounding, also on curved elements. The three supports carry nothing, and which nodes they hold does not matter. If they do carry a force, this is an error.
+
+- Stress depends only on loads, inertia and temperature. Gravity alone gives free fall: no stress.
+- The body starts from rest. Centrifugal forces of a body that already turns are not included, but can be given as a volume force.
+- The loads change slowly compared with the vibrations of the body. Vibrations are not calculated.
+- All parts must move as one body. Parts that are separate, or joined only at an edge or a node, are an error.
+- Every region needs a density. Masses that are not in the mesh are missing in the inertia.
+
 ## Stress recovery
 
 Finite element stress is discontinuous between elements and most accurate at certain interior points. Extrapolating from these and averaging at nodes gives

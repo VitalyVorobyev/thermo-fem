@@ -9,7 +9,6 @@ It solves steady and transient heat conduction and the thermo-elastic deformatio
 A steady problem from a file, and what it does to a mirror:
 
 ```rust,no_run
-use thermo_fem::elastic::Elastostatics;
 use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::surface::SurfaceView;
 use thermo_fem::thermal::SteadyConduction;
@@ -24,8 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let conduction = SteadyConduction::new(&mesh, &problem.model, &SparseCholesky)?;
     let temperature = conduction.solve(&case.loads())?;
 
-    let model = problem.elastic.as_ref().ok_or("the problem has no supports")?;
-    let elastic = Elastostatics::new(&mesh, model, &SparseCholesky)?;
+    let elastic = problem.elastostatics(&mesh, &SparseCholesky)?.ok_or("the problem has no deformation")?;
     let displacement = elastic.solve(&case.mechanical.loads(Some(&temperature.values)))?;
 
     let motion = SurfaceView::new(&mesh, "mirror")?.rigid_fit(&displacement.values)?;

@@ -22,7 +22,8 @@ const USAGE: &str = "\
 usage: thermo-fem solve <problem.toml> [--output <directory>] [--csv] [--solver <name>]
 
 Solves steady or transient heat conduction for every load case of a problem file, and the deformation and
-stress by temperature and mechanical loads if the problem has supports.
+stress by temperature and mechanical loads if the problem has supports
+or `inertia_relief`.
 
   --output <directory>  where to write the results (default: results)
   --csv                 also write nodal.csv with temperature and displacement of every node
@@ -157,7 +158,7 @@ struct Deformed {
     of_elements: Vec<[f64; 6]>,
 }
 
-/// Deformation and stress in a load case with the temperature in K at every node, or `None` if the problem has no supports.
+/// Deformation and stress in a load case with the temperature in K at every node, or `None` if the problem has no deformation.
 fn deform(
     mesh: &Mesh,
     elastic: Option<&Elastostatics<'_>>,
@@ -187,8 +188,7 @@ fn calculate(
     rows: Option<Rows<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     let no_access = |error: Box<dyn Error>| format!("cannot write to {}: {error}", output.display());
-    let elastic = problem.elastic.as_ref();
-    let elastic = elastic.map(|model| Elastostatics::new(mesh, model, solvers.of_deformation)).transpose()?;
+    let elastic = problem.elastostatics(mesh, solvers.of_deformation)?;
     let elastic = elastic.as_ref();
     let open = |of_temperature: Option<&str>| {
         let of_deformation = elastic.map(Elastostatics::solver_name);

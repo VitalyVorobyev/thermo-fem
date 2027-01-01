@@ -5,8 +5,9 @@ use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use thermo_fem::elastic::ElasticModel;
+use thermo_fem::elastic::{ElasticError, ElasticModel, Elastostatics};
 use thermo_fem::enclosure::Enclosure;
+use thermo_fem::linsolve::LinearSolver;
 use thermo_fem::material::{Conductivity, HeatCapacity, Orientation};
 use thermo_fem::mesh::{Facet, Mesh, MeshData, MeshError, TiedSurfaces};
 use thermo_fem::thermal::{ConductionModel, ThermalLoads, Value};
@@ -30,8 +31,10 @@ pub struct Problem {
     /// Conductivities, film coefficients, emissivities, enclosures, conductances and prescribed names. Empty if the problem is purely
     /// [mechanical](Self::has_temperature).
     pub model: ConductionModel,
-    /// Elasticities, expansions, stress-free temperatures, densities and supports, None for a purely thermal problem.
+    /// Elasticities, expansions, stress-free temperatures, densities and supports, None for a purely thermal problem. See [`elastostatics`](Self::elastostatics).
     pub elastic: Option<ElasticModel>,
+    /// Whether inertia balances the loads, because the body has [no supports](Elastostatics::unsupported).
+    pub inertia_relief: bool,
     /// Load cases by name, in alphabetical order. There is at least one.
     pub cases: Vec<(String, LoadCase)>,
     /// Time axis and heat capacities of a transient problem, None for a steady one.
@@ -200,6 +203,9 @@ pub(crate) struct File {
     pub materials: BTreeMap<String, Material>,
     pub regions: BTreeMap<String, RegionEntry>,
     pub supports: Option<BTreeMap<String, SupportEntry>>,
+    /// Before the first section, in place of the supports.
+    #[serde(default)]
+    pub inertia_relief: bool,
     #[serde(default)]
     convection: BTreeMap<String, f64>,
     #[serde(default)]
@@ -210,6 +216,12 @@ pub(crate) struct File {
     conductance: BTreeMap<String, f64>,
     transient: Option<TransientEntry>,
     cases: BTreeMap<String, Case>,
+}
+
+impl File {
+    pub fn has_deformation(&self) -> bool {
+        self.supports.is_some() || self.inertia_relief
+    }
 }
 
 #[derive(Deserialize)]
@@ -428,7 +440,7 @@ enum NumberCourse {
 /// young = 70e9                    # Pa
 /// poisson = 0.33
 /// expansion = 23e-6               # 1/K
-/// density = 2700.0                # kg/m³, only needed for gravity
+/// density = 2700.0                # kg/m³, only needed for gravity and inertia
 ///
 /// [materials.board]
 /// conductivity = [20.0, 5.0, 0.4]
@@ -449,6 +461,8 @@ enum NumberCourse {
 /// body_force = { board = [0.0, 0.0, -1e3] } # N/m³
 /// gravity = [0.0, 0.0, -9.81]     # m/s²
 /// ```
+///
+/// A body without supports, such as one in free flight, has `inertia_relief = true` before the first section and no section `[supports]`. Then the loads accelerate it, and inertia balances them.
 ///
 /// Rubber, silicone and similar materials hardly change their volume. They have an element of their own, for meshes of quadratic
 /// elements, and can be given by their bulk modulus:
@@ -633,7 +647,9 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
         }
     };
     let ties = file.ties.into_iter().map(tie).collect();
-    let problem = Problem { meshes, ties, unused: file.unused, model, elastic, cases, transient };
+    let inertia_relief = file.inertia_relief;
+    let problem =
+        Problem { meshes, ties, unused: file.unused, model, elastic, inertia_relief, cases, transient };
     if let Some(used) = problem.uses().iter().find(|used| problem.unused.iter().any(|name| name == used.name))
     {
         return Err(invalid("unused", format!("`{}` is used in {}", used.name, used.at)));
@@ -671,6 +687,19 @@ impl Problem {
     /// Whether heat conduction is part of the problem. If not, it is purely mechanical.
     pub fn has_temperature(&self) -> bool {
         !self.model.conductivities.is_empty()
+    }
+
+    /// Prepares the calculation of the deformation, with supports or [without](Self::inertia_relief). `None` for a purely thermal problem.
+    ///
+    /// # Errors
+    /// Those of [`Elastostatics::new`] and [`Elastostatics::unsupported`].
+    pub fn elastostatics<'a>(
+        &self,
+        mesh: &'a Mesh,
+        solver: &dyn LinearSolver,
+    ) -> Result<Option<Elastostatics<'a>>, ElasticError> {
+        let prepare = if self.inertia_relief { Elastostatics::unsupported } else { Elastostatics::new };
+        self.elastic.as_ref().map(|model| prepare(mesh, model, solver)).transpose()
     }
 
     /// Reads the mesh files, connects the parts by the [`ties`](Self::ties), and [prepares](Self::prepare_mesh) the mesh.
@@ -857,7 +886,7 @@ fn check_emissivities(at: &str, emissivities: &BTreeMap<String, f64>) -> Result<
 /// Whether the materials conduct heat. Then all must, and if not, nothing else may describe heat.
 fn has_temperature(file: &File) -> Result<bool, ProblemError> {
     let is_given = file.materials.values().any(|material| material.conductivity.is_some());
-    if is_given || file.supports.is_none() {
+    if is_given || !file.has_deformation() {
         return match file.materials.iter().find(|(_, material)| material.conductivity.is_none()) {
             Some((name, _)) => Err(invalid(format!("materials.{name}.conductivity"), "missing")),
             None => Ok(true),

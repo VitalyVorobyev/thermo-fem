@@ -6,7 +6,7 @@
 
 use std::error::Error;
 
-use thermo_fem::elastic::{ElasticError, Elastostatics};
+use thermo_fem::elastic::ElasticError;
 use thermo_fem::linsolve::{Automatic, SparseCholesky};
 use thermo_fem::thermal::{SteadyConduction, TransientConduction, Value};
 use thermo_fem_io::{LoadCase, read_problem};
@@ -34,8 +34,7 @@ fn run(path: &str) -> Result<Vec<Highest>, Box<dyn Error>> {
     // Checks all names, ties parts, and separates them at joints.
     let mesh = problem.read_mesh()?;
 
-    let elastic = problem.elastic.as_ref();
-    let elastic = elastic.map(|model| Elastostatics::new(&mesh, model, &SparseCholesky)).transpose()?;
+    let elastic = problem.elastostatics(&mesh, &SparseCholesky)?;
     let deform = |case: &LoadCase, temperature: Option<&[f64]>| -> Result<(), ElasticError> {
         if let Some(elastic) = &elastic {
             let displacement = elastic.solve(&case.mechanical.loads(temperature))?;

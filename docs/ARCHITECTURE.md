@@ -24,7 +24,7 @@ integrate   integrals over regions and surfaces for loads (private)
 linsolve    solver trait, direct and iterative solvers, orderings
 thermal     steady, nonlinear and transient conduction (one private `System` holds matrix, loads and heat flows of all)
 enclosure   view factors between outer faces, with shadows, and the exchange of radiation; `thermal/cavity.rs` applies it to a mesh
-elastic     elastostatics; supports in any direction by unknowns along the axes of each supported node, check for free rigid motions
+elastic     elastostatics; supports in any direction by unknowns along the axes of each supported node, check for free rigid motions, inertia relief
 recover     stress at the nodes of each region by patches of elements, von Mises and principal stresses
 surface     fields, area weights and rigid motion on one side of a named surface; depends only on element, mesh and integrate
 ```
@@ -94,7 +94,8 @@ manifest lists surfaces and node sets that are deliberately unused.
    those points or extrapolated linearly from them, never evaluated directly at nodes. CalculiX `C3D10` does the same;
    its `C3D10T` uses the linear variant, so never compare with `C3D10T`.
 5. **Supports are checked** geometrically for each connected part (joined by faces; a common edge is a hinge) before factorizing. Free rigid-body modes are reported by
-   name ("free rotation about x"); a failed factorization is not a reliable test, since rounding can hide a zero pivot. Supports of a free assembly are 3-2-1 so that they add no stress.
+   name ("free rotation about x"); a failed factorization is not a reliable test, since rounding can hide a zero pivot. Supports of a free assembly are 3-2-1 so that they add no stress. A body without supports is a mode of its own (`Elastostatics::unsupported`, inertia relief), never a
+   fallback when supports are missing.
    For conduction, every part joined by faces needs a prescribed temperature, convection, or an interface or a view to a part that has it.
    As a second line of defence, the solver rejects pivots at rounding level.
    Heat conduction is solved relative to a temperature close to the solution, not to absolute zero, so that rounding follows the temperature differences.
