@@ -95,7 +95,7 @@ pub struct Displacement {
 /// Resultants of the forces on the body in N. Keys are names in the mesh.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ForceBalance {
-    /// Of supports. Each one pushes only along its own directions. A direction at a node that several supports hold together counts for the first
+    /// Of supports. Each one pushes only along its own directions. Directions at a node that several supports hold together mostly count for the first
     /// ones in alphabetical order, so the division between adjacent surfaces is accurate only to the size of the elements at their common edge.
     pub supports: BTreeMap<String, [f64; 3]>,
     /// Of pressures.
@@ -203,6 +203,14 @@ pub enum ElasticError {
         centre: [f64; 3],
         /// Independent motions. All their combinations are free as well.
         motions: Vec<RigidMotion>,
+    },
+    /// Too many parts touch only at edges or nodes and are not held on their own. The effort of checking them together grows as the cube of their number.
+    #[error("{count} parts hang together only at edges or nodes, but at most {limit} can be checked")]
+    DependentParts {
+        /// Parts found.
+        count: usize,
+        /// Largest number allowed.
+        limit: usize,
     },
     /// The coordinates are too large or too small to check the supports.
     #[error("the supports could not be checked, because the coordinates are out of range")]

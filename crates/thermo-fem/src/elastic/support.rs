@@ -58,6 +58,25 @@ pub(super) fn unit(v: [f64; 3]) -> [f64; 3] {
     v.map(|v| v / length)
 }
 
+/// Selects independent ones of the unit vectors `directions`, and returns their indices with axes of which the first ones span as many of them.
+///
+/// The first direction with at least half of the largest part outside the span of those before is next. A nearly parallel one comes last, since rounding errors
+/// of two directions that enclose a small angle would turn their plane.
+fn select(directions: &[[f64; 3]]) -> (Vec<usize>, Vec<[f64; 3]>) {
+    let (mut selected, mut axes) = (Vec::new(), Vec::new());
+    while axes.len() < 3 {
+        let outside: Vec<_> = directions.iter().map(|&d| perpendicular(d, &axes)).collect();
+        let largest = outside.iter().map(|v| length(*v)).fold(0.0, f64::max);
+        if largest <= INDEPENDENT {
+            break;
+        }
+        let Some(next) = outside.iter().position(|v| length(*v) >= 0.5 * largest) else { break };
+        selected.push(next);
+        axes.push(unit(outside[next]));
+    }
+    (selected, axes)
+}
+
 impl Support {
     /// Holds all three directions.
     pub fn fixed() -> Self {
@@ -66,23 +85,18 @@ impl Support {
 
     /// Holds one to three independent directions of any length, not necessarily at right angles.
     pub fn along(directions: &[[f64; 3]]) -> Result<Self, ElasticError> {
-        let mut axes = Vec::new();
-        let mut units = Vec::new();
-        for direction in directions {
+        let to_unit = |direction: &[f64; 3]| {
             // Scaled first, because the square of the length can leave the range of the numbers.
             let largest = direction.iter().fold(0.0, |max: f64, d| max.max(d.abs()));
-            let vector = unit(direction.map(|d| d / largest));
-            let outside = perpendicular(vector, &axes);
-            // With three axes, nothing is outside.
-            let is_independent = length(outside) > INDEPENDENT;
-            // False also for NaN.
-            if !is_independent {
-                return Err(ElasticError::Directions);
-            }
-            axes.push(unit(outside));
-            units.push(vector);
+            unit(direction.map(|d| d / largest))
+        };
+        let directions: Vec<_> = directions.iter().map(to_unit).collect();
+        let (independent, _) = select(&directions);
+        // Zero and NaN are never independent.
+        if directions.is_empty() || independent.len() < directions.len() {
+            return Err(ElasticError::Directions);
         }
-        if units.is_empty() { Err(ElasticError::Directions) } else { Ok(Self { directions: units }) }
+        Ok(Self { directions })
     }
 
     /// The directions as unit vectors.
@@ -97,26 +111,22 @@ impl HeldNode {
         supports: impl IntoIterator<Item = (&'s String, &'s Support)>,
         at: [f64; 3],
     ) -> Result<Self, ElasticError> {
-        let mut axes: Vec<[f64; 3]> = Vec::new();
-        let (mut held, mut repeated) = (Vec::new(), Vec::new());
-        for (name, support) in supports {
-            for &vector in &support.directions {
-                let outside = perpendicular(vector, &axes);
-                let is_new = length(outside) > INDEPENDENT;
-                if is_new {
-                    axes.push(unit(outside));
-                }
-                let direction = Direction { support: name.clone(), vector, along: [0.0; 3], outside: 0.0 };
-                if is_new { held.push(direction) } else { repeated.push(direction) }
-            }
-        }
-        // Directions found later can contain one that was almost within the span before.
-        for direction in held.iter_mut().chain(&mut repeated) {
-            let along = direction.along.iter_mut().zip(&axes);
-            along.for_each(|(along, axis)| *along = dot(direction.vector, *axis));
-        }
+        let named = |(name, support): (&'s String, &'s Support)| {
+            support.directions.iter().map(move |&vector| (name.clone(), vector)).collect::<Vec<_>>()
+        };
+        let all: Vec<_> = supports.into_iter().flat_map(named).collect();
+        let (independent, mut axes) = select(&all.iter().map(|(_, vector)| *vector).collect::<Vec<_>>());
+        let direction = |i: usize| {
+            let (support, vector) = all[i].clone();
+            let mut along = [0.0; 3];
+            along.iter_mut().zip(&axes).for_each(|(along, axis)| *along = dot(vector, *axis));
+            Direction { support, vector, along, outside: 0.0 }
+        };
+        let mut held: Vec<_> = independent.iter().map(|&i| direction(i)).collect();
         // By construction. Rounding would leave tiny values.
         held.iter_mut().enumerate().for_each(|(i, direction)| direction.along[i + 1..].fill(0.0));
+        let others = (0..all.len()).filter(|i| !independent.contains(i));
+        let mut repeated: Vec<_> = others.map(direction).collect();
         for direction in &mut repeated {
             direction.outside = length(perpendicular(direction.vector, &axes));
             if direction.outside > PARALLEL {

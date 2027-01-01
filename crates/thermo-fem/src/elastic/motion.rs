@@ -3,7 +3,7 @@
 //! The check uses only the geometry. A factorization is no reliable test: rounding can turn the zero pivot of a free body into a small positive one,
 //! and the result that follows is wrong but fulfils the equations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 use std::fmt;
 
@@ -15,9 +15,18 @@ use crate::element::TET4_FACES;
 use crate::integrate::{dot, length};
 use crate::mesh::Mesh;
 
-/// Square of the smallest displacement that counts, compared with that of the whole motion. Supports that hold a motion only by a lever arm
-/// shorter than 1e-5 of the part do not hold it.
-const NEGLIGIBLE: f64 = 1e-10;
+/// Smallest displacement that counts, compared with that of the whole motion: supports that hold a motion only by a lever arm shorter than
+/// this fraction of the part do not hold it. Directions of supports may be rounded to six decimals.
+const SMALLEST: f64 = 1e-5;
+
+/// The same for sums of squares.
+const NEGLIGIBLE: f64 = SMALLEST * SMALLEST;
+
+/// Largest number of parts that are checked together, which takes a few seconds.
+const MOST_PARTS: usize = 500;
+
+/// Rows that are collected before the decisive ones are selected.
+const MANY: usize = 10_000;
 
 /// Motion of a part as a whole, for small displacements.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,6 +127,52 @@ impl Groups {
     }
 }
 
+/// A few of the constraints `rows` that together prevent the same motions, each the one that the motions left by those before violate most.
+///
+/// A sum over all constraints would let rounding errors grow with the number of nodes, and the result would depend on the mesh. Here it depends on the
+/// largest displacement that a motion has anywhere along a direction held.
+fn decisive<const N: usize>(rows: &[[f64; N]]) -> Vec<[f64; N]> {
+    let product = |a: &[f64; N], b: &[f64; N]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
+    let mut rest = rows.to_vec();
+    let mut selected = Vec::new();
+    while selected.len() < N {
+        let sizes = rest.iter().map(|row| product(row, row)).enumerate();
+        let Some((largest, size)) = sizes.max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
+        if size <= NEGLIGIBLE {
+            break;
+        }
+        selected.push(rows[largest]);
+        let axis = rest[largest].map(|v| v / size.sqrt());
+        for row in &mut rest {
+            let along = product(row, &axis);
+            row.iter_mut().zip(axis).for_each(|(v, axis)| *v -= along * axis);
+        }
+    }
+    selected
+}
+
+/// Constraints on the motion of one part.
+#[derive(Clone, Default)]
+struct Constraints(Vec<[f64; 6]>);
+
+impl Constraints {
+    fn push(&mut self, row: [f64; 6]) {
+        if self.0.len() >= MANY {
+            self.select();
+        }
+        self.0.push(row);
+    }
+
+    fn select(&mut self) {
+        self.0 = decisive(&self.0);
+    }
+
+    /// Whether they hold the part without the help of others, once the decisive ones are selected.
+    fn hold(&self) -> bool {
+        self.0.len() == 6
+    }
+}
+
 /// Reports the first part that can move although nothing deforms. `owners` gives the node whose displacement each node shares.
 pub(super) fn check_supports(
     mesh: &Mesh,
@@ -126,34 +181,8 @@ pub(super) fn check_supports(
 ) -> Result<(), ElasticError> {
     let (parts, parts_of) = connected_parts(mesh, owners);
 
-    // Parts that share nodes influence each other. Each node with its parts is a constraint.
-    let mut groups = Groups((0..parts.len()).collect());
-    parts_of.values().for_each(|sharing| sharing.iter().for_each(|&part| groups.join(sharing[0], part)));
-    let (group_of, count) = groups.numbered();
-    let mut members = vec![Vec::new(); count];
-    let mut position = vec![0; parts.len()];
-    for (part, &group) in group_of.iter().enumerate() {
-        position[part] = members[group].len();
-        members[group].push(part);
-    }
-
-    // For unknowns `v` and `w` of every part, both in m, a node at `x` moves by `v + w × (x - centre) / radius`. The motions that no constraint
-    // prevents are the null space of the sum of `row rowᵀ` over all constraints, each a displacement in a direction that must be zero.
-    let size = |group: usize| 6 * members[group].len();
-    let mut sums: Vec<_> = (0..count).map(|group| vec![0.0; size(group) * size(group)]).collect();
-    let mut constrain = |row: &[(usize, [f64; 6])]| {
-        let Some(&(first, _)) = row.first() else { return };
-        let group = group_of[first];
-        for (a, left) in row {
-            for (b, right) in row {
-                for (i, left) in left.iter().enumerate() {
-                    let start = (6 * position[*a] + i) * size(group) + 6 * position[*b];
-                    let sums = &mut sums[group][start..start + 6];
-                    sums.iter_mut().zip(right).for_each(|(sum, right)| *sum += left * right);
-                }
-            }
-        }
-    };
+    // For unknowns `v` and `w` of every part, both in m, a node at `x` moves by `v + w × (x - centre) / radius`. A row gives its displacement in one
+    // direction, which a support or another part prescribes.
     let row = |part: usize, node: usize, direction: [f64; 3]| {
         let Part { centre, radius, .. } = parts[part];
         let from = std::array::from_fn(|i| (mesh.nodes()[node][i] - centre[i]) / radius);
@@ -161,30 +190,95 @@ pub(super) fn check_supports(
         let [d, e, f] = cross(from, direction);
         [a, b, c, d, e, f]
     };
+    let mut constraints = vec![Constraints::default(); parts.len()];
+    let mut shared = vec![Vec::new(); parts.len()];
     for (&node, sharing) in &parts_of {
         if let Some(held) = held.get(&node) {
             for axis in &held.axes[..held.count()] {
-                constrain(&[(sharing[0], row(sharing[0], node, *axis))]);
+                sharing.iter().for_each(|&part| constraints[part].push(row(part, node, *axis)));
             }
         }
-        for &other in &sharing[1..] {
-            for axis in HeldNode::fixed_axes() {
-                let against = row(other, node, axis).map(|v| -v);
-                constrain(&[(sharing[0], row(sharing[0], node, axis)), (other, against)]);
+        if sharing.len() > 1 {
+            sharing.iter().for_each(|&part| shared[part].push(node));
+        }
+    }
+    constraints.iter_mut().for_each(Constraints::select);
+
+    // A part that is held on its own fixes all its nodes, which may hold others in turn.
+    let mut fixed: Vec<usize> = (0..parts.len()).filter(|&part| constraints[part].hold()).collect();
+    while let Some(part) = fixed.pop() {
+        let mut changed = BTreeSet::new();
+        for &node in &shared[part] {
+            for &other in parts_of.get(&node).into_iter().flatten() {
+                if !constraints[other].hold() || changed.contains(&other) {
+                    let rows = HeldNode::fixed_axes().map(|axis| row(other, node, axis));
+                    rows.into_iter().for_each(|row| constraints[other].push(row));
+                    changed.insert(other);
+                }
+            }
+        }
+        for other in changed {
+            constraints[other].select();
+            if constraints[other].hold() {
+                fixed.push(other);
             }
         }
     }
 
-    for (group, sum) in sums.iter().enumerate() {
-        let n = size(group);
-        let (values, vectors) = eigen(n, |i, j| sum[i * n + j])?;
-        // The sum of many constraints has larger rounding errors.
-        let trace: f64 = values.iter().sum();
-        let limit = NEGLIGIBLE.max(10.0 * f64::EPSILON * trace);
-        let free: Vec<_> = (0..n).filter(|&j| values[j] <= limit).collect();
-        for (position, &part) in members[group].iter().enumerate() {
-            let of_part: Vec<[f64; 6]> =
-                free.iter().map(|&j| std::array::from_fn(|i| vectors[(6 * position + i, j)])).collect();
+    // The others can still hold each other where they share nodes.
+    let is_loose = |part: &usize| !constraints[*part].hold();
+    let mut couplings: BTreeMap<(usize, usize), Vec<[f64; 12]>> = BTreeMap::new();
+    let mut groups = Groups((0..parts.len()).collect());
+    for (&node, sharing) in parts_of.iter().filter(|(_, sharing)| sharing.len() > 1) {
+        let mut loose = sharing.iter().copied().filter(is_loose);
+        let Some(first) = loose.next() else { continue };
+        for other in loose {
+            groups.join(first, other);
+            let rows = couplings.entry((first, other)).or_default();
+            for axis in HeldNode::fixed_axes() {
+                let (a, b) = (row(first, node, axis), row(other, node, axis));
+                rows.push(std::array::from_fn(|i| if i < 6 { a[i] } else { -b[i - 6] }));
+            }
+        }
+    }
+    let (group_of, count) = groups.numbered();
+    let mut members = vec![Vec::new(); count];
+    (0..parts.len()).filter(is_loose).for_each(|part| members[group_of[part]].push(part));
+    let mut couplings_of = vec![Vec::new(); count];
+    for ((first, other), rows) in &couplings {
+        couplings_of[group_of[*first]].push((*first, *other, decisive(rows)));
+    }
+
+    for (members, couplings) in members.iter().zip(&couplings_of) {
+        if members.len() > MOST_PARTS {
+            return Err(ElasticError::DependentParts { count: members.len(), limit: MOST_PARTS });
+        }
+        // The free motions are the null space of the sum of `row rowᵀ`.
+        let n = 6 * members.len();
+        let start = |part: usize| 6 * members.partition_point(|&member| member < part);
+        let mut sum = Mat::<f64>::zeros(n, n);
+        let mut add_row = |row: &[(usize, f64)]| {
+            for &(i, a) in row {
+                row.iter().for_each(|&(j, b)| sum[(i, j)] += a * b);
+            }
+        };
+        for &part in members {
+            for row in &constraints[part].0 {
+                add_row(&std::array::from_fn::<_, 6, _>(|i| (start(part) + i, row[i])));
+            }
+        }
+        for (first, other, rows) in couplings {
+            let (first, other) = (start(*first), start(*other));
+            for row in rows {
+                let index = |i| if i < 6 { first + i } else { other + i - 6 };
+                add_row(&std::array::from_fn::<_, 12, _>(|i| (index(i), row[i])));
+            }
+        }
+        let (values, vectors) = eigen(&sum)?;
+        let free: Vec<_> = (0..n).filter(|&j| values[j] <= NEGLIGIBLE).collect();
+        for &part in members {
+            let component = |j: usize| std::array::from_fn(|i| vectors[(start(part) + i, j)]);
+            let of_part: Vec<[f64; 6]> = free.iter().map(|&j| component(j)).collect();
             let motions = rigid_motions(&of_part, &parts[part])?;
             if !motions.is_empty() {
                 let name = |&region: &usize| mesh.regions()[region].name().to_owned();
@@ -256,14 +350,15 @@ fn connected_parts(mesh: &Mesh, owners: &[usize]) -> (Vec<Part>, BTreeMap<usize,
 /// Independent motions that span those with the given components `v` and `w`, along the global axes where possible.
 fn rigid_motions(motions: &[[f64; 6]], part: &Part) -> Result<Vec<RigidMotion>, ElasticError> {
     // Orthonormal basis of the motions of this part. Others in its group may move without it.
-    let (values, vectors) = eigen(6, |i, j| motions.iter().map(|m| m[i] * m[j]).sum())?;
+    let (values, vectors) = eigen(&Mat::from_fn(6, 6, |i, j| motions.iter().map(|m| m[i] * m[j]).sum()))?;
     let basis: Vec<([f64; 3], [f64; 3])> = (0..6)
         .filter(|&j| values[j] > NEGLIGIBLE)
         .map(|j| (std::array::from_fn(|i| vectors[(i, j)]), std::array::from_fn(|i| vectors[(3 + i, j)])))
         .collect();
 
     // Motions without rotation, and others with perpendicular rotations of unit length.
-    let (values, vectors) = eigen(basis.len(), |i, j| dot(basis[i].1, basis[j].1))?;
+    let (values, vectors) =
+        eigen(&Mat::from_fn(basis.len(), basis.len(), |i, j| dot(basis[i].1, basis[j].1)))?;
     let (mut translations, mut rotations) = (Vec::new(), Vec::new());
     for (j, &value) in values.iter().enumerate() {
         let (mut v, mut w) = ([0.0; 3], [0.0; 3]);
@@ -315,11 +410,10 @@ fn aligned(vectors: &[[f64; 3]]) -> Vec<[f64; 3]> {
 }
 
 /// Eigenvalues in ascending order and eigenvectors as columns.
-fn eigen(n: usize, value: impl Fn(usize, usize) -> f64) -> Result<(Vec<f64>, Mat<f64>), ElasticError> {
-    if n == 0 {
+fn eigen(matrix: &Mat<f64>) -> Result<(Vec<f64>, Mat<f64>), ElasticError> {
+    if matrix.nrows() == 0 {
         return Ok((Vec::new(), Mat::zeros(0, 0)));
     }
-    let matrix = Mat::from_fn(n, n, value);
     let found = matrix.self_adjoint_eigen(Side::Lower).map_err(|_| ElasticError::SupportCheck)?;
     let values = found.S().column_vector().iter().copied().collect();
     Ok((values, found.U().to_owned()))

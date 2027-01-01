@@ -438,3 +438,219 @@ fn displacements_along_free_directions_do_not_hide_a_conflict() {
         assert!(matches!(result, Err(ElasticError::Conflict { .. })), "{sideways}: {result:?}");
     }
 }
+
+/// Thousands of nodes held in the same two oblique directions leave the translation at right angles to both, and one direction leaves two
+/// translations and the rotation about it. Rounding errors of a sum over all nodes would hide this.
+#[test]
+fn many_held_nodes_do_not_hide_a_free_motion() {
+    let mesh = Mesh::new(block(Degree::Linear, [0.1, 0.08, 0.01], [80, 80, 1], 0.0)).expect("valid mesh");
+    let mut random = 1_u64;
+    let mut number = || {
+        random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (random >> 33) as f64 / f64::from(1_u32 << 30) - 1.0
+    };
+    for _ in 0..20 {
+        let [a, b]: [Vector; 2] = std::array::from_fn(|_| unit(std::array::from_fn(|_| number())));
+        let case = format!("{a:?}, {b:?}");
+        let free = free_motions(check(&mesh, named([("z0", along(&[a, b]))])), &case);
+        assert_eq!(free.len(), 1, "{case}: {free:?}");
+        assert_translation(&free[0], cross(a, b), &case);
+        let free = free_motions(check(&mesh, named([("z0", along(&[a]))])), &case);
+        let translations = free.iter().filter(|m| matches!(m, RigidMotion::Translation { .. })).count();
+        assert_eq!((translations, free.len()), (2, 3), "{case}: {free:?}");
+        assert_rotation(&free[2], a, None, &case);
+    }
+}
+
+/// Two supports without a common node, one along z and the other at the angle t to it, hold a guided block along x only by this angle. Whether that
+/// counts must not depend on the mesh.
+#[test]
+fn the_smallest_angle_does_not_depend_on_the_mesh() {
+    for cells in [[10, 2, 1], [20, 16, 1], [60, 50, 1]] {
+        let mut data = block(Degree::Linear, [0.1, 0.08, 0.03], cells, 0.0);
+        let on = |from: f64, to: f64| -> Vec<usize> {
+            let inside = |x: &Vector| x[2] == 0.0 && x[0] >= from && x[0] <= to;
+            (0..data.nodes.len()).filter(|&n| inside(&data.nodes[n])).collect()
+        };
+        let sets = [("left".to_owned(), on(0.0, 0.041)), ("right".to_owned(), on(0.059, 0.1))];
+        data.node_sets.extend(sets);
+        let mesh = Mesh::new(data).expect("valid mesh");
+        for (angle, is_free) in [(1e-7, true), (1e-6, true), (5e-6, true), (5e-5, false), (1e-3, false)] {
+            let case = format!("{cells:?}, {angle:e}");
+            let supports =
+                named([("y0", along(&[Y])), ("left", along(&[Z])), ("right", along(&[[angle, 0.0, 1.0]]))]);
+            let result = check(&mesh, supports);
+            if is_free {
+                let free = free_motions(result, &case);
+                assert_eq!(free.len(), 1, "{case}: {free:?}");
+                match free[0] {
+                    RigidMotion::Translation { direction } => {
+                        assert!(direction[0] > 1.0 - 1e-9, "{case}: {free:?}")
+                    }
+                    _ => panic!("{case}: {free:?}"),
+                }
+            } else {
+                assert!(!matches!(result, Err(ElasticError::Free { .. })), "{case}: {result:?}");
+            }
+        }
+    }
+}
+
+/// Supports along z, along almost the same direction, and along x hold the plane y = 0, whatever their names are. The direction in the middle is off
+/// this plane by rounding only. Its small angle to z must not turn that into a direction held.
+#[test]
+fn names_of_supports_do_not_matter() {
+    let mut data = block(Degree::Linear, SIZE, [3, 3, 3], 0.0);
+    for name in ["a", "b", "c"] {
+        add_point(&mut data, name, [0.0; 3]);
+    }
+    add_point(&mut data, "second", [SIZE[0], 0.0, 0.0]);
+    add_point(&mut data, "third", [0.0, SIZE[1], 0.0]);
+    let mesh = Mesh::new(data).expect("valid mesh");
+    for almost in [[2e-3, 3e-6, 1.0], [1.2e-3, 1e-6, 1.0], [1e-2, 1e-6, 1.0], [2e-2, 5e-7, 1.0]] {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let case = format!("{almost:?}, {order:?}");
+            let directions = order.map(|i| [Z, almost, X][i]);
+            assert_eq!(Support::along(&directions), Err(ElasticError::Directions), "{case}");
+            let mut supports = named(["a", "b", "c"].into_iter().zip(directions.map(|d| along(&[d]))));
+            supports.insert("second".into(), along(&[Y, Z]));
+            supports.insert("third".into(), along(&[Z]));
+            // Nothing holds y at the origin, so the block turns about the vertical line where y = 0 is held along x and x = 0.1 along y.
+            let free = free_motions(check(&mesh, supports), &case);
+            assert_eq!(free.len(), 1, "{case}: {free:?}");
+            match free[0] {
+                RigidMotion::Rotation { axis, .. } => assert!(axis[2] > 1.0 - 1e-9, "{case}: {free:?}"),
+                _ => panic!("{case}: {free:?}"),
+            }
+        }
+    }
+}
+
+/// The same displacement for all supports of a node is never a conflict, also if it has no component along any of them except by rounding.
+#[test]
+fn a_common_displacement_is_no_conflict() {
+    let mut data = block(Degree::Linear, SIZE, [2, 2, 2], 0.0);
+    for name in ["a", "b", "c"] {
+        add_point(&mut data, name, [0.0; 3]);
+    }
+    let mesh = Mesh::new(data).expect("valid mesh");
+    for turn in 1..1000 {
+        // Three directions in a plane, two of them 1.01e-3 rad apart, and a displacement normal to it.
+        let normal = unit([(f64::from(turn)).sin(), (1.7 * f64::from(turn)).cos(), 0.3]);
+        let first = unit(cross(normal, [0.2, 0.5, 1.0]));
+        let second = cross(normal, first);
+        let at = |angle: f64| -> Vector {
+            std::array::from_fn(|d| angle.cos() * first[d] + angle.sin() * second[d])
+        };
+        let model = ElasticModel {
+            elasticities: named([("body", Elasticity::isotropic(70e9, 0.33).expect("valid"))]),
+            supports: named([
+                ("a", along(&[at(0.0)])),
+                ("b", along(&[at(1.01e-3)])),
+                ("c", along(&[at(1.5)])),
+                ("x1", Support::fixed()),
+            ]),
+            ..Default::default()
+        };
+        let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
+        let shift = VectorValue::Uniform(normal.map(|n| 1e-3 * n));
+        let displacements = named(["a", "b", "c"].map(|name| (name, shift)));
+        let result = problem.solve(&ElasticLoads { displacements, ..Default::default() });
+        assert!(result.is_ok(), "{turn}: {result:?}");
+    }
+}
+
+/// Cubes of 1 mm along a diagonal, each joined to the next by an edge parallel to y.
+fn staircase(steps: usize) -> MeshData {
+    let size = 1e-3 * steps as f64;
+    let data = block(Degree::Linear, [size, 1e-3, size], [steps, 1, steps], 0.0);
+    only(data, |c| (c[0] / 1e-3).floor() == (c[2] / 1e-3).floor())
+}
+
+#[test]
+fn chains_of_hinged_parts_are_checked() {
+    const STEPS: usize = 60;
+    let data = staircase(STEPS);
+    let sides = |x: &Vector| x[1] == 0.0;
+    let mut held = data.clone();
+    held.node_sets.push(("side".into(), (0..data.nodes.len()).filter(|&n| sides(&data.nodes[n])).collect()));
+    let mesh = Mesh::new(held).expect("valid mesh");
+    // The first cube is fixed, and the others can turn about the edges between them.
+    let supports = named([("x0", Support::fixed()), ("side", along(&[Y]))]);
+    let free = free_motions(check(&mesh, supports), "chain");
+    assert_eq!(free.len(), 1, "{free:?}");
+    assert_rotation(&free[0], Y, Some([1e-3, 0.0, 1e-3]), "chain");
+    // All corners held.
+    assert_eq!(check(&mesh, named([("side", Support::fixed())])).err().map(|e| e.to_string()), None);
+}
+
+/// Octants of a block that differ in two axes share an edge that ends at the centre. Three of them, each joined to both others, cannot move: after the turns about the first
+/// and the second edge, the third one would have to cancel them, but the three axes are independent. Opposite octants share only the centre.
+#[test]
+fn octants_hang_together_at_edges_and_at_the_centre() {
+    for degree in DEGREES {
+        let centre = [0.05, 0.04, 0.03];
+        let octants = |chosen: &[[bool; 3]]| {
+            let octant = |c: Vector| -> [bool; 3] { std::array::from_fn(|d| c[d] > centre[d]) };
+            Mesh::new(only(block(degree, SIZE, [2, 2, 2], 0.0), |c| chosen.contains(&octant(c))))
+                .expect("valid mesh")
+        };
+        let fixed = || named([("x0", Support::fixed())]);
+        let first = [false; 3];
+        let three = octants(&[first, [true, true, false], [true, false, true]]);
+        assert_eq!(check(&three, fixed()), Ok(()), "{degree:?}");
+        let free = free_motions(check(&octants(&[first, [true; 3]]), fixed()), "opposite");
+        assert_eq!(free.len(), 3, "{degree:?}: {free:?}");
+        for (motion, axis) in free.iter().zip([X, Y, Z]) {
+            assert_rotation(motion, axis, Some(centre), &format!("{degree:?}"));
+        }
+    }
+}
+
+/// The same three octants as one body, with the six supports of a statically determinate body divided between them, so that none is held on its own.
+/// Without the last support, the body turns about the line through the other two points. Very small and very large bodies give the same result.
+#[test]
+fn octants_hold_each_other() {
+    for scale in [1e-5, 1.0, 1e4] {
+        for degree in DEGREES {
+            let case = format!("{degree:?}, scale {scale:e}");
+            let chosen = [[false; 3], [true, true, false], [true, false, true]];
+            let octant = |c: Vector| -> [bool; 3] { std::array::from_fn(|d| c[d] > [0.05, 0.04, 0.03][d]) };
+            let mut data = only(block(degree, SIZE, [2, 2, 2], 0.0), |c| chosen.contains(&octant(c)));
+            add_point(&mut data, "first", [0.0; 3]);
+            add_point(&mut data, "second", [SIZE[0], SIZE[1], 0.0]);
+            add_point(&mut data, "third", [SIZE[0], 0.0, SIZE[2]]);
+            data.surfaces.clear();
+            data.nodes.iter_mut().flatten().for_each(|x| *x *= scale);
+            let mesh = Mesh::new(data).expect("valid mesh");
+            let mut supports =
+                named([("first", Support::fixed()), ("second", along(&[X, Z])), ("third", along(&[Z]))]);
+            assert_eq!(check(&mesh, supports.clone()), Ok(()), "{case}");
+            supports.remove("third");
+            let free = free_motions(check(&mesh, supports), &case);
+            assert_eq!(free.len(), 1, "{case}: {free:?}");
+            match free[0] {
+                RigidMotion::Rotation { axis, through } => {
+                    let line = [SIZE[0], SIZE[1], 0.0];
+                    assert_parallel(axis, line, &case);
+                    assert_on_axis(through.map(|x| x / scale), [0.0; 3], line, &case);
+                }
+                _ => panic!("{case}: {free:?}"),
+            }
+        }
+    }
+}
+
+/// A checkerboard of 800 cubes that touch at edges. Cubes that are held on their own need no common check, others do, which has a limit.
+#[test]
+fn very_many_dependent_parts_are_an_error() {
+    let mut data = block(Degree::Linear, [0.08, 2e-3, 0.08], [40, 1, 40], 0.0);
+    data.surfaces.clear();
+    data = only(data, |c| ((c[0] / 2e-3).floor() + (c[2] / 2e-3).floor()) % 2.0 == 0.0);
+    data.node_sets
+        .push(("side".into(), (0..data.nodes.len()).filter(|&n| data.nodes[n][1] == 0.0).collect()));
+    let mesh = Mesh::new(data).expect("valid mesh");
+    assert_eq!(check(&mesh, named([("side", Support::fixed())])), Ok(()));
+    let result = check(&mesh, named([("side", along(&[Y]))]));
+    assert_eq!(result, Err(ElasticError::DependentParts { count: 800, limit: 500 }));
+}
