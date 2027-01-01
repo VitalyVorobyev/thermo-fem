@@ -42,8 +42,8 @@ the surface, as at the rim of a disc, are replaced by up to ten chords each. For
 
 Two faces belong together if they are closer than a tenth of the edges of the smaller one and the angle between their normals is above 120°. Farther ones are left out, because a surface may leave the other one. So compare the covered area that the library reports with the expected one. Leave chamfers out of a tied surface: next to the contact they are still close enough, and would be pulled flat.
 
-If elements of very different size meet at a curve, small faces can lie farther from a large one than that, up to a tenth of its edges. This cannot be told from a real gap: a small pad above the middle of a long chord looks like a shelf above a flat plate. Therefore it is an error that gives the distances, and `max_gap` has to decide. Faces up to this distance then belong together, and
-those beyond stay open. A chord of length $L$ lies up to $L^2 / (8R)$ away from a curve with the radius $R$.
+If elements of very different size meet at a curve, small faces can lie farther from a large one than that, up to a tenth of its edges. This cannot be told from a real gap: a small pad above the middle of a long chord looks like a shelf above a flat plate. Therefore it is an error that gives the distances, and `max_gap` has to decide. Then two faces belong together if their whole common part is within this distance, and
+all others stay open without an error. So choose it with a margin, and compare the covered area afterwards. A chord of length $L$ lies up to $R - \sqrt{R^2 - L^2/4}$ away from a curve with the radius $R$.
 
 A face that lies opposite several layers is an error.
 

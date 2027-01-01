@@ -436,18 +436,18 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
             let [a, b] = [0, 1].map(|side| self.sides[side][overlap.faces[side]].longest_edge);
             self.surfaces.max_gap.is_none() && overlap.gap > MAX_GAP * a.min(b)
         };
-        let gaps = overlaps.iter().filter(is_unclear).map(|overlap| overlap.gap);
-        let range = gaps.fold(None, |range: Option<[f64; 2]>, gap| match range {
-            None => Some([gap; 2]),
-            Some([low, high]) => Some([low.min(gap), high.max(gap)]),
-        });
-        match range {
-            Some(gaps) => Err(MeshError::TieUnclear { tie: self.surfaces.name.clone(), gaps }),
+        let smallest = overlaps.iter().filter(is_unclear).map(|overlap| overlap.gap).reduce(f64::min);
+        match smallest {
+            // A limit must not cut off any of the others.
+            Some(smallest) => Err(MeshError::TieUnclear {
+                tie: self.surfaces.name.clone(),
+                gaps: [smallest, overlaps.iter().map(|overlap| overlap.gap).fold(0.0, f64::max)],
+            }),
             None => Ok(()),
         }
     }
 
-    /// Common part of two faces, seen along the normal of the dependent one. None if there is none or they are too far apart.
+    /// Common part of two faces, seen along the normal of the dependent one. None if there is none or they are too far apart: a part of them if the user has set a limit, and otherwise all of them.
     fn common_part(&self, faces: [usize; 2]) -> Result<Option<Overlap>, MeshError> {
         let [face, other] = [0, 1].map(|side| &self.sides[side][faces[side]]);
         let origin = face.x[0];
@@ -460,7 +460,7 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
         let size = |triangles: &[[[f64; 2]; 3]]| triangles.iter().map(signed_area).sum::<f64>();
         let sizes = [size(&own), size(&others)];
         let most = self.surfaces.max_gap.unwrap_or(MAX_GAP * face.longest_edge.max(other.longest_edge));
-        let (mut points, mut largest, mut common) = (Vec::new(), 0.0_f64, 0.0);
+        let (mut points, mut largest, mut closest, mut common) = (Vec::new(), 0.0_f64, f64::INFINITY, 0.0);
         for (own, others) in own.iter().flat_map(|own| others.iter().map(move |others| (own, others))) {
             // A piece that lies beyond a strongly curved edge runs the other way around, and another one covers the same place once too often.
             let sign = signed_area(own).signum() * signed_area(others).signum();
@@ -486,10 +486,11 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
                     let xi = [found(face)?, found(other)?];
                     let position = |face: &TiedFace<N>, xi| interpolate(&face.x, &S::values(xi));
                     let gap = dot(sub(position(other, xi[1]), position(face, xi[0])), face.normal).abs();
-                    if gap > most {
+                    if gap > most && self.surfaces.max_gap.is_some() {
                         return Ok(None);
                     }
                     largest = largest.max(gap);
+                    closest = closest.min(gap);
                     let normal = map_surface::<S, N>(&face.x, xi[0]).area_vector;
                     // Area on the curved face for an area in the plane.
                     let slope = length(normal) / dot(normal, face.normal).abs();
@@ -498,7 +499,7 @@ impl<'m, S: ReferenceElement<2, N>, const N: usize> Builder<'m, S, N> {
             }
         }
         let shares = sizes.map(|size| common / size);
-        Ok((!points.is_empty()).then_some(Overlap { shares, faces, points, gap: largest }))
+        Ok((closest <= most).then_some(Overlap { shares, faces, points, gap: largest }))
     }
 }
 

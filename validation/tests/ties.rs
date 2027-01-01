@@ -2355,6 +2355,53 @@ fn a_curved_face_around_a_quarter_is_covered() {
     assert!((covered - 1.0).abs() < 0.01, "{covered}");
 }
 
+/// A block that lies flat on a plate for the first half and then rises. Faces at the kink are partly close, and must not stay open without a question.
+#[test]
+fn surfaces_that_part_slowly_are_not_guessed() {
+    for degree in DEGREES {
+        for cells in [2, 4, 8] {
+            for slope in [0.1, 0.2, 0.3] {
+                let even: Vec<_> = (0..=cells).map(|i| 0.04 * i as f64 / cells as f64).collect();
+                let lower = part(grid(degree, [&even, &even, &[-0.01, 0.0]]), "lower");
+                let upper = part(grid(degree, [&even, &even, &[0.0, 0.01]]), "upper");
+                let upper = moved(upper, |[x, y, z]| [x, y, z + slope * (x - 0.02).max(0.0)]);
+                // Seen along the normal of the slope, its end lies beyond that of the plate by slope² * 20 mm.
+                let lost = 0.5 * slope * slope + 1e-3;
+                let data = join([lower, upper]);
+                for ties in both_ways("lower_z1", "upper_z0") {
+                    let case = format!("{degree:?}, {cells} cells, slope {slope}, {}", ties.dependent);
+                    let high = match Mesh::with_ties(data.clone(), std::slice::from_ref(&ties)) {
+                        Err(MeshError::TieUnclear { gaps: [low, high], .. }) => {
+                            assert!(0.0 < low && low <= high, "{case}: {low}, {high}");
+                            high
+                        }
+                        Err(error) => panic!("{case}: {error}"),
+                        // Everywhere closer than a tenth of these large faces.
+                        Ok(mesh) => {
+                            let covered = mesh.ties()[0].covered_area() / 0.0016;
+                            assert!(covered > 1.0 - lost, "{case}: {covered}");
+                            continue;
+                        }
+                    };
+                    // The limit decides, and the range in the error leads to all that is closer than a tenth of the edges.
+                    let edge = 0.04 / cells as f64 * 2.0_f64.sqrt();
+                    let close = (0.5 + 0.1 * edge / slope / 0.04).min(1.0);
+                    for (max_gap, expected) in [(1e-6, 0.5), (1.001 * high, close)] {
+                        let ties = TiedSurfaces { max_gap: Some(max_gap), ..ties.clone() };
+                        let mesh = match Mesh::with_ties(data.clone(), &[ties]) {
+                            Ok(mesh) => mesh,
+                            Err(error) => panic!("{case}, {max_gap}: {error}"),
+                        };
+                        let covered = mesh.ties()[0].covered_area() / 0.0016;
+                        println!("{case}, {max_gap:.1e}: {covered:.4}");
+                        assert!(covered > expected - lost, "{case}: {covered}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn the_largest_gap_must_be_a_length() {
     for max_gap in [0.0, -1e-3, f64::NAN, f64::INFINITY] {

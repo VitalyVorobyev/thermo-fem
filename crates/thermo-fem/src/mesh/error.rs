@@ -220,13 +220,13 @@ pub enum MeshError {
     },
     /// Parts of the surfaces are farther apart than usual for the smaller elements, but not for the larger ones.
     #[error(
-        "tie `{tie}`: where the surfaces are {:.1e} to {:.1e} m apart, it is not clear whether this is a gap or whether large elements follow a curve; set `max_gap`, beyond which the surfaces are not tied",
+        "tie `{tie}`: it is not clear whether distances from {:.1e} to {:.1e} m are gaps or belong to large elements that follow a curve; set `max_gap`, beyond which the surfaces are not tied",
         .gaps[0], .gaps[1]
     )]
     TieUnclear {
         /// Name of the tie.
         tie: String,
-        /// Smallest and largest distance in m of these parts.
+        /// Smallest distance in m of these parts, and the largest one of all. A larger `max_gap` ties them all.
         gaps: [f64; 2],
     },
     /// The largest gap of a tie is not a length.
