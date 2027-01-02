@@ -13,6 +13,7 @@ state °C explicitly; `thermo-fem-io` converts.
 | Density, specific heat | ρ, c_p | kg/m³, J/(kg K) |
 | Film coefficient, interface conductance | h, h_c | W/(m² K) |
 | Young's / shear modulus | E, G | Pa |
+| Joint stiffness, normal and tangential | k_n, k_t | N/m³ |
 | Expansion coefficient (secant, from the reference temperature) | α | 1/K |
 
 ## Signs
@@ -21,6 +22,7 @@ state °C explicitly; `thermo-fem-io` converts.
 - Convection into the body: `h (T_inf - T)`. Radiation into the body: `ε σ (T_inf⁴ - T⁴)`.
 - Stress is positive in tension. Pressure is positive when it **pushes on** the surface.
 - Surface normals point out of the body.
+- Heat and force through a joint are those out of and on the region that comes first in the mesh.
 - Thermal strain is `α (T - T₀)`, where `T₀` is the stress-free temperature: one global value, with an optional
   override per material region. The Rust interface takes a value for every region.
 - A table of `α` holds secant coefficients from its own reference temperature `T_ref`, which is part of the table. Thermal strain is then `α(T) (T - T_ref) - α(T₀) (T₀ - T_ref)`.

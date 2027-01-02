@@ -109,7 +109,7 @@ For values of $h$ much larger than $k$ divided by the element size, this term fo
 
 ## Displacements
 
-Each multiplier gives three conditions, one for each direction. All ties hold displacements together, also those with a thermal conductance: parts can neither slide nor separate.
+Each multiplier gives three conditions, one for each direction. All ties hold displacements together, also those with a thermal conductance: parts can neither slide nor separate. For a joint that [gives way](thermo-elasticity.md#joints-that-give-way), the parts need a common mesh.
 
 **Supports.** A support can hold a vertex of the dependent surface along some directions, such as the normal of a symmetry plane. Only the conditions along these directions then pass to the neighbours, in the same way as for temperatures. Their own axes do not have to agree with those of the vertex. If all vertices near a part
 of the tie are held along a direction, as in a slice that is one element thick and held on both sides, the model is refused. Exchange the surfaces, hold only one side, or use more elements.

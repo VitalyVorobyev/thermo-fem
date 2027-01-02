@@ -99,7 +99,59 @@ Parts that are held on their own are taken as fixed for their neighbours. Up to 
 
 The result does not depend on the material, unlike a test by the factorization. For a block in a guide that was tilted by between $3 \cdot 10^{-6}$ and $10^{-2}$ rad, about half of the factorizations succeeded although the block could slide, with displacements of $10^6$ m or more.
 
+[Joints that give way](#joints-that-give-way) resist all motions of their sides against each other, or without $k_t$ only those along the normal. A flat one then leaves two translations and a rotation free, a cylinder a translation and a rotation, and a sphere three rotations. For each pair of parts, a motion counts as free if its displacement along the normals, as a root mean square over the joint, is below
+$10^{-5}$ of its size. The flat or quadratic faces of a mesh are not quite those of a cylinder or sphere, so a ball in a mesh of its cavity would hold by the edges between the faces, more weakly the finer the mesh. Motions against such edges therefore count as free too: those whose displacement along the normals is not larger than the whole one times the sine of the angle between neighbouring faces of the joint. Angles above 30° are taken as
+edges of the real part. In a coarse mesh, a slightly conical seat can thus count as a cylinder. Give the joint a small $k_t$, or support the part, if it is held by something else.
+
 If the solver still reports that the matrix is not positive definite, rounding errors would decide the result. Possible causes are an extremely slender body (a beam 3000 times longer than high) or extremely different stiffnesses.
+
+## Joints that give way
+
+Parts that share faces are bonded. A layer of glue, an optical contact or two metal faces pressed together are softer than that. Meshing a layer a hundred times thinner than the parts takes many elements, and between metal faces there is no layer to mesh. A joint with a stiffness describes both by what matters for the parts: the
+stress that it passes on for the displacement $\mathbf u_1 - \mathbf u_2$ of its sides against each other. With the normal $\mathbf n$, the side 2 pulls at the side 1 by
+
+$$ \mathbf t = -\left[ k_n\, \mathbf n \mathbf n^T + k_t\, (\mathbf I - \mathbf n \mathbf n^T) \right] (\mathbf u_1 - \mathbf u_2) . $$
+
+The stiffnesses $k_n$ along the normal and $k_t$ along the face are given per area, in N/m³. Jointed rock was modelled in this way early on {{#cite goodman1968model}}. As at an [interface with a conductance](heat-conduction.md#interfaces-with-finite-conductance), the mesh carries the joint as pairs of coincident faces with separate nodes. Each pair adds
+
+$$ \delta \mathbf u^T \mathbf K_j\, \mathbf u = \int (\delta\mathbf u_1 - \delta\mathbf u_2)^T \left[ k_n\, \mathbf n \mathbf n^T + k_t\, (\mathbf I - \mathbf n \mathbf n^T) \right] (\mathbf u_1 - \mathbf u_2) \,dA , $$
+
+so the matrix stays symmetric and positive definite. The normal is that of the curved face at each of 7 integration points. They integrate the product of two quadratic functions on flat faces exactly, so a uniform stress and one that varies linearly over the joint pass through it without an error.
+
+**Alternatives.** Springs between pairs of nodes need an area for each node, and the corners of a quadratic triangle get none under a uniform stress. Integration at the nodes instead of inside the faces reduces oscillations of the stress along stiff joints {{#cite schellekens1993numerical}}, but would not pass a linear stress exactly. The library therefore
+gives the force through the joint, a sum in which oscillations cancel, and not a stress at its points. A layer of solid elements resolves the stress in the glue and its rim, which a joint cannot; use the [nearly incompressible](incompressibility.md) element there for silicone.
+
+### What it leaves out
+
+- The joint is linear. It pulls as it pushes, and with $k_t$ it resists any shear: nothing opens, slips or wears. Compare the tension and shear that the force through the joint implies with what the real joint can bear.
+- The layer has no thickness: it does not expand, and its own weight and its stiffness within the plane are missing.
+- The two sides interact only at the same place. A nearly incompressible layer between wide faces is much stiffer inside than at its rim, where it can bulge out. One pair of numbers is then a mean for the whole joint.
+- Load on a joint is an error, because it does not tell which side it acts on. Supports of a surface hold the side that belongs to it, and those of a node set hold both.
+- Joints next to [nearly incompressible](incompressibility.md) regions and at the faces of [ties](ties.md) are an error.
+
+Where a joint ends inside a body, the nodes of its edge stay shared, so its sides cannot move apart there. Refine the mesh at such an edge.
+
+### Which value to use
+
+For a layer of thickness $t$ that is much thinner than wide, with Young's modulus $E$, Poisson's ratio $\nu$ and shear modulus $G$,
+
+$$ k_t = \frac{G}{t} , \qquad \frac{E}{t} \le k_n \le \frac{1 - \nu}{(1 + \nu)(1 - 2 \nu)} \frac{E}{t} . $$
+
+The upper limit holds if the parts keep the layer from contracting sideways, as stiff parts do away from its rim. For 0.1 mm of an epoxy with $E$ = 3 GPa and $\nu$ = 0.35, $k_t$ is 1.1 · 10¹³ N/m³ and $k_n$ is 3 to 4.8 · 10¹³ N/m³. Close to $\nu = ½$ the limits are far apart, and $k_n$ of a layer of rubber depends on its width.
+
+The stiffness of faces pressed together depends on pressure and roughness, and that of screwed parts also on where the screws press. It is rarely known well. Vary it over its plausible range before you trust a result.
+
+### How much it matters
+
+A joint gives way noticeably if $k$ is not much larger than $E / L$, with the modulus $E$ of the parts and the length $L$ over which they deform. A steel ball of 5 mm radius in an aluminium shell of 10 mm, cooled by 20 K, gets a pressure of 17.8 MPa if it is bonded, 7.2 MPa with $k_n$ = 10¹³ N/m³ and 1.1 MPa with 10¹² N/m³.
+
+If two layers of the thicknesses $t_1$ and $t_2$ expand differently by $\Delta\varepsilon$ and do not bend, they slide against each other at their free end, at the distance $\ell$ from the middle, by {{#cite chen1979thermal}}
+
+$$ \delta = \Delta\varepsilon\, \frac{\tanh \beta \ell}{\beta} , \qquad \beta^2 = k_t \left( \frac{1}{E_1 t_1} + \frac{1}{E_2 t_2} \right) . $$
+
+So a joint holds the layers together only if they are longer than about $1 / \beta$. For a circuit board of 0.8 mm on 2 mm of aluminium, this is 35 mm at $k_t$ = 10¹⁰ N/m³ and 3.5 mm at 10¹² N/m³.
+
+**Limits of the numbers.** For large $k$, the result approaches that of bonded parts, with a difference in proportion to $1 / k$. With elements of size $\ell$, rounding takes over at about $k \ell / E = 10^7$, where the difference was 4 · 10⁻⁹ of the largest displacement in a test. Beyond, the error grows in proportion to $k$, to 10⁻⁶ at $10^{10}$, until the solver reports that the matrix is not positive definite. Leave the stiffness out if parts are bonded. If a soft joint alone holds a part, rounding errors grow as $E / (k \ell)$; they were 7 · 10⁻¹⁰ of the displacement at 10⁴.
 
 ## Inertia relief
 

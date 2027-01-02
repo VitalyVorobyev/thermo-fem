@@ -63,7 +63,7 @@ have two values at each of its nodes. Several joints can meet or cross, but not 
 
 - In a problem file, a joint must lie between two regions. From Rust, a cut inside one region is possible too, but the heat reported for it has no meaning.
 - Conductance does not depend on temperature, pressure or time. The faces of both parts must match, as everywhere in the mesh.
-- A joint cannot have a heat flux, convection or radiation of its own. A prescribed temperature applies to both sides.
+- A joint cannot have a heat flux, convection or radiation of its own. A prescribed temperature applies to both sides. If the joint [gives way](thermo-elasticity.md#joints-that-give-way), it cannot have a pressure, a traction or forces on its nodes either.
 - Temperatures given as functions of position are the same on both sides, so they cannot describe an initial temperature that jumps at a joint. Initial temperatures by node can.
 
 ### Ties
@@ -111,7 +111,7 @@ Used from Rust or with a [problem file](usage.md#deformation), alone or after st
   its displacement, both [report an error](linear-solvers.md).
 - Displacement at every node, and a [smooth stress at the nodes](thermo-elasticity.md#stress-recovery) of each region, with its von Mises and principal stresses. Also the stress in the elements: its mean in result files, and the values at four points from Rust.
 - Every result reports the force on each support and the resultant of each load. Their sum is zero up to rounding, which [grows](incompressibility.md#using-it) for nearly incompressible materials.
-- Parts that share faces are bonded, also where a [joint](#joints) resists heat.
+- Parts that share faces are bonded, also where a [joint](#joints) resists heat, unless the surface between them has a [stiffness](thermo-elasticity.md#joints-that-give-way) along its normal and along the face. Its sides then move against each other in proportion to the stress, as in a layer of glue. Without stiffness along the face, they slide without friction. The force through each such joint is reported.
 - Supports that leave a part free to move are an error that [names the part and its free motions](thermo-elasticity.md#missing-supports).
 
 Displacement and strain are small.
@@ -170,6 +170,9 @@ The element for nearly incompressible materials reproduces linear strain and fre
 In a thick cylinder under pressure, the error in stress at 0.4999 is four times that at 0.3 and stops growing towards ½. That of standard elements is 190 times larger.
 A [thin bond](incompressibility.md#locking) with one layer of cells is 6 % too stiff.
 
+[Joints that give way](thermo-elasticity.md#joints-that-give-way) pass uniform stress, bending and torsion to rounding error, on distorted meshes and with stiffnesses from 10⁹ to 10¹⁶ N/m³. For a ball shrunk into a shell, displacement and stress converge as they do for bonded parts, and the pressure between them agrees with the exact one within 0.1 % with quadratic elements.
+The slip of two layers that expand differently agrees with the [formula](thermo-elasticity.md#how-much-it-matters) for layers that do not shear within 0.07 % at 10¹⁰ N/m³, and this difference falls in proportion to the stiffness.
+
 Stress recovered at the nodes reproduces quadratic stress (Tet10) and linear stress (Tet4) to rounding error, also at the interface of bonded layers, where each side has its own. For smooth solutions it is [more accurate](thermo-elasticity.md#stress-recovery) than the stress in the elements and approaches the exact one faster, with a power between 2.3 and 3 of the element size for Tet10. Bars with one cell in their section gain nothing, and values within about four elements of the rim of a bond or a re-entrant corner can be several times too large.
 
 VTU files are read back with [meshio](https://github.com/nschloe/meshio), which must return the same coordinates, elements and fields bit for bit.
@@ -177,6 +180,6 @@ VTU files are read back with [meshio](https://github.com/nschloe/meshio), which 
 ## Outside the scope
 
 - CAD import and mesh generation. Use [Gmsh](https://gmsh.info) or another mesher.
-- Contact, friction, bolt preload, plasticity and large deformation.
+- Contact with parts that separate, friction, bolt preload, plasticity and large deformation.
 - Fluid flow. Convection enters through film coefficients.
 - Two-way coupling. Deformation does not change the heat conduction problem.

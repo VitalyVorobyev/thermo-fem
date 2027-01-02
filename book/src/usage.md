@@ -54,7 +54,7 @@ source = { board = 6e5 }        # W/m³
 | `regions` | Material of every region of the mesh. `axes` lists the material axes 1, 2 and 3 as unit vectors in global coordinates; without it, they are the global axes |
 | `convection` | Film coefficient of surfaces that exchange heat with the surroundings, the same in all cases |
 | `radiation` | Emissivity, above 0 and at most 1, of surfaces that [radiate to their surroundings](heat-conduction.md#radiation-to-the-surroundings), the same in all cases. A surface can have convection and radiation |
-| `conductance` | [Conductance](heat-conduction.md#interfaces-with-finite-conductance) of surfaces between two parts, the same in all cases. Without it, the parts are perfectly bonded |
+| `conductance` | [Conductance](heat-conduction.md#interfaces-with-finite-conductance) of surfaces between two parts, the same in all cases. Without it, heat passes between the parts as if they were one |
 | `cases` | One or more load cases. Their names become file names |
 | `temperature` | Prescribed temperature of surfaces or node sets. All cases prescribe it for the same names |
 | `ambient` | Ambient temperature for every surface in `convection` |
@@ -216,6 +216,7 @@ gravity = [0.0, 0.0, -9.81]                 # m/s²
 | `expansion` | Coefficient of thermal expansion: one number, or three along the material axes |
 | `stress_free` | Temperature at which there is no thermal stress. A region can have its own |
 | `formulation` | Element of a region: `"nearly_incompressible"` for [silicone and similar materials](#nearly-incompressible-materials), otherwise `"standard"` |
+| `stiffness` | Optional, for surfaces between two parts that [give way](#joints-that-give-way) |
 | `supports` | Surfaces and node sets that are held, the same in all cases: `"fixed"`, or a list of one to three directions along which they cannot move. They must [prevent every rigid motion](thermo-elasticity.md#supports) |
 | `displacement` | Displacement of supports as a vector in global coordinates, which must lie along the directions held. Supports not listed stay at zero |
 | `pressure` | Pressure on surfaces. Positive values push on the body |
@@ -227,6 +228,17 @@ gravity = [0.0, 0.0, -9.81]                 # m/s²
 Mechanical loads do not depend on time. Axes of a region apply to all properties of its material.
 
 If no material has a conductivity, the problem has no temperature, and the deformation comes from mechanical loads alone.
+
+#### Joints that give way
+
+Parts of one mesh are bonded. A surface between two of them with a [stiffness](thermo-elasticity.md#joints-that-give-way) gives way instead, like a layer of glue:
+
+```toml
+[stiffness]                     # N/m³, the same for all cases
+gasket = { normal = 1e13, tangential = 4e12 }
+```
+
+With `tangential = 0`, the parts slide without friction. In a problem with temperatures, the surface also needs an entry in `conductance`, because its sides have temperatures of their own then. Tied parts cannot have a stiffness.
 
 #### Bodies without supports
 
@@ -272,6 +284,7 @@ Support faces of such regions by surfaces. A set of nodes, from a curve or point
 
 Heat through a joint, under `conductance`, is positive if it leaves the part whose region comes first in the mesh file. It stays in the body and does not count in the balance.
 For each tie, `ties` has the tied area in m² and the largest gap in m, `heat` has under `ties` the heat from the dependent to the independent side, and `force` the force on the part with the dependent surface.
+For each joint with a `stiffness`, `force` has under `joints` the force on the part whose region comes first in the mesh file.
 `tie_difference` is the root mean square of the difference between both sides, in K for the temperature and in m for the deformation. Without a conductance it should be small: above a few percent, [the elements at the tie are too large](ties.md#edges-of-the-tie). The program prints a message if temperatures differ by more than 5 % of their range.
 
 Heat is in W for a steady problem. For a transient one it is the heat in J since time 0, and `stored` is the part that remained in the body.
