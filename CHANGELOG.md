@@ -6,7 +6,7 @@ All packages share one version, on crates.io and PyPI. In 0.x releases, the inte
 
 ### Added
 
-- Joints that give way: `ElasticModel::joints`, `[joints]` in problem files and `Model.joints` in Python give a surface between two parts a stiffness along its normal and across it, for soft glue or parts that slide on each other. `ForceBalance::joints` and the report have the force through each.
+- Joints that give way: `ElasticModel::joints`, `[joints]` in problem files and `Model.joints` in Python give a surface between two parts a stiffness along its normal and across it, for soft glue or parts that slide on each other. `ForceBalance::joints` and the report have the force through each. Parts that can slide or turn on joints without tangential stiffness are an error, also on curved seats (`ElasticError::CurvedSeat`).
 
 ### Changed
 

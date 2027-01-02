@@ -10,7 +10,8 @@ use std::fmt;
 use faer::{Mat, Side};
 use rayon::prelude::*;
 
-use super::joint::Joints;
+use super::joint::{CurvedFacet, Joints};
+use super::seat;
 use super::support::{HeldNode, perpendicular, unit};
 use super::{ElasticError, add};
 use crate::element::TET4_FACES;
@@ -26,6 +27,13 @@ const NEGLIGIBLE: f64 = SMALLEST * SMALLEST;
 
 /// Largest number of parts that are checked together, which takes a few seconds.
 const MOST_PARTS: usize = 500;
+
+/// Largest number of free motions for which the seats are weighed against each other, and number of attempts.
+const MOST_WEIGHED: usize = 100;
+const MOST_ROUNDS: usize = 20;
+
+/// Part of the largest square of a displacement below which a part does not take part in a motion in doubt.
+const SMALL_SHARE: f64 = 0.01;
 
 /// Rows that are collected before the decisive ones are selected.
 const MANY: usize = 10_000;
@@ -178,6 +186,11 @@ impl Constraints {
         self.0 = decisive(&self.0);
     }
 
+    /// Those of a part that cannot move at all.
+    fn all() -> Self {
+        Self((0..6).map(|i| std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 })).collect())
+    }
+
     /// Whether they hold the part without the help of others, once the decisive ones are selected.
     fn hold(&self) -> bool {
         self.0.len() == 6
@@ -190,6 +203,85 @@ struct Coupling {
     rows: Vec<Vec<f64>>,
 }
 
+/// Smooth curved surface on which parts slide without friction, by the pairs of parts that meet there, the smaller number first.
+type CurvedSeat = BTreeMap<[usize; 2], Meeting>;
+
+/// Facets of a curved seat between two parts.
+#[derive(Clone, Default)]
+struct Meeting {
+    joints: BTreeSet<String>,
+    facets: usize,
+    /// Whether smooth facets surround a corner.
+    is_surrounded: bool,
+    /// Area in m².
+    area: f64,
+    /// Sums of `row rowᵀ` with the twelve unknowns of both parts, for the directions in which the seat holds motions and for those in which its mesh leaves this in doubt.
+    sums: [[[f64; 12]; 12]; 2],
+}
+
+/// The same sums for the motions in question, by the area.
+struct Judgement {
+    holds: Mat<f64>,
+    doubts: Mat<f64>,
+}
+
+/// Judges the columns of `motions`, in which the unknowns of a part begin at the row `start`, or all others are zero if there is none.
+fn judge<'s>(
+    seats: impl Iterator<Item = &'s CurvedSeat>,
+    motions: &Mat<f64>,
+    start: impl Fn(usize) -> Option<usize>,
+) -> Vec<Judgement> {
+    let m = motions.ncols();
+    let (mut judged, mut small) = (Vec::<Judgement>::new(), Vec::new());
+    let mut add_unit = |meetings: &[(&[usize; 2], &Meeting)]| {
+        let area: f64 = meetings.iter().map(|(_, meeting)| meeting.area).sum();
+        let mut sums = [Mat::zeros(m, m), Mat::zeros(m, m)];
+        for (pair, meeting) in meetings {
+            let starts = pair.map(&start);
+            let local =
+                Mat::from_fn(12, m, |i, j| starts[i / 6].map_or(0.0, |start| motions[(start + i % 6, j)]));
+            for (sum, of_pair) in sums.iter_mut().zip(&meeting.sums) {
+                *sum += local.transpose() * Mat::from_fn(12, 12, |i, j| of_pair[i][j] / area) * &local;
+            }
+        }
+        let [holds, doubts] = sums;
+        match judged.first_mut() {
+            // With many motions, one sum for all seats saves much time and memory.
+            Some(all) if m > MOST_WEIGHED => {
+                all.holds += holds;
+                all.doubts += doubts;
+            }
+            _ => judged.push(Judgement { holds, doubts }),
+        }
+    };
+    let mut large = Vec::new();
+    for seat in seats {
+        let here = seat.iter().filter(|(pair, _)| pair.iter().any(|&part| start(part).is_some()));
+        let here: Vec<_> = here.collect();
+        let is_surrounded = here.iter().any(|(_, meeting)| meeting.is_surrounded);
+        if is_surrounded && here.iter().map(|(_, meeting)| meeting.facets).sum::<usize>() >= seat::MANY {
+            large.push(here);
+        } else {
+            small.extend(here);
+        }
+    }
+    // Small ones get no factor of their own, because a few facets can seem to hold what the whole seat leaves free.
+    // They are judged with the largest between the same parts, or else together.
+    small.retain(|&(pair, meeting)| {
+        let area = |unit: &[(&[usize; 2], &Meeting)]| {
+            unit.iter().filter(|(other, _)| *other == pair).map(|(_, meeting)| meeting.area).sum::<f64>()
+        };
+        let largest = large.iter_mut().max_by(|a, b| area(a).total_cmp(&area(b)));
+        let largest = largest.filter(|unit| area(unit) > 0.0);
+        largest.map(|unit| unit.push((pair, meeting))).is_none()
+    });
+    large.iter().for_each(|unit| add_unit(unit));
+    if !small.is_empty() {
+        add_unit(&small);
+    }
+    judged
+}
+
 /// Reports the first part that can move although nothing deforms, neither parts nor `joints`. `ties` gives conditions between
 /// nodes: sums of their displacements along vectors that are zero.
 pub(super) fn check_supports(
@@ -199,17 +291,18 @@ pub(super) fn check_supports(
     ties: &[Vec<(usize, [f64; 3])>],
 ) -> Result<(), ElasticError> {
     let tied = ties.iter().flatten().map(|(node, _)| *node).chain(joints.nodes()).collect();
-    let (parts, parts_of) = connected_parts(mesh, &joints.owners, held, &tied);
+    let (parts, part_of, parts_of) = connected_parts(mesh, &joints.owners, held, &tied);
 
     // For unknowns `v` and `w` of every part, both in m, a node at `x` moves by `v + w × (x - centre) / radius`. A row gives its displacement in one
     // direction, which a support or another part prescribes.
-    let row = |part: usize, node: usize, direction: [f64; 3]| {
+    let row_at = |part: usize, x: [f64; 3], direction: [f64; 3]| {
         let Part { centre, radius, .. } = parts[part];
-        let from = std::array::from_fn(|i| (mesh.nodes()[node][i] - centre[i]) / radius);
+        let from = std::array::from_fn(|i| (x[i] - centre[i]) / radius);
         let [a, b, c] = direction;
         let [d, e, f] = cross(from, direction);
         [a, b, c, d, e, f]
     };
+    let row = |part: usize, node: usize, direction: [f64; 3]| row_at(part, mesh.nodes()[node], direction);
     let mut constraints = vec![Constraints::default(); parts.len()];
     let mut shared = vec![Vec::new(); parts.len()];
     for (&node, sharing) in &parts_of {
@@ -247,9 +340,68 @@ pub(super) fn check_supports(
         coupling.parts.iter().for_each(|&part| ties_of[part].push(index));
     }
 
+    let mut seats: BTreeMap<usize, CurvedSeat> = BTreeMap::new();
+    let mut seats_at = vec![BTreeSet::new(); parts.len()];
+    for CurvedFacet { joint, facet, curve } in joints.curved() {
+        let Some(opposite) = facet.opposite else { continue };
+        let mut pair = [facet.face, opposite].map(|face| part_of[face.element]);
+        pair.sort_unstable();
+        if pair[0] == pair[1] {
+            continue;
+        }
+        pair.iter().for_each(|&part| _ = seats_at[part].insert(curve.patch));
+        let meeting = seats.entry(curve.patch).or_default().entry(pair).or_default();
+        if !meeting.joints.contains(joint) {
+            meeting.joints.insert(joint.to_owned());
+        }
+        let (holds, doubts) = seat::directions(mesh, facet, curve);
+        meeting.facets += 1;
+        meeting.is_surrounded |= curve.is_surrounded;
+        meeting.area += holds.iter().map(|hold| hold.weight).sum::<f64>();
+        for (directions, sum) in [holds, doubts].into_iter().zip(&mut meeting.sums) {
+            for seat::Direction { at, along, weight } in directions {
+                let [a, b] = pair.map(|part| row_at(part, at, along));
+                let row: [f64; 12] = std::array::from_fn(|i| if i < 6 { a[i] } else { -b[i - 6] });
+                for (sums, a) in sum.iter_mut().zip(row) {
+                    sums.iter_mut().zip(row).for_each(|(sum, b)| *sum += weight * a * b);
+                }
+            }
+        }
+    }
+    // Whether the curved seats on parts that are held prevent all motions that the other constraints of a part leave.
+    let is_held_by_seats = |part: usize, constraints: &[Constraints]| -> Result<bool, ElasticError> {
+        let rows = &constraints[part].0;
+        let (values, vectors) = eigen(&products(rows))?;
+        let free: Vec<_> = (0..6).filter(|&j| values[j] <= NEGLIGIBLE).collect();
+        let free = Mat::from_fn(6, free.len(), |i, j| vectors[(i, free[j])]);
+        let on_held = |pair: &&[usize; 2]| {
+            pair.contains(&part) && pair.iter().all(|&other| other == part || constraints[other].hold())
+        };
+        let here: Vec<CurvedSeat> = seats_at[part]
+            .iter()
+            .map(|patch| {
+                let meetings = seats[patch].iter().filter(|(pair, _)| on_held(pair));
+                meetings.map(|(pair, meeting)| (*pair, meeting.clone())).collect()
+            })
+            .collect();
+        let judged = judge(here.iter(), &free, |other| (other == part).then_some(0));
+        let [definite, doubtful] = not_held(&judged, free.ncols())?;
+        Ok(definite.ncols() + doubtful.ncols() == 0)
+    };
+
     // A part that is held on its own fixes all its nodes, which may hold others in turn.
     let mut fixed: Vec<usize> = (0..parts.len()).filter(|&part| constraints[part].hold()).collect();
-    while let Some(part) = fixed.pop() {
+    let mut on_seats: BTreeSet<usize> = (0..parts.len()).filter(|&part| !seats_at[part].is_empty()).collect();
+    loop {
+        let Some(part) = fixed.pop() else {
+            let Some(part) = on_seats.pop_first() else { break };
+            if !constraints[part].hold() && is_held_by_seats(part, &constraints)? {
+                constraints[part] = Constraints::all();
+                fixed.push(part);
+            }
+            continue;
+        };
+        on_seats.extend(seats_at[part].iter().flat_map(|patch| seats[patch].keys()).flatten());
         let mut changed = BTreeSet::new();
         for &node in &shared[part] {
             for &other in parts_of.get(&node).into_iter().flatten() {
@@ -271,6 +423,9 @@ pub(super) fn check_supports(
         }
         for other in changed {
             constraints[other].select();
+            if !seats_at[other].is_empty() {
+                on_seats.insert(other);
+            }
             if constraints[other].hold() {
                 fixed.push(other);
             }
@@ -308,7 +463,19 @@ pub(super) fn check_supports(
         let rows = rows.into_iter().map(of_loose).collect();
         all.push(Coupling { parts: loose.iter().map(|&i| parts[i]).collect(), rows });
     }
+    for [a, b] in seats.values().flat_map(|seat| seat.keys()) {
+        if is_loose(a) && is_loose(b) {
+            groups.join(*a, *b);
+        }
+    }
     let (group_of, count) = groups.numbered();
+    // A seat can reach parts that do not hold each other, because a fixed one lies between them.
+    let mut seats_of = vec![Vec::new(); count];
+    for seat in seats.values() {
+        let loose: BTreeSet<_> =
+            seat.keys().flatten().filter(|&part| is_loose(part)).map(|&part| group_of[part]).collect();
+        loose.into_iter().for_each(|group| seats_of[group].push(seat));
+    }
     let mut members = vec![Vec::new(); count];
     (0..parts.len()).filter(is_loose).for_each(|part| members[group_of[part]].push(part));
     let mut couplings_of = vec![Vec::new(); count];
@@ -316,7 +483,7 @@ pub(super) fn check_supports(
         couplings_of[group_of[coupling.parts[0]]].push(coupling);
     }
 
-    for (members, couplings) in members.iter().zip(&couplings_of) {
+    for ((members, couplings), seats) in members.iter().zip(&couplings_of).zip(&seats_of) {
         if members.len() > MOST_PARTS {
             return Err(ElasticError::DependentParts { count: members.len(), limit: MOST_PARTS });
         }
@@ -342,31 +509,141 @@ pub(super) fn check_supports(
         }
         let (values, vectors) = eigen(&sum)?;
         let free: Vec<_> = (0..n).filter(|&j| values[j] <= NEGLIGIBLE).collect();
-        for &part in members {
-            let component = |j: usize| std::array::from_fn(|i| vectors[(start(part) + i, j)]);
-            let of_part: Vec<[f64; 6]> = free.iter().map(|&j| component(j)).collect();
-            let motions = rigid_motions(&of_part, &parts[part])?;
+        let free = Mat::from_fn(n, free.len(), |i, j| vectors[(i, free[j])]);
+        let place = |part: usize| members.binary_search(&part).is_ok().then(|| start(part));
+        let judged = judge(seats.iter().copied(), &free, place);
+        let [definite, doubtful] = not_held(&judged, free.ncols())?.map(|left| &free * left);
+
+        let of_part = |motions: &Mat<f64>, part: usize| -> Vec<[f64; 6]> {
+            let component = |j: usize| std::array::from_fn(|i| motions[(start(part) + i, j)]);
+            (0..motions.ncols()).map(component).collect()
+        };
+        // What the motions in doubt add for a part to those that it has in any case.
+        let added = |part: usize| -> Result<(Vec<[f64; 6]>, f64), ElasticError> {
+            let (values, axes) = eigen(&products(&of_part(&definite, part)))?;
+            let mut motions = of_part(&doubtful, part);
+            for motion in &mut motions {
+                for j in (0..6).filter(|&j| values[j] > NEGLIGIBLE) {
+                    let along: f64 = (0..6).map(|i| motion[i] * axes[(i, j)]).sum();
+                    (0..6).for_each(|i| motion[i] -= along * axes[(i, j)]);
+                }
+            }
+            let size = eigen(&products(&motions))?.0.into_iter().fold(0.0, f64::max);
+            Ok((motions, size))
+        };
+        // Motions in doubt follow the facets, so that parts that are held seem to move a little too.
+        let added = members.iter().map(|&part| added(part)).collect::<Result<Vec<_>, _>>()?;
+        let least = (SMALL_SHARE * added.iter().map(|(_, size)| *size).fold(0.0, f64::max)).max(NEGLIGIBLE);
+        for (&part, (added, size)) in members.iter().zip(added) {
+            let mut motions = of_part(&definite, part);
+            let is_doubtful = size > least;
+            if is_doubtful {
+                motions.extend(added);
+            }
+            let motions =
+                rigid_motions(&motions, &parts[part], if is_doubtful { least } else { NEGLIGIBLE })?;
             if !motions.is_empty() {
                 let name = |&region: &usize| mesh.regions()[region].name().to_owned();
                 let Part { regions, centre, .. } = &parts[part];
-                return Err(ElasticError::Free {
-                    regions: regions.iter().map(name).collect(),
-                    centre: *centre,
-                    motions,
-                });
+                let (regions, centre) = (regions.iter().map(name).collect(), *centre);
+                if !is_doubtful {
+                    return Err(ElasticError::Free { regions, centre, motions });
+                }
+                let names = |is_here: &dyn Fn(&[usize; 2]) -> bool| -> BTreeSet<String> {
+                    let here = seats.iter().copied().flatten().filter(|(pair, _)| is_here(pair));
+                    here.flat_map(|(_, meeting)| &meeting.joints).cloned().collect()
+                };
+                let mut joints = names(&|pair| pair.contains(&part));
+                if joints.is_empty() {
+                    joints = names(&|_| true);
+                }
+                let joints = joints.into_iter().collect();
+                return Err(ElasticError::CurvedSeat { joints, regions, centre, motions });
             }
         }
     }
     Ok(())
 }
 
-/// Parts joined by faces, and the parts of every node that is held or `tied` or belongs to several.
+/// Smallest ratio between the eigenvalues of a weighted sum at which the smallest still has at least three digits.
+const LEAST_RATIO: f64 = 1e-12;
+
+/// Of `m` motions, those that no seat touches and those that no seat is known to hold. Both are given as orthonormal combinations.
+///
+/// This relies on one assumption, which experiments support and nothing proves: the doubt of a seat is at least its hold for every motion that it leaves free.
+/// Then so is the sum over all seats for a motion that all of them leave free, with any positive factor for each.
+/// Motions are held if there are factors with which the sum of the holds is larger for all of them. This looks for such factors: it raises those of
+/// the seats that hold a motion in question, because others without a bearing on it may cause the doubt.
+fn not_held(seats: &[Judgement], m: usize) -> Result<[Mat<f64>; 2], ElasticError> {
+    let mut sum = Mat::<f64>::zeros(m, m);
+    seats.iter().for_each(|Judgement { holds, doubts }| sum += holds + doubts);
+    let (values, vectors) = eigen(&sum)?;
+    let (definite, others): (Vec<_>, Vec<_>) = (0..m).partition(|&j| values[j] <= NEGLIGIBLE);
+    let columns = |which: &[usize]| Mat::from_fn(m, which.len(), |i, j| vectors[(i, which[j])]);
+    let (definite, others) = (columns(&definite), columns(&others));
+    // The seats reach all the others, so that the sums below are positive definite.
+    let m = others.ncols();
+    let reached = |matrix: &Mat<f64>| others.transpose() * matrix * &others;
+    let seats: Vec<_> = seats
+        .iter()
+        .map(|seat| Judgement { holds: reached(&seat.holds), doubts: reached(&seat.doubts) })
+        .collect();
+
+    let mut factors = vec![1.0; seats.len()];
+    let mut best: Option<Vec<Vec<f64>>> = None;
+    // There is nothing to weigh with a single seat.
+    for _ in 0..if seats.len() > 1 { MOST_ROUNDS } else { 1 } {
+        let (mut holds, mut sum) = (Mat::<f64>::zeros(m, m), Mat::<f64>::zeros(m, m));
+        for (seat, &factor) in seats.iter().zip(&factors) {
+            holds += faer::Scale(factor) * &seat.holds;
+            sum += faer::Scale(factor) * (&seat.holds + &seat.doubts);
+        }
+        // In this basis, the sum of both is the identity, so that an eigenvalue is the share of the holds in it.
+        let (values, vectors) = eigen(&sum)?;
+        // Large factors can hide a motion that the seats hardly touch in the rounding errors of the others.
+        let is_rounding = m > 0 && values[0] <= LEAST_RATIO * values[m - 1];
+        if best.is_some() && is_rounding {
+            break;
+        }
+        let basis = Mat::from_fn(m, m, |i, j| vectors[(i, j)] / values[j].max(NEGLIGIBLE).sqrt());
+        let (shares, combinations) = eigen(&(basis.transpose() * &holds * &basis))?;
+        let motions = &basis * &combinations;
+        let in_doubt = (0..m).filter(|&j| shares[j] <= 0.5).map(|j| {
+            let size = (0..m).map(|i| motions[(i, j)].powi(2)).sum::<f64>().sqrt();
+            (0..m).map(|i| motions[(i, j)] / size).collect()
+        });
+        let in_doubt: Vec<Vec<f64>> = in_doubt.collect();
+        let holding = |motion: &Vec<f64>| -> Vec<usize> {
+            let square = |matrix: &Mat<f64>| -> f64 {
+                let of_row = |i: usize| (0..m).map(|j| matrix[(i, j)] * motion[j]).sum::<f64>();
+                (0..m).map(|i| motion[i] * of_row(i)).sum()
+            };
+            let all = seats.iter().enumerate();
+            all.filter(|(_, seat)| square(&seat.holds) > square(&seat.doubts)).map(|(k, _)| k).collect()
+        };
+        let raised = (seats.len() > 1)
+            .then(|| in_doubt.iter().map(holding).find(|holding| !holding.is_empty()))
+            .flatten();
+        if best.as_ref().is_none_or(|best| in_doubt.len() < best.len()) {
+            best = Some(in_doubt);
+        }
+        let Some(raised) = raised else { break };
+        raised.into_iter().for_each(|seat| factors[seat] *= 2.0);
+    }
+    let best = best.unwrap_or_default();
+    let (_, axes) = eigen(&Mat::from_fn(m, m, |i, j| best.iter().map(|v| v[i] * v[j]).sum()))?;
+    // Eigenvalues come in rising order, and the motions in doubt are independent.
+    let doubtful = Mat::from_fn(m, best.len(), |i, j| axes[(i, m - best.len() + j)]);
+    Ok([definite, others * doubtful])
+}
+
+/// Parts joined by faces, the part of every element, and the parts of every node that is held or `tied` or belongs to several.
 fn connected_parts(
     mesh: &Mesh,
     owners: &[usize],
     held: &BTreeMap<usize, HeldNode>,
     tied: &BTreeSet<usize>,
-) -> (Vec<Part>, BTreeMap<usize, Vec<usize>>) {
+) -> (Vec<Part>, Vec<usize>, BTreeMap<usize, Vec<usize>>) {
     let elements = mesh.elements();
     let faces_of = |element: usize| {
         TET4_FACES.map(|face| {
@@ -417,15 +694,20 @@ fn connected_parts(
         |all: &&[(usize, usize)]| all.len() > 1 || held.contains_key(&all[0].0) || tied.contains(&all[0].0);
     let of_node = |all: &[(usize, usize)]| (all[0].0, all.iter().map(|&(_, part)| part).collect());
     let parts_of = nodes.chunk_by(|a, b| a.0 == b.0).filter(needed).map(of_node).collect();
-    (parts, parts_of)
+    (parts, part_of, parts_of)
 }
 
-/// Independent motions that span those with the given components `v` and `w`, along the global axes where possible.
-fn rigid_motions(motions: &[[f64; 6]], part: &Part) -> Result<Vec<RigidMotion>, ElasticError> {
+/// Sum of `m mᵀ`.
+fn products(motions: &[[f64; 6]]) -> Mat<f64> {
+    Mat::from_fn(6, 6, |i, j| motions.iter().map(|m| m[i] * m[j]).sum())
+}
+
+/// Independent motions that span those with the given components `v` and `w`, along the global axes where possible. Those with squares up to `least` do not count.
+fn rigid_motions(motions: &[[f64; 6]], part: &Part, least: f64) -> Result<Vec<RigidMotion>, ElasticError> {
     // Orthonormal basis of the motions of this part. Others in its group may move without it.
-    let (values, vectors) = eigen(&Mat::from_fn(6, 6, |i, j| motions.iter().map(|m| m[i] * m[j]).sum()))?;
+    let (values, vectors) = eigen(&products(motions))?;
     let basis: Vec<([f64; 3], [f64; 3])> = (0..6)
-        .filter(|&j| values[j] > NEGLIGIBLE)
+        .filter(|&j| values[j] > least)
         .map(|j| (std::array::from_fn(|i| vectors[(i, j)]), std::array::from_fn(|i| vectors[(3 + i, j)])))
         .collect();
 

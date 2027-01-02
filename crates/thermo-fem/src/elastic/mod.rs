@@ -7,6 +7,7 @@ mod inertia;
 mod joint;
 mod motion;
 mod properties;
+mod seat;
 mod support;
 mod tie;
 
@@ -408,7 +409,20 @@ pub enum ElasticError {
         /// Independent motions. All their combinations are free as well.
         motions: Vec<RigidMotion>,
     },
-    /// A body without supports consists of parts that can move against each other.
+    /// Joints without tangential stiffness have curved faces, and the mesh does not show that these hold a part. A shaft or a ball is free to turn in a round seat, but the facets
+    /// of the mesh resist a little.
+    #[error("without tangential stiffness, the curved faces of `{}` do not clearly hold the part of `{}` with its centre at ({:.6}, {:.6}, {:.6}) m: {}. Give a joint tangential stiffness or the part a support; for a seat that does hold it, use smaller elements with their nodes on the real surface", joints.join("`, `"), regions.join("`, `"), centre[0], centre[1], centre[2], list(motions))]
+    CurvedSeat {
+        /// Names of the joints at the part, or of all that hold it together with others.
+        joints: Vec<String>,
+        /// Regions of the part.
+        regions: Vec<String>,
+        /// Mean position of its nodes in m.
+        centre: [f64; 3],
+        /// Independent motions that are free or in doubt. They follow the facets of the mesh, so that an axis can be slightly tilted.
+        motions: Vec<RigidMotion>,
+    },
+    /// A body without supports consists of parts that can move against each other, or that only a curved seat without tangential stiffness seems to hold.
     #[error("without supports, all parts must move as one body, but the part of `{}` with its centre at ({:.6}, {:.6}, {:.6}) m can move against others", regions.join("`, `"), centre[0], centre[1], centre[2])]
     Separate {
         /// Regions of the part.
@@ -523,7 +537,9 @@ impl<'a> Elastostatics<'a> {
             return Err(ElasticError::Supported(name.clone()));
         }
         Self::build(mesh, model, solver, true).map_err(|error| match error {
-            ElasticError::Free { regions, centre, .. } => ElasticError::Separate { regions, centre },
+            ElasticError::Free { regions, centre, .. } | ElasticError::CurvedSeat { regions, centre, .. } => {
+                ElasticError::Separate { regions, centre }
+            }
             other => without_supports(other),
         })
     }

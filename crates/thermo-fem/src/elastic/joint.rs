@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 
 use super::motion::Groups;
+use super::seat::{self, Curve, Shape};
 use super::support::HeldNode;
 use super::{ElasticError, ElasticModel, Formulation, add};
 use crate::assembly::SymmetricMatrix;
@@ -42,6 +43,15 @@ struct Joint {
     stiffness: ElasticJoint,
     /// Faces with their nodes on side 1, followed by those at the same places on side 2.
     facets: Vec<(Facet, Vec<usize>)>,
+    /// For each of them the shape of the seat, if the sides slide on each other.
+    shapes: Vec<Option<Shape>>,
+}
+
+/// Curved face of a joint without tangential stiffness.
+pub(super) struct CurvedFacet<'j> {
+    pub joint: &'j str,
+    pub facet: &'j Facet,
+    pub curve: &'j Curve,
 }
 
 /// Point of integration on a joint.
@@ -88,11 +98,19 @@ impl<'a> Joints<'a> {
                 let opposite = mesh.opposite_nodes(facet).unwrap_or_default();
                 (facet, mesh.face_nodes(facet.face).chain(opposite).collect())
             };
-            let facets = surface.facets().iter().map(sides).collect();
-            all.insert(name.clone(), Joint { stiffness, facets });
+            let facets: Vec<_> = surface.facets().iter().map(sides).collect();
+            let shapes = vec![None; facets.len()];
+            all.insert(name.clone(), Joint { stiffness, facets, shapes });
         }
         let is_joint = |facet: &Facet| joint_of.contains_key(&(facet.face.element, facet.face.local));
         let owners = owners(mesh, &all, is_joint);
+        let sliding = all.values_mut().filter(|joint| joint.stiffness.tangential == 0.0);
+        let sliding = sliding.flat_map(|joint| joint.facets.iter().zip(&mut joint.shapes));
+        let (facets, places): (Vec<_>, Vec<_>) = sliding.map(|((facet, _), shape)| (*facet, shape)).unzip();
+        if !facets.is_empty() {
+            let shapes = seat::shapes(mesh, &owners, &facets);
+            places.into_iter().zip(shapes).for_each(|(place, shape)| *place = Some(shape));
+        }
         let mut first = HashMap::new();
         let copies = mesh.node_tags().iter().zip(&owners);
         let divided =
@@ -169,7 +187,7 @@ impl<'a> Joints<'a> {
 
     /// For faces with `M` unknowns on both sides together.
     fn add_facets<const M: usize>(&self, matrix: &mut SymmetricMatrix, held: &BTreeMap<usize, HeldNode>) {
-        for Joint { stiffness: ElasticJoint { normal, tangential }, facets } in self.all.values() {
+        for Joint { stiffness: ElasticJoint { normal, tangential }, facets, .. } in self.all.values() {
             let of_facet = |(_, nodes): &(Facet, Vec<usize>)| -> [usize; M] {
                 std::array::from_fn(|i| 3 * self.owners[nodes[i / 3]] + i % 3)
             };
@@ -206,13 +224,17 @@ impl<'a> Joints<'a> {
         facets.flat_map(|(_, nodes)| nodes).map(|&node| self.owners[node])
     }
 
-    /// Conditions for motions that do not deform a joint: sums of the displacements of nodes along vectors that are zero.
+    /// Conditions for motions that do not deform a joint: sums of the displacements of nodes along vectors that are zero. Without those of
+    /// [`curved`](Self::curved) faces.
     pub fn for_each_condition(&self, mut each: impl FnMut(&[(usize, [f64; 3])])) {
-        for Joint { stiffness, facets } in self.all.values() {
-            for facet in facets {
-                self.at_points(facet, |JointPoint { jump, normal, .. }| {
-                    let directions =
-                        if stiffness.tangential > 0.0 { &HeldNode::fixed_axes()[..] } else { &[normal] };
+        for Joint { facets, shapes, .. } in self.all.values() {
+            for (facet, shape) in facets.iter().zip(shapes) {
+                let directions = match shape {
+                    None => &HeldNode::fixed_axes()[..],
+                    Some(Shape::Flat(normal)) => std::slice::from_ref(normal),
+                    Some(Shape::Curved(_)) => continue,
+                };
+                self.at_points(facet, |JointPoint { jump, .. }| {
                     for direction in directions {
                         let along = |&(node, factor): &(usize, f64)| {
                             (self.owners[node], direction.map(|d| factor * d))
@@ -224,9 +246,19 @@ impl<'a> Joints<'a> {
         }
     }
 
+    /// Faces that hold a part only as well as their normals are known.
+    pub fn curved(&self) -> impl Iterator<Item = CurvedFacet<'_>> {
+        self.all.iter().flat_map(|(joint, Joint { facets, shapes, .. })| {
+            facets.iter().zip(shapes).filter_map(move |((facet, _), shape)| match shape {
+                Some(Shape::Curved(curve)) => Some(CurvedFacet { joint, facet, curve }),
+                _ => None,
+            })
+        })
+    }
+
     /// Force in N of every joint on its side 1, by the displacement of every node in m. Without those that have the same region on both sides, where side 1 is another one for each facet.
     pub fn forces(&self, displacement: &[[f64; 3]]) -> BTreeMap<String, [f64; 3]> {
-        let of_joint = |Joint { stiffness: ElasticJoint { normal, tangential }, facets }: &Joint| {
+        let of_joint = |Joint { stiffness: ElasticJoint { normal, tangential }, facets, .. }: &Joint| {
             let mut force = [0.0; 3];
             for facet in facets {
                 self.at_points(facet, |JointPoint { jump, normal: n, area }| {
