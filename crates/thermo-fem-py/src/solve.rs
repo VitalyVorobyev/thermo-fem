@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use thermo_fem::elastic::Elastostatics;
 use thermo_fem::linsolve::{Automatic, ConjugateGradients, LinearSolver, Multigrid, SparseCholesky};
@@ -80,6 +80,42 @@ impl State {
         let Some(deformed) = &self.deformed else { return Ok(None) };
         let fit = self.view(surface, opposite)?.rigid_fit(&deformed.deformation.displacement.values)?;
         Ok(Some((fit.centroid, fit.translation, fit.rotation, fit.residual)))
+    }
+
+    /// Closest points of a surface: their nodes with weights, one row for each point, and their positions.
+    #[allow(clippy::type_complexity)]
+    fn surface_points<'py>(
+        &self,
+        py: Python<'py>,
+        surface: &str,
+        opposite: bool,
+        points: PyReadonlyArray2<'py, f64>,
+    ) -> Result<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>), Failure>
+    {
+        if points.shape()[1] != 3 {
+            let found = points.shape()[1];
+            return Err(Failure::Input(format!(
+                "points: expected three coordinates in each row, not {found}"
+            )));
+        }
+        let count = points.shape()[0];
+        let view = self.view(surface, opposite)?;
+        let (mut nodes, mut weights, mut positions) = (Vec::new(), Vec::new(), Vec::with_capacity(count));
+        for row in points.as_array().rows() {
+            let point = view.closest([row[0], row[1], row[2]])?;
+            for (node, weight) in view.weights(point)? {
+                nodes.push(node as i64);
+                weights.push(weight);
+            }
+            positions.push(view.position(point)?);
+        }
+        let per_point = match self.mesh.elements() {
+            thermo_fem::mesh::Elements::Tet4(_) => 3,
+            thermo_fem::mesh::Elements::Tet10(_) => 6,
+        };
+        let nodes = PyArray1::from_vec(py, nodes).reshape([count, per_point])?;
+        let weights = PyArray1::from_vec(py, weights).reshape([count, per_point])?;
+        Ok((nodes, weights, rows(py, positions)?))
     }
 
     /// Nodes of one side of a surface, ascending.

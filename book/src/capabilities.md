@@ -120,7 +120,7 @@ Use quadratic elements (Tet10). Linear ones are far too stiff in bending: a cant
 
 ## Values on surfaces
 
-For named surfaces on the boundary or between two regions: from Rust with `thermo_fem::surface::SurfaceView`, and from Python with `result.surface(...)`, which gives mean values and rigid motions. Where a mesh is split at a joint, each side has its own values.
+For named surfaces on the boundary or between two regions: from Rust with `thermo_fem::surface::SurfaceView`, and from Python with `result.surface(...)`, which gives values at points, mean values and rigid motions. Where a mesh is split at a joint, each side has its own values.
 
 - Position and normal of the undeformed surface, and any field given at the nodes, such as temperature or displacement, at every point of a face. The additional displacement between the nodes of
   [nearly incompressible](incompressibility.md) elements is not included.
@@ -128,6 +128,7 @@ For named surfaces on the boundary or between two regions: from Rust with `therm
 - Mean value over the area.
 - The rigid motion closest to a displacement, weighted by area, and the root mean square of the rest. In a clamped bracket with a heated pad, translation and rotation of the pad agree within 0.4 % between a uniform mesh and one
   whose elements grow by a factor of 10. A fit in which all nodes count the same differs by 31 % in translation and 22 % in rotation.
+- The point of the surface closest to a given position, to evaluate fields there. On a strongly curved face with several such points, it is not proven that the closest one is found.
 
 ## Result files
 

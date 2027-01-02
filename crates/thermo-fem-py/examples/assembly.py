@@ -64,6 +64,8 @@ def main(mesh_file: str, output: str) -> tf.Result:
     print(f"its centre moves by {motion.translation} m")
     print(f"it turns by {motion.rotation} rad")
     print(f"and is {motion.residual:.1e} m from flat (root mean square)")
+    corner = lid.at([[0.0, 0.0, 0.02]])  # the closest point of the surface
+    print(f"its point at {corner.positions[0]} m moves by {corner.displacement[0]} m")
     print(f"heat through the cold end: {result.heat.temperature['cold']:.3f} W")
     print(f"largest stress in the chip: {result.nodal_stress['chip'].von_mises.max():.2e} Pa")
     result.write_vtu(output)

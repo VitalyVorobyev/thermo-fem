@@ -568,6 +568,224 @@ fn points_on_a_curved_surface_converge() {
     }
 }
 
+// Closest points.
+
+/// Mesh of one element with the given corners and middles of the edges 0-1, 1-2 and 0-2 of its surface `face`. The last corner is the apex.
+fn single(degree: Degree, corners: [Vector; 4], middles: [Vector; 3]) -> Mesh {
+    let mut data = tetrahedron(degree, [1.0, 1.0, 1.0]);
+    data.nodes[..4].copy_from_slice(&corners);
+    if degree == Degree::Quadratic {
+        data.nodes[4..7].copy_from_slice(&middles);
+        for i in 0..3 {
+            data.nodes[7 + i] = scaled(0.5, sum([corners[i], corners[3]]));
+        }
+    }
+    Mesh::new(data).expect("valid mesh")
+}
+
+fn foot(side: &SurfaceView, position: Vector) -> Vector {
+    let point = side.closest(position).expect("finite distance");
+    side.position(point).expect("point of a facet")
+}
+
+/// The feet follow from the construction, because a triangle is convex: a position above the inside, one out from an edge at a right angle, or one in the
+/// angle between the outward normals of two edges. Acute, right and obtuse triangles, also thin ones.
+#[test]
+fn closest_points_of_flat_faces() {
+    let place = Place::oblique();
+    for third in [[0.0, 0.02], [0.01, 0.02], [-0.02, 0.015], [0.05, 0.01], [0.012, 3e-5], [0.04, 3e-6]] {
+        let corners: [[f64; 2]; 3] = [[0.0, 0.0], [0.03, 0.0], third];
+        let middle = |i: usize, j: usize| [0, 1].map(|k| 0.5 * (corners[i][k] + corners[j][k]));
+        let out = |i: usize| {
+            let [[x, y], [u, v]] = [corners[i], corners[(i + 1) % 3]];
+            let length = (u - x).hypot(v - y);
+            [(v - y) / length, (x - u) / length]
+        };
+        // Twice the area divided by the longest edge.
+        let edge = |i: usize| {
+            (corners[i][0] - corners[(i + 1) % 3][0]).hypot(corners[i][1] - corners[(i + 1) % 3][1])
+        };
+        let lowest = 0.03 * third[1] / edge(0).max(edge(1)).max(edge(2));
+        let plus = |a: [f64; 2], t: f64, b: [f64; 2]| [a[0] + t * b[0], a[1] + t * b[1]];
+        for degree in [Degree::Linear, Degree::Quadratic] {
+            let global = |[x, y]: [f64; 2], z: f64| place.global([x, y, z]);
+            let apex = global(plus(third, 0.5, [-third[0], -third[1]]), 0.02);
+            let mesh = single(
+                degree,
+                [global(corners[0], 0.0), global(corners[1], 0.0), global(third, 0.0), apex],
+                [global(middle(0, 1), 0.0), global(middle(1, 2), 0.0), global(middle(0, 2), 0.0)],
+            );
+            let side = view(&mesh, "face");
+            let mut cases = Vec::new();
+            for height in [0.0, 1e-4, -0.02, 0.3, -40.0] {
+                for [a, b] in POINTS {
+                    let inside = [a * corners[1][0] + b * third[0], b * third[1]];
+                    cases.push((inside, inside, height));
+                }
+                for i in 0..3 {
+                    for beyond in [1e-5, 0.02, 5.0] {
+                        for part in [0.1, 0.5, 0.85] {
+                            let [a, b] = [corners[i], corners[(i + 1) % 3]];
+                            let on_edge = [0, 1].map(|k| (1.0 - part) * a[k] + part * b[k]);
+                            cases.push((plus(on_edge, beyond, out(i)), on_edge, height));
+                        }
+                        let corner = plus(plus(corners[i], beyond, out(i)), 0.4 * beyond, out((i + 2) % 3));
+                        cases.push((corner, corners[i], height));
+                    }
+                }
+            }
+            for (at, expected, height) in cases {
+                let position = global(at, height);
+                let expected = global(expected, 0.0);
+                // Nodes and positions are rounded. The tilt of a triangle by this is its ratio to the height of the triangle, and moves the foot by the
+                // distance times the tilt.
+                let rounding = f64::EPSILON * (length(position) + length(place.origin));
+                let distance = length(difference(position, expected));
+                let tolerance = 16.0 * rounding * (1.0 + distance / lowest);
+                let case = format!("{degree:?}, {third:?}, {at:?}, height {height}");
+                assert_vector(foot(&side, position), expected, tolerance, &case);
+            }
+        }
+    }
+    let mesh = Mesh::new(tetrahedron(Degree::Linear, [1.0; 3])).expect("valid mesh");
+    for position in [[f64::NAN, 0.0, 0.0], [0.0, f64::INFINITY, 0.0], [0.0, 0.0, 1e200]] {
+        assert!(view(&mesh, "face").closest(position).is_err(), "{position:?}");
+    }
+}
+
+/// Above the deepest line of the trough `z = c (x - a)²`, which six-node triangles contain exactly, the foot is on this line up to the radius of curvature
+/// `1 / (2 c)`, and below it at any distance.
+#[test]
+fn closest_points_of_a_trough() {
+    const A: f64 = 0.37;
+    for c in [0.3, 0.05] {
+        let on = |x: f64, y: f64| [x, y, c * (x - A) * (x - A)];
+        let mesh = single(
+            Degree::Quadratic,
+            [on(0.0, 0.0), on(1.0, 0.0), on(0.0, 1.0), [0.3, 0.3, 1.0]],
+            [on(0.5, 0.0), on(0.5, 0.5), on(0.0, 0.5)],
+        );
+        let side = view(&mesh, "face");
+        let radius = 0.5 / c;
+        let above = (1..=99).map(|i| f64::from(i) * 0.01 * radius);
+        let below = (0..600).map(|i| -1e-3 * 1.0233_f64.powi(i));
+        for height in above.chain(below) {
+            for y in [0.05, 0.4] {
+                let found = foot(&side, [A, y, height]);
+                // Rounding in the position is magnified near the centre of curvature.
+                let tolerance = 1e-14 * (1.0 + height.abs()) / (1.0 - height / radius).min(1.0);
+                assert_vector(found, [A, y, 0.0], tolerance, &format!("c = {c}, height {height}"));
+            }
+        }
+    }
+}
+
+/// Strongly curved facets, on which the distance has several minima. No point of a raster is closer, and every point found can be evaluated.
+#[test]
+fn closest_points_of_strongly_curved_facets() {
+    // Evenly spread numbers between 0 and 1: multiples of irrational numbers without their integer part.
+    let spread =
+        |i: usize, k: usize| (i as f64 * [0.754877, 0.569840, 0.245122, 0.819173, 0.671044][k]).fract();
+    let raster: Vec<[f64; 2]> =
+        (0..=40).flat_map(|i| (0..=40 - i).map(move |j| [i as f64 / 40.0, j as f64 / 40.0])).collect();
+    let corners = [[0.0; 3], [1.0, 0.0, 0.0], [0.473763, 0.629150, 0.0], [0.4, 0.3, 1.2]];
+    for facet in 1..=40 {
+        let moved = |k: usize, [x, y, z]: Vector| {
+            let shift = |i: usize| spread(3 * facet + k, i) - 0.5;
+            [x + 0.1 * shift(0), y + 0.1 * shift(1), z + 0.4 * shift(2)]
+        };
+        let middle = |i: usize, j: usize| scaled(0.5, sum([corners[i], corners[j]]));
+        let middles = [moved(0, middle(0, 1)), moved(1, middle(1, 2)), moved(2, middle(0, 2))];
+        let mesh = single(Degree::Quadratic, corners, middles);
+        let side = view(&mesh, "face");
+        let positions = points(&mesh, "face", &raster);
+        let positions: Vec<_> =
+            positions.iter().map(|&p| side.position(p).expect("point of a facet")).collect();
+        for i in 1..=100 {
+            let scale = [0.3, 2.0, 20.0][i % 3];
+            let position = std::array::from_fn(|k| [0.5, 0.2, 0.0][k] + scale * (spread(i, k) - 0.5));
+            let found = length(difference(foot(&side, position), position));
+            let nearest = positions.iter().map(|&x| length(difference(x, position))).fold(f64::MAX, f64::min);
+            assert!(
+                found <= nearest + 1e-14 * scale,
+                "{middles:?}, {position:?}: {found} instead of {nearest}"
+            );
+        }
+    }
+}
+
+/// Positions around a curved surface whose feet lie on edges between facets and at its border. Each can be evaluated, and it is the foot on the sphere up to the
+/// difference between the sphere and the facets.
+#[test]
+fn closest_points_on_edges_can_be_evaluated() {
+    let mesh = Mesh::new(cored_octant(Degree::Quadratic, 3)).expect("valid mesh");
+    let side = view(&mesh, "outer");
+    for facet in 0..mesh.surface("outer").expect("surface").facets().len() {
+        for i in 0..=30 {
+            let t = f64::from(i) / 30.0;
+            for xi in [[t, 1.0 - t], [t, 0.0], [0.0, t]] {
+                let on_edge = side.position(SurfacePoint { facet, xi }).expect("point of a facet");
+                for factor in [0.9, 0.999, 1.0, 1.001, 1.1, 3.0] {
+                    for aside in [0.0, 1e-9, -1e-3] {
+                        let position = sum([scaled(factor, on_edge), [aside, -aside, aside]]);
+                        let found = length(difference(foot(&side, position), position));
+                        assert!(found <= length(difference(on_edge, position)) + 1e-15, "{position:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every point of a curved surface is closest to itself and, moved along the normal by less than the radius of curvature, still the foot.
+/// No other point of a fine raster is closer, wherever the position is.
+#[test]
+fn closest_points_of_a_curved_surface() {
+    for degree in [Degree::Linear, Degree::Quadratic] {
+        let mesh = Mesh::new(wavy::mesh(degree, 4)).expect("valid mesh");
+        let side = view(&mesh, "z1");
+        let raster: Vec<[f64; 2]> =
+            (0..=20).flat_map(|i| (0..=20 - i).map(move |j| [i as f64 / 20.0, j as f64 / 20.0])).collect();
+        let raster = points(&mesh, "z1", &raster);
+        let raster: Vec<Vector> =
+            raster.iter().map(|&p| side.position(p).expect("point of a facet")).collect();
+        let size =
+            raster.iter().flat_map(|a| raster.iter().map(|b| length(difference(*a, *b)))).fold(0.0, f64::max);
+        for point in points(&mesh, "z1", &POINTS) {
+            let position = side.position(point).expect("point of a facet");
+            let found = side.position(side.closest(position).expect("finite")).expect("point of a facet");
+            assert_vector(found, position, 1e-14 * size, &format!("{degree:?}, on the surface"));
+            let normal = side.normal(point).expect("point of a facet");
+            for distance in [-0.4 * size, -1e-3 * size, 1e-3 * size, 0.1 * size, 2.0 * size] {
+                let position = sum([position, normal.map(|n| distance * n)]);
+                let foot = side.position(side.closest(position).expect("finite")).expect("point of a facet");
+                let found = length(difference(foot, position));
+                let nearest =
+                    raster.iter().map(|&x| length(difference(x, position))).fold(f64::MAX, f64::min);
+                assert!(
+                    found <= nearest + 1e-12 * size,
+                    "{degree:?}, {position:?}: {found} instead of {nearest}"
+                );
+                assert!(found <= distance.abs() * (1.0 + 1e-12), "{degree:?}: {found} instead of {distance}");
+            }
+        }
+    }
+}
+
+/// The weights give the same values as the evaluation, and add up to 1.
+#[test]
+fn weights_of_points_are_those_of_their_values() {
+    let mesh = Mesh::new(wavy::mesh(Degree::Quadratic, 2)).expect("valid mesh");
+    let side = view(&mesh, "z1");
+    let values = at_nodes(&mesh, |x| 300.0 + 1e3 * x[0] - 2e3 * x[1] * x[2]);
+    for point in points(&mesh, "z1", &POINTS) {
+        let weights = side.weights(point).expect("point of a facet");
+        assert_close(weights.iter().map(|w| w.1).sum(), 1.0, 1e-15, "sum");
+        let value = weights.iter().map(|&(node, weight)| weight * values[node]).sum();
+        assert_close(value, side.value(&values, point).expect("finite values"), 1e-12, "value");
+    }
+}
+
 // Surfaces inside the body.
 
 /// Coordinate across the x axis of the joint between `lower` and `upper`.

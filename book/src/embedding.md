@@ -43,7 +43,7 @@ depend on how the nodes are distributed.
 ```
 
 The rigid motion matters for the pointing of an optical part, and what is left for its image quality, see
-[From displacements to optics](optics.md). `SurfaceView::samples` gives the points and weights for fits of your own, such as Zernike polynomials.
+[From displacements to optics](optics.md). `SurfaceView::closest` finds the point of the surface next to a position, where `value` and `vector` evaluate a field. `SurfaceView::samples` gives the points and weights for fits of your own, such as Zernike polynomials.
 
 Compare the heat and force balances in the results with what you expect. The supports in this example leave every part free to expand, so their forces are zero up to rounding. Large forces show that the
 supports hold more than they should.

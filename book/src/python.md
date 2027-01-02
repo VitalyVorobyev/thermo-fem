@@ -36,7 +36,7 @@ Results are attributes: `temperature`, `displacement` and `element_stress` are a
 `report` has the summary that the command line writes, with the accuracy of the solution. Temperatures are in kelvin; `to_celsius` converts them, and `celsius` does the opposite.
 An array follows the nodes of `result.mesh`, which has nodes of its own on both sides of joints with a `conductance`. Arrays in results are read-only, so make a copy to change one.
 
-For questions about a surface, `result.surface(...)` integrates with the shape functions of the elements, so that the answer does not depend on how the nodes are distributed.
+For questions about a surface, `result.surface(...)` uses the shape functions of the elements, so that the answer does not depend on how the nodes are distributed. `at` gives values at the closest points of the surface, also between nodes.
 
 ```python
 {{#include ../../crates/thermo-fem-py/examples/assembly.py:evaluate}}
