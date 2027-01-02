@@ -294,11 +294,11 @@ impl Mesh {
     }
 
     /// Splits the mesh at internal surfaces, so that each side has its own nodes there. This makes room for a jump of the
-    /// temperature between parts that only touch.
+    /// temperature between parts that only touch, and of the displacement at [joints that give way](crate::elastic::ElasticModel::joints).
     ///
     /// The new nodes follow the existing ones, with the same coordinates and the same [tag](Self::node_tags). Elements,
     /// surfaces, node sets and regions keep their numbers and names; a node set contains all copies of its nodes. At an edge
-    /// where a surface ends inside the body, the nodes stay shared, and the temperature cannot jump. Where several split surfaces meet, each part has its own
+    /// where a surface ends inside the body, the nodes stay shared, and neither can jump. Where several split surfaces meet, each part has its own
     /// copy.
     ///
     /// Give surfaces that adjoin each other in one call. One after the other gives the same mesh, but a surface that is too small to
@@ -417,6 +417,19 @@ impl Mesh {
     /// Whether the two sides of a facet have different nodes, at least in part.
     pub(crate) fn is_open(&self, facet: Facet) -> bool {
         self.opposite_nodes(facet).is_some_and(|nodes| self.face_nodes(facet.face).ne(nodes))
+    }
+
+    /// For every node the first of those that move together if only the faces that `is_joint` accepts give way, see [`split::joined_nodes`].
+    pub(crate) fn joined_nodes(&self, is_joint: impl Fn(Face) -> bool) -> Vec<usize> {
+        split::joined_nodes(self, is_joint)
+    }
+
+    /// Whether the sides of a split surface can move apart in every patch of it, if the nodes with the same `owner` move together.
+    pub(crate) fn opens(&self, surface: &Surface, owner: impl Fn(usize) -> usize) -> bool {
+        split::every_patch_opens(self, surface, |facet| {
+            let opposite = self.opposite_nodes(facet).unwrap_or_default();
+            self.face_nodes(facet.face).zip(opposite).any(|(a, b)| owner(a) != owner(b))
+        })
     }
 
     /// Volume of a region in m³. The rule is exact for curved elements, whose Jacobian determinant is

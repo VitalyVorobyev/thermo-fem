@@ -4,12 +4,13 @@
 
 mod bubble;
 mod inertia;
+mod joint;
 mod motion;
 mod properties;
 mod support;
 mod tie;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::assembly::SymmetricMatrix;
 use crate::constraint::{Elimination, residual};
@@ -23,6 +24,8 @@ use crate::thermal::Value;
 use bubble::{BubbleMap, Eliminated};
 pub use inertia::Acceleration;
 use inertia::Inertia;
+pub use joint::ElasticJoint;
+use joint::Joints;
 pub use motion::RigidMotion;
 use properties::{Heat, Stiffnesses};
 use support::{HeldNode, largest_displacement};
@@ -41,11 +44,14 @@ pub struct ElasticModel {
     pub expansions: BTreeMap<String, Expansion>,
     /// Absolute temperature in K at which a region is free of stress if nothing holds it. Every region needs one if a load case has a temperature.
     pub stress_free_temperatures: BTreeMap<String, f64>,
-    /// Supported surfaces and node sets. A node with several names has the supports of all of them. To hold a face of a
+    /// Supported surfaces and node sets. Node sets hold both sides of a [joint](Self::joints). A node with several names has the supports of all of them. To hold a face of a
     /// [nearly incompressible](Formulation::NearlyIncompressible) region, name its surface: a node set holds nothing between its nodes.
     pub supports: BTreeMap<String, Support>,
     /// Elements of regions. Those not listed are [standard](Formulation::Standard).
     pub formulations: BTreeMap<String, Formulation>,
+    /// Joints between parts that give way, on surfaces at which the mesh is [split](Mesh::split). Split surfaces that are not listed are bonded. At an edge where a joint
+    /// ends inside the body, its sides stay together.
+    pub joints: BTreeMap<String, ElasticJoint>,
 }
 
 /// How the elements of a region describe the displacement. See the book chapter "Nearly incompressible materials".
@@ -92,9 +98,9 @@ pub struct ElasticLoads<'a> {
     pub displacements: BTreeMap<String, VectorValue<'a>>,
     /// Pressure in Pa on surfaces of the boundary, positive if it pushes on the body.
     pub pressures: BTreeMap<String, Value<'a>>,
-    /// Force per area in Pa on surfaces. On an internal surface it acts on both parts together.
+    /// Force per area in Pa on surfaces. On an internal surface it acts on both parts together, which is not possible at a [joint that gives way](ElasticModel::joints).
     pub tractions: BTreeMap<String, VectorValue<'a>>,
-    /// Force in N on every single node of node sets.
+    /// Force in N on every single node of node sets. Not at a [joint that gives way](ElasticModel::joints), whose sides have nodes of their own.
     pub forces: BTreeMap<String, VectorValue<'a>>,
     /// Force per volume in N/m³ in regions.
     pub body_forces: BTreeMap<String, VectorValue<'a>>,
@@ -115,8 +121,9 @@ pub struct Elastostatics<'a> {
     expansions: Vec<(Option<Expansion>, Option<f64>)>,
     /// Supports and their nodes, each once and as listed in `owners`.
     supports: BTreeMap<String, (Support, Vec<usize>)>,
-    /// For every node the one whose displacement it shares. The sides of a split surface move together.
+    /// For every node the one whose displacement it shares. The sides of a split surface move together, except at `joints`.
     owners: Vec<usize>,
+    joints: Joints<'a>,
     /// Faces and elements with unknowns of their own. Face `f` follows the nodes as entity `owners.len() + f`.
     bubbles: BubbleMap,
     /// Supported nodes and faces.
@@ -183,6 +190,9 @@ pub struct ForceBalance {
     pub inertia: BTreeMap<String, [f64; 3]>,
     /// Through [ties](crate::mesh::Tie), on the part with the dependent surface. The opposite force acts on the other part, so these do not count in the sum.
     pub ties: BTreeMap<String, [f64; 3]>,
+    /// Through [joints that give way](ElasticModel::joints), on the part whose region comes first in the mesh, see [`Facet::face`](crate::mesh::Facet::face). Without a meaning if the same region lies on
+    /// both sides. The opposite force acts on the other part, so these do not count in the sum.
+    pub joints: BTreeMap<String, [f64; 3]>,
 }
 
 /// An elastic problem is not valid or could not be solved.
@@ -207,6 +217,62 @@ pub enum ElasticError {
         name: String,
         /// Name of the tie.
         tie: String,
+    },
+    /// The stiffness of a joint is not valid.
+    #[error(
+        "the joint `{name}` needs a positive normal stiffness and a tangential one that is zero or positive, both finite, not {normal} and {tangential} N/m³"
+    )]
+    JointStiffness {
+        /// Name of the surface.
+        name: String,
+        /// Value given in N/m³.
+        normal: f64,
+        /// Value given in N/m³.
+        tangential: f64,
+    },
+    /// A stiffness is given for a surface at which the mesh is not split.
+    #[error("the mesh is not split at `{0}`, which therefore cannot give way")]
+    NotSplit(String),
+    /// Two joints have faces in common, so that it is not clear which stiffness applies there.
+    #[error("the joints `{first}` and `{second}` have faces in common")]
+    OverlappingJoints {
+        /// First name.
+        first: String,
+        /// Second name.
+        second: String,
+    },
+    /// Bonded surfaces or the edge of the joint hold all nodes of a joint together.
+    #[error(
+        "the sides of the joint `{0}`, or of a separate patch of it, have no nodes of their own, because bonded surfaces or its edge hold them together; use smaller elements there, or give these surfaces a stiffness too"
+    )]
+    ClosedJoint(String),
+    /// A joint that gives way lies next to a nearly incompressible region, whose faces have further unknowns.
+    #[error(
+        "the joint `{joint}` cannot give way next to region `{region}` with the nearly incompressible formulation"
+    )]
+    IncompressibleJoint {
+        /// Name of the joint.
+        joint: String,
+        /// Name of the region.
+        region: String,
+    },
+    /// A joint that gives way reaches faces that are tied, where its sides would have to move together.
+    #[error("the joint `{joint}` cannot give way where it meets the faces of the tie `{tie}`")]
+    JointAtTie {
+        /// Name of the joint.
+        joint: String,
+        /// Name of the tie.
+        tie: String,
+    },
+    /// A traction or nodal force acts at a joint, where it is not clear which side it pushes.
+    #[error(
+        "`{name}` has a load on the joint `{joint}`, whose sides move separately, so that it is not clear which one it acts on"
+    )]
+    LoadAtJoint {
+        /// Name of the surface or node set.
+        name: String,
+        /// Name of the joint.
+        joint: String,
     },
     /// Supports leave a tie without enough vertices of its own.
     #[error(transparent)]
@@ -330,7 +396,8 @@ pub enum ElasticError {
         /// Position in m.
         at: [f64; 3],
     },
-    /// A part can move without deforming. Parts that share only an edge or a node can turn against each other.
+    /// A part can move without deforming. Parts that share only an edge or a node can turn against each other, and those with a joint without tangential stiffness can slide. At curved joints, motions
+    /// that only the edges between flat faces of the mesh prevent count as free.
     #[error("the supports leave the part of `{}` with its centre at ({:.6}, {:.6}, {:.6}) m free to move: {}", regions.join("`, `"), centre[0], centre[1], centre[2], list(motions))]
     Free {
         /// Regions of the part.
@@ -424,7 +491,7 @@ impl<'a> Elastostatics<'a> {
     /// Checks the model and that its supports hold every part, assembles the matrix and factorizes it. If an elasticity depends on temperature, [`solve`](Self::solve)
     /// does the last two steps for every load case instead.
     ///
-    /// Where the mesh is [split](Mesh::split), both sides have the same displacement.
+    /// Where the mesh is [split](Mesh::split), both sides have the same displacement, except at [joints that give way](ElasticModel::joints).
     ///
     /// Use [`SparseCholesky`](crate::linsolve::SparseCholesky) as the solver. Conjugate gradients, which [`Automatic`](crate::linsolve::Automatic) chooses for large
     /// models, need far too many iterations for thin parts.
@@ -503,10 +570,10 @@ impl<'a> Elastostatics<'a> {
         };
         let expansions = mesh.regions().iter().map(expansion).collect();
 
-        let owners = joined_nodes(mesh);
         let formulation =
             |region: &Region| model.formulations.get(region.name()).copied().unwrap_or_default();
         let formulations: Vec<_> = mesh.regions().iter().map(formulation).collect();
+        let (joints, owners) = Joints::new(mesh, &model.joints, &formulations)?;
         let bubbles = BubbleMap::new(mesh, &owners, &formulations);
         let centres: Vec<_> = bubbles.nodes.iter().map(|nodes| centre(mesh, nodes)).collect();
         let mut supports = BTreeMap::new();
@@ -526,7 +593,7 @@ impl<'a> Elastostatics<'a> {
             }
         }
         let ties = ElasticTies::new(mesh, &owners, &mut held)?;
-        ties.check_supports(&held)?;
+        ties.check_supports(&held, &joints.contacts())?;
         // Faces do not matter for rigid motions, in which their bubbles are zero.
         let mut supports_of: BTreeMap<usize, BTreeMap<&String, &Support>> = BTreeMap::new();
         for (name, support) in &model.supports {
@@ -540,7 +607,8 @@ impl<'a> Elastostatics<'a> {
         }
 
         // For a property that depends on the temperature, any value shows the structure of the matrix.
-        let matrix = assemble(mesh, &Stiffnesses::new(&elasticities, None), &owners, &held, &bubbles);
+        let matrix =
+            assemble(mesh, &Stiffnesses::new(&elasticities, None), &owners, &held, &bubbles, &joints);
         let supported = held.iter().flat_map(|(node, held)| (0..held.count()).map(move |i| 3 * node + i));
         let unused = (0..owners.len()).filter(|&node| owners[node] != node);
         let unused = unused.flat_map(|node| (0..3).map(move |i| 3 * node + i));
@@ -565,6 +633,7 @@ impl<'a> Elastostatics<'a> {
             expansions,
             supports,
             owners,
+            joints,
             bubbles,
             held,
             inertia,
@@ -623,7 +692,8 @@ impl<'a> Elastostatics<'a> {
             Some(factorized) => factorized,
             None => {
                 let stiffnesses = Stiffnesses::new(&self.elasticities, loads.temperature);
-                let matrix = assemble(self.mesh, &stiffnesses, &self.owners, &self.held, &self.bubbles);
+                let matrix =
+                    assemble(self.mesh, &stiffnesses, &self.owners, &self.held, &self.bubbles, &self.joints);
                 let reduced = self.elimination.reduce_matrix(&matrix);
                 of_case = self.factorize(matrix, reduced, loads.temperature)?;
                 &of_case
@@ -668,6 +738,7 @@ impl<'a> Elastostatics<'a> {
             });
         }
         let bubbles = Bubbles { faces, elements };
+        forces.joints = self.joints.forces(&values);
         if let Some(inertia) = &self.inertia {
             inertia.remove_mean(self.mesh, &self.owners, &mut values, &bubbles);
         }
@@ -907,6 +978,9 @@ impl<'a> Elastostatics<'a> {
         for (name, value) in &loads.tractions {
             let surface = self.mesh.find_surface(name)?;
             check_untied(self.mesh, surface)?;
+            if let Some(joint) = self.joints.on(surface) {
+                return Err(ElasticError::LoadAtJoint { name: name.clone(), joint: joint.into() });
+            }
             let mut total = [0.0; 3];
             integrate::over_facets(self.mesh, surface.facets(), |point, _| {
                 let force = value.at("traction", name, point.position)?.map(|t| t * point.measure);
@@ -923,6 +997,9 @@ impl<'a> Elastostatics<'a> {
                 .ok_or_else(|| ElasticError::UnknownName { kind: "node set", name: name.clone() })?;
             let mut total = [0.0; 3];
             for node in owned_nodes(set.nodes().to_vec(), &self.owners) {
+                if let Some(joint) = self.joints.at(node) {
+                    return Err(ElasticError::LoadAtJoint { name: name.clone(), joint: joint.into() });
+                }
                 let force = value.at("force", name, self.mesh.nodes()[node])?;
                 add(&mut total, force);
                 add(&mut load.shared[node], force);
@@ -1052,18 +1129,22 @@ fn assemble(
     owners: &[usize],
     held: &BTreeMap<usize, HeldNode>,
     bubbles: &BubbleMap,
+    joints: &Joints<'_>,
 ) -> SymmetricMatrix {
-    match mesh.elements() {
-        Elements::Tet4(elements) => {
-            assemble_elements::<Tet4, 4, 12>(mesh, elements, &TET_1, stiffnesses, owners, held, bubbles)
+    let mut matrix = match mesh.elements() {
+        Elements::Tet4(all) => {
+            assemble_elements::<Tet4, 4, 12>(mesh, all, &TET_1, stiffnesses, owners, held, bubbles, joints)
         }
-        Elements::Tet10(elements) => {
-            assemble_elements::<Tet10, 10, 30>(mesh, elements, &TET_4, stiffnesses, owners, held, bubbles)
+        Elements::Tet10(all) => {
+            assemble_elements::<Tet10, 10, 30>(mesh, all, &TET_4, stiffnesses, owners, held, bubbles, joints)
         }
-    }
+    };
+    joints.add_to(&mut matrix, held);
+    matrix
 }
 
-/// Assembles `∫ Bᵀ D B dV` in the axes of supported nodes. `M` is `3 N`.
+/// Assembles `∫ Bᵀ D B dV` in the axes of supported nodes, in a matrix with entries for `joints` too. `M` is `3 N`.
+#[expect(clippy::too_many_arguments, reason = "only called with the same values as `assemble`")]
 fn assemble_elements<E: ReferenceElement<3, N>, const N: usize, const M: usize>(
     mesh: &Mesh,
     elements: &[[usize; N]],
@@ -1072,6 +1153,7 @@ fn assemble_elements<E: ReferenceElement<3, N>, const N: usize, const M: usize>(
     owners: &[usize],
     held: &BTreeMap<usize, HeldNode>,
     bubbles: &BubbleMap,
+    joints: &Joints<'_>,
 ) -> SymmetricMatrix {
     let (with_bubbles, elements_without): (Vec<_>, Vec<_>) =
         (0..elements.len()).partition(|&element| bubbles.of(element).is_some());
@@ -1083,6 +1165,7 @@ fn assemble_elements<E: ReferenceElement<3, N>, const N: usize, const M: usize>(
     };
     let larger: Vec<Vec<usize>> = with_bubbles.iter().map(entities).collect();
     let groups = nodes.iter().map(|nodes| &nodes[..]).chain(larger.iter().map(|entities| &entities[..]));
+    let groups = groups.chain(joints.groups());
     let mut matrix = SymmetricMatrix::with_block_pattern(owners.len() + bubbles.nodes.len(), 3, groups);
     let unknowns: Vec<[usize; M]> =
         nodes.iter().map(|nodes| std::array::from_fn(|i| 3 * nodes[i / 3] + i % 3)).collect();
@@ -1189,13 +1272,6 @@ fn strain_matrix([x, y, z]: [f64; 3]) -> [[f64; 3]; 6] {
 
 fn inner(a: &[f64; 6], b: &[f64; 6]) -> f64 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
-}
-
-/// For every node the first one with the same tag. Splitting a mesh gives every part its own copy of a node, also where it touches the split surface only at
-/// an edge, and the copies keep the tag.
-fn joined_nodes(mesh: &Mesh) -> Vec<usize> {
-    let mut first = HashMap::new();
-    mesh.node_tags().iter().enumerate().map(|(node, tag)| *first.entry(tag).or_insert(node)).collect()
 }
 
 /// A load on a surface would also act on the part of it that the other side of a tie covers.

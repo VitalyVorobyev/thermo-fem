@@ -210,7 +210,7 @@ impl<'m> SurfaceView<'m> {
         Ok(Self { mesh, facets, others, sign: 1.0 })
     }
 
-    /// The other side of a surface inside the body, with the opposite normal. Where the mesh is [split](Mesh::split), it has its own temperatures.
+    /// The other side of a surface inside the body, with the opposite normal. Where the mesh is [split](Mesh::split), it has its own nodes, and so its own temperatures and, at [joints that give way](crate::elastic::ElasticModel::joints), displacements.
     /// `None` if any part of the surface lies on the boundary.
     pub fn opposite(&self) -> Option<Self> {
         let facets = self.others.clone()?;

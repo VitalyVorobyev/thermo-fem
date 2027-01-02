@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{Elements, Face, Mesh, MeshError, Surface};
+use super::{Elements, Face, Facet, Mesh, MeshError, Surface};
 use crate::element::TET4_FACES;
 
 pub(super) fn split(mesh: &Mesh, names: &[&str]) -> Result<Mesh, MeshError> {
@@ -61,7 +61,7 @@ pub(super) fn split(mesh: &Mesh, names: &[&str]) -> Result<Mesh, MeshError> {
     }
     for &name in names {
         if let Some(surface) = mesh.surface(name)
-            && !every_patch_opens(&mesh, surface)
+            && !every_patch_opens(&mesh, surface, |facet| mesh.is_open(facet))
         {
             return Err(MeshError::CannotOpen(name.into()));
         }
@@ -74,7 +74,7 @@ pub(super) fn split(mesh: &Mesh, names: &[&str]) -> Result<Mesh, MeshError> {
 }
 
 /// Whether every patch of a surface has a facet whose sides have different nodes. Facets with a common edge belong to one patch.
-fn every_patch_opens(mesh: &Mesh, surface: &Surface) -> bool {
+pub(super) fn every_patch_opens(mesh: &Mesh, surface: &Surface, is_open: impl Fn(Facet) -> bool) -> bool {
     let mut facets_at: HashMap<[u64; 2], usize> = HashMap::new();
     let mut pairs = Vec::new();
     for (position, facet) in surface.facets.iter().enumerate() {
@@ -90,9 +90,40 @@ fn every_patch_opens(mesh: &Mesh, surface: &Surface) -> bool {
     }
     let patches = components(surface.facets.len(), pairs.into_iter());
     let facets = patches.iter().zip(&surface.facets);
-    let open: HashSet<_> =
-        facets.filter(|(_, facet)| mesh.is_open(**facet)).map(|(patch, _)| patch).collect();
+    let open: HashSet<_> = facets.filter(|(_, facet)| is_open(**facet)).map(|(patch, _)| patch).collect();
     patches.iter().all(|patch| open.contains(patch))
+}
+
+/// For every node the first of those that move together if only the faces that `is_joint` accepts can open, although the mesh may be split elsewhere too.
+///
+/// Away from these faces, they are all nodes with the same tag. Around a node on such a face, the other faces at which the mesh is split join the copies on their sides. This gives the nodes of a mesh that is
+/// split at the joints alone.
+pub(super) fn joined_nodes(mesh: &Mesh, is_joint: impl Fn(Face) -> bool) -> Vec<usize> {
+    let mut first = HashMap::new();
+    let tags = mesh.node_tags.iter().enumerate();
+    let mut owners: Vec<usize> = tags.map(|(node, tag)| *first.entry(*tag).or_insert(node)).collect();
+    let split = mesh.surfaces.iter().filter(|surface| mesh.is_split(surface));
+    let (joints, bonded): (Vec<Facet>, Vec<Facet>) =
+        split.flat_map(|surface| &surface.facets).partition(|facet| is_joint(facet.face));
+    let at_joints: HashSet<u64> = joints
+        .iter()
+        .flat_map(|facet| mesh.face_nodes(facet.face))
+        .map(|node| mesh.node_tags[node])
+        .collect();
+    if at_joints.is_empty() {
+        return owners;
+    }
+    let sides = |facet: &Facet| {
+        let pairs = mesh.face_nodes(facet.face).zip(mesh.opposite_nodes(*facet).unwrap_or_default());
+        pairs.map(|(a, b)| [a, b]).collect::<Vec<_>>()
+    };
+    let joined = components(mesh.nodes.len(), bonded.iter().flat_map(sides));
+    for (node, owner) in owners.iter_mut().enumerate() {
+        if at_joints.contains(&mesh.node_tags[node]) {
+            *owner = joined[node];
+        }
+    }
+    owners
 }
 
 /// Divides the elements at a node into the parts that get a node of their own. The first one keeps the old node.

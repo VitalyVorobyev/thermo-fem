@@ -10,6 +10,7 @@ use std::fmt;
 use faer::{Mat, Side};
 use rayon::prelude::*;
 
+use super::joint::Contact;
 use super::support::{HeldNode, perpendicular, unit};
 use super::{ElasticError, add};
 use crate::element::TET4_FACES;
@@ -184,15 +185,16 @@ struct Coupling {
 }
 
 /// Reports the first part that can move although nothing deforms. `owners` gives the node whose displacement each node shares, and `ties` conditions between
-/// nodes: sums of their displacements along vectors that are zero.
+/// nodes: sums of their displacements along vectors that are zero. `contacts` are the facets of joints that give way.
 pub(super) fn check_supports(
     mesh: &Mesh,
     owners: &[usize],
     held: &BTreeMap<usize, HeldNode>,
     ties: &[Vec<(usize, [f64; 3])>],
+    contacts: &[Contact],
 ) -> Result<(), ElasticError> {
     let tied = ties.iter().flatten().map(|(node, _)| *node).collect();
-    let (parts, parts_of) = connected_parts(mesh, owners, held, &tied);
+    let (parts, parts_of, part_of) = connected_parts(mesh, owners, held, &tied);
 
     // For unknowns `v` and `w` of every part, both in m, a node at `x` moves by `v + w × (x - centre) / radius`. A row gives its displacement in one
     // direction, which a support or another part prescribes.
@@ -228,8 +230,9 @@ pub(super) fn check_supports(
         let rows = by_ties.entry(by_part.keys().copied().collect()).or_default();
         rows.push(by_part.into_values().flatten().collect());
     }
-    let by_ties: Vec<_> =
+    let mut by_ties: Vec<_> =
         by_ties.into_iter().map(|(parts, rows)| Coupling { parts, rows: decisive(&rows) }).collect();
+    by_ties.extend(by_joints(&parts, &part_of, contacts)?);
     let mut ties_of = vec![Vec::new(); parts.len()];
     for (index, coupling) in by_ties.iter().enumerate() {
         coupling.parts.iter().for_each(|&part| ties_of[part].push(index));
@@ -348,13 +351,87 @@ pub(super) fn check_supports(
     Ok(())
 }
 
-/// Parts joined by faces, and the parts of every node that is held or `tied` or belongs to several.
+/// Motions of the parts on both sides of each joint against each other that the joint prevents.
+///
+/// For a relative motion `d(x) = v + w × (x - c) / ρ` with the centre `c` and the radius `ρ` of the joint, `mᵀ C m` with `m = (v, w)` is the integral of the square of the displacement
+/// that the joint resists, `n·d` or all of `d`, divided by its area. Every eigenvector of `C` is a motion that is either prevented or free.
+///
+/// The normals of a mesh deviate from those of the smooth surface that it stands for. So a ball in a cavity of flat faces is not quite free to turn, although that of a smooth one is, and the result would depend on
+/// the mesh. If the normals are uncertain by the angle `δ`, `n·d` is uncertain by up to `δ |d|`. A motion counts as free if that explains all of its square.
+fn by_joints(parts: &[Part], part_of: &[usize], contacts: &[Contact]) -> Result<Vec<Coupling>, ElasticError> {
+    let mut between: BTreeMap<(usize, [usize; 2]), Vec<&Contact>> = BTreeMap::new();
+    for contact in contacts {
+        let mut sides = contact.elements.map(|element| part_of[element]);
+        sides.sort_unstable();
+        // The sides of a slit belong to one part.
+        if sides[0] != sides[1] {
+            between.entry((contact.joint, sides)).or_default().push(contact);
+        }
+    }
+    let mut couplings = Vec::new();
+    for ((_, sides), contacts) in between {
+        let points = || contacts.iter().flat_map(|c| c.points.iter().map(move |point| (*c, point)));
+        let area: f64 = points().map(|(_, point)| point.2).sum();
+        let mut centre = [0.0; 3];
+        points().for_each(|(_, (x, _, a))| add(&mut centre, x.map(|x| x * a / area)));
+        let from = |x: [f64; 3], origin: [f64; 3]| -> [f64; 3] { std::array::from_fn(|i| x[i] - origin[i]) };
+        let radius = points().map(|(_, (x, ..))| length(from(*x, centre))).fold(0.0, f64::max);
+        // Components along a direction at a place by unit motions.
+        let along = |direction: [f64; 3], from: [f64; 3], radius: f64| {
+            let [a, b, c] = direction;
+            let [d, e, f] = cross(from.map(|x| x / radius), direction);
+            [a, b, c, d, e, f]
+        };
+        let (mut resisted, mut uncertain) = (Mat::<f64>::zeros(6, 6), Mat::<f64>::zeros(6, 6));
+        let add_square = |sum: &mut Mat<f64>, row: [f64; 6], weight: f64| {
+            for i in 0..6 {
+                (0..6).for_each(|j| sum[(i, j)] += weight * row[i] * row[j]);
+            }
+        };
+        for (contact, (x, normal, a)) in points() {
+            let (from, weight) = (from(*x, centre), a / area);
+            let all = HeldNode::fixed_axes().map(|axis| along(axis, from, radius));
+            if contact.slides {
+                add_square(&mut resisted, along(*normal, from, radius), weight);
+                let weight = weight * contact.uncertainty.powi(2);
+                all.into_iter().for_each(|row| add_square(&mut uncertain, row, weight));
+            } else {
+                all.into_iter().for_each(|row| add_square(&mut resisted, row, weight));
+            }
+        }
+        let (values, vectors) = eigen(&resisted)?;
+        let mut rows = Vec::new();
+        for (j, value) in values.into_iter().enumerate() {
+            let motion: [f64; 6] = std::array::from_fn(|i| vectors[(i, j)]);
+            let error: f64 = (0..6)
+                .flat_map(|i| (0..6).map(move |k| (i, k)))
+                .map(|(i, k)| motion[i] * uncertain[(i, k)] * motion[k])
+                .sum();
+            if value <= NEGLIGIBLE + error {
+                continue;
+            }
+            // The component of the relative motion along this one, from the motions of both parts. Scaled to the displacement that is prevented.
+            let [a, b, c, d, e, f] = motion.map(|m| m * value.sqrt());
+            let of_part = |part: usize, sign: f64| {
+                let Part { centre: own, radius: size, .. } = &parts[part];
+                let mut row = along([a, b, c], from(centre, *own), *size);
+                row[3..].iter_mut().zip([d, e, f]).for_each(|(row, turn)| *row += turn * radius / size);
+                row.map(|v| sign * v)
+            };
+            rows.push([of_part(sides[0], 1.0), of_part(sides[1], -1.0)].concat());
+        }
+        couplings.push(Coupling { parts: sides.to_vec(), rows });
+    }
+    Ok(couplings)
+}
+
+/// Parts joined by faces, the parts of every node that is held or `tied` or belongs to several, and the part of every element.
 fn connected_parts(
     mesh: &Mesh,
     owners: &[usize],
     held: &BTreeMap<usize, HeldNode>,
     tied: &BTreeSet<usize>,
-) -> (Vec<Part>, BTreeMap<usize, Vec<usize>>) {
+) -> (Vec<Part>, BTreeMap<usize, Vec<usize>>, Vec<usize>) {
     let elements = mesh.elements();
     let faces_of = |element: usize| {
         TET4_FACES.map(|face| {
@@ -405,7 +482,7 @@ fn connected_parts(
         |all: &&[(usize, usize)]| all.len() > 1 || held.contains_key(&all[0].0) || tied.contains(&all[0].0);
     let of_node = |all: &[(usize, usize)]| (all[0].0, all.iter().map(|&(_, part)| part).collect());
     let parts_of = nodes.chunk_by(|a, b| a.0 == b.0).filter(needed).map(of_node).collect();
-    (parts, parts_of)
+    (parts, parts_of, part_of)
 }
 
 /// Independent motions that span those with the given components `v` and `w`, along the global axes where possible.
