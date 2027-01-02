@@ -509,6 +509,42 @@ fn unsuitable_neighbours_are_refused() {
     assert!(error.to_string().contains("seal"), "{error}");
 }
 
+/// Only the faces below the chip matter: a joint elsewhere in the tied surface changes nothing, whichever side depends.
+#[test]
+fn a_joint_can_cross_a_tied_surface_away_from_the_tie() {
+    let parts = |is_cut: bool| {
+        let mut board = grid([6, 2, 1]).data(|[i, ..]| PARTS[i / 5]);
+        if is_cut {
+            divide(&mut board, "zn", ["below", "rest"], 0, 0.03);
+        }
+        let mut chip = grid([1, 1, 1]).data(|_| "chip");
+        chip.nodes.iter_mut().for_each(|[x, y, z]| {
+            (*x, *y, *z) = (0.002 + 1.2 * *x, 0.003 + 1.4 * *y, 0.01 + *z);
+        });
+        for (name, _) in &mut chip.surfaces {
+            name.insert_str(0, "chip_");
+        }
+        MeshData::join([board, chip]).expect("different names")
+    };
+    let wanted = model(&["left", "right", "chip"], [("x0", Support::fixed())], [("x5", SOFT)]);
+    for is_reversed in [false, true] {
+        let run = |is_cut: bool, board: &str| {
+            let [dependent, independent] = if is_reversed { [board, "chip_z0"] } else { ["chip_z0", board] };
+            let tie = TiedSurfaces::new("seal", dependent, independent);
+            let mesh = Mesh::with_ties(parts(is_cut), &[tie]).expect("they fit");
+            let mesh = mesh.split(&["x5"]).expect("inside");
+            let mut loads = pull("xn", [1e6, 2e5, -3e5]);
+            loads.tractions.insert("chip_zn".into(), VectorValue::Uniform([1e6, 0.0, 2e6]));
+            solve(&mesh, &wanted, &loads).values
+        };
+        let (found, expected) = (run(false, "zn"), run(true, "below"));
+        let largest = expected.iter().flatten().fold(0.0, |max: f64, v| max.max(v.abs()));
+        for (node, (found, expected)) in found.iter().zip(&expected).enumerate() {
+            assert_near(*found, *expected, 1e-9 * largest, &format!("{is_reversed}, node {node}"));
+        }
+    }
+}
+
 /// Three parts meet along a line. The first two have a joint between them, and the third is bonded to the second, although the mesh is split there. The nodes of the third part on the line then lie on no face of the joint, but
 /// a tie that holds them would hold the first part, whose nodes kept their numbers.
 #[test]

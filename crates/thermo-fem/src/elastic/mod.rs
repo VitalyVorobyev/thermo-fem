@@ -251,9 +251,9 @@ pub enum ElasticError {
         /// Name of the region.
         region: String,
     },
-    /// A tied surface contains nodes of a joint.
+    /// The faces that a tie connects, or dependent ones next to them, contain nodes of a joint.
     #[error(
-        "the joint `{joint}` touches a surface of the tie `{tie}`, which would hold its sides together; keep them apart by an element"
+        "the joint `{joint}` reaches the faces that the tie `{tie}` connects or those next to them, and the tie would hold its sides together; keep them apart by two elements"
     )]
     JointAtTie {
         /// Name of the joint.

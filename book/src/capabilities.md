@@ -114,7 +114,7 @@ Used from Rust or with a [problem file](usage.md#deformation), alone or after st
 - Every result reports the force on each support and the resultant of each load. Their sum is zero up to rounding, which [grows](incompressibility.md#using-it) for nearly incompressible materials.
 - Parts that share faces are bonded, also where a [joint](#joints) resists heat. A named surface between two parts can instead [give way](joints.md), with one stiffness along its normal and one across it: soft glue, or parts that slide on each other without friction. The force through each such joint is reported.
   - The joint is linear. It pulls as well as it pushes, and neither opens nor slips. It does not expand, and its stiffness does not depend on temperature.
-  - The faces of both parts must match. [Ties](#ties) cannot give way, and a tied surface cannot share nodes with a joint that does.
+  - The faces of both parts must match. [Ties](#ties) cannot give way, and the tied part of a surface must stay two elements away from a joint that does.
   - Regions with the element for nearly incompressible materials cannot lie next to such a joint. A joint has no loads of its own.
 - Supports that leave a part free to move are an error that [names the part and its free motions](thermo-elasticity.md#missing-supports).
 

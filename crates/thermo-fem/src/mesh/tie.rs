@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rayon::prelude::*;
 
-use super::{Elements, Face, Mesh, MeshError};
+use super::{Elements, Face, Mesh, MeshError, Surface};
 use crate::element::quadrature::TRI_7;
 use crate::element::{ReferenceElement, TET_EDGES, Tri3, Tri6, map_surface};
 use crate::integrate::face_array;
@@ -151,6 +151,18 @@ impl Tie {
     /// Nodes of all faces on both sides that take part.
     fn nodes<'m>(&'m self, mesh: &'m Mesh) -> impl Iterator<Item = usize> + 'm {
         self.pairs.iter().flat_map(|pair| pair.faces).flat_map(|face| mesh.face_nodes(face))
+    }
+
+    /// Nodes that the conditions can contain: those of the faces that take part, and of the dependent faces next to them, because the change of unknowns at the middle of an edge contains its ends.
+    pub(crate) fn nodes_in_conditions(&self, mesh: &Mesh) -> BTreeSet<usize> {
+        // Copies of a node at a split surface have the same tag.
+        let tag = |node: usize| mesh.node_tags[node];
+        let covered: BTreeSet<_> =
+            self.pairs.iter().flat_map(|pair| mesh.face_nodes(pair.faces[0])).map(tag).collect();
+        let dependent = mesh.surface(self.dependent()).map_or(&[][..], Surface::facets);
+        let is_next = |face: &Face| mesh.face_nodes(*face).any(|node| covered.contains(&tag(node)));
+        let next = dependent.iter().map(|facet| facet.face).filter(is_next);
+        self.nodes(mesh).chain(next.flat_map(|face| mesh.face_nodes(face))).collect()
     }
 
     /// The error for multipliers that no vertex can take.

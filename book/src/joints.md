@@ -56,7 +56,7 @@ With linear elements, this looks like a real support. Use quadratic elements, an
 
 ## Accuracy
 
-With $h$ the element size and $E$ Young's modulus of the parts, $k h / E$ tells how stiff a joint is for the mesh. Uniform and linear stress across a tilted joint is exact: to 10⁻¹¹ of the largest displacement up to $k h / E$ = 10³, and to 2·10⁻¹⁰ up to 10⁶. Two further tests:
+With $h$ the element size and $E$ Young's modulus of the parts, $k h / E$ tells how stiff a joint is for the mesh. Uniform and linear stress across a tilted joint is exact: to 10⁻¹¹ of the largest displacement for $k h / E$ from 10⁻³ to 10³, and to 2·10⁻¹⁰ up to 10⁶. Two further tests:
 
 | Test | Result |
 |---|---|

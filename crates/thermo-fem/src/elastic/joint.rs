@@ -123,13 +123,9 @@ impl<'a> Joints<'a> {
     /// Checks that no tie holds a node whose copies move separately: the conditions of a tie count them as one, with the number that the node had before the mesh was split.
     fn check_ties(&self) -> Result<(), ElasticError> {
         for tie in self.mesh.ties() {
-            for name in [tie.dependent(), tie.independent()] {
-                let facets = self.mesh.find_surface(name)?.facets();
-                let nodes: BTreeSet<_> = facets.iter().flat_map(|f| self.mesh.face_nodes(f.face)).collect();
-                if let Some(joint) = self.between(nodes) {
-                    let (joint, tie) = (joint.to_owned(), tie.name().to_owned());
-                    return Err(ElasticError::JointAtTie { joint, tie });
-                }
+            if let Some(joint) = self.between(tie.nodes_in_conditions(self.mesh)) {
+                let (joint, tie) = (joint.to_owned(), tie.name().to_owned());
+                return Err(ElasticError::JointAtTie { joint, tie });
             }
         }
         Ok(())
