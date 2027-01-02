@@ -7,6 +7,7 @@
 //!
 //! The [book](https://vitalyvorobyev.github.io/thermo-fem/embedding.html) has complete examples.
 
+mod description;
 mod mechanical;
 mod msh;
 mod nodal;

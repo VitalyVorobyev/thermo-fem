@@ -158,6 +158,9 @@ fn errors_in_a_description_name_the_entry() {
         ("/regions/cover", "{}", "missing field `material`"),
         ("/regions/cover", "{ \"material\": \"metal\", \"axis\": 1 }", "unknown field `axis`"),
         ("/cases/warm/flux/top", "[1.0]", "cases.warm.flux.top"),
+        ("/regions/cover/material", "null", "regions.cover.material: has no value"),
+        ("/cases/warm/source", "{ \"board\": null }", "cases.warm.source.board: has no value"),
+        ("/materials/board/conductivity", "[20.0, null, 0.4]", "materials.board.conductivity: has no value"),
         ("/format", "2", "format 2 is not supported, only format 1"),
     ] {
         let mut description = json(VALID);
@@ -165,6 +168,21 @@ fn errors_in_a_description_name_the_entry() {
         let message = Problem::from_description(description).expect_err(expected).to_string();
         assert!(message.contains(expected), "{message}\ndoes not contain {expected}");
     }
+}
+
+#[test]
+fn a_description_without_entries_is_an_error() {
+    let message = Problem::from_description(serde_json::json!(null)).expect_err("nothing").to_string();
+    assert_eq!(message, "the description has no value");
+}
+
+/// Integers stand for physical values as well, also beyond those of TOML.
+#[test]
+fn large_integers_are_numbers() {
+    let mut description = json(VALID);
+    description["convection"]["sink"] = u64::MAX.into();
+    let problem = Problem::from_description(description).expect("valid");
+    assert_eq!(problem.model.film_coefficients["sink"], 2.0_f64.powi(64));
 }
 
 #[test]

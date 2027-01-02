@@ -12,6 +12,7 @@ use thermo_fem::material::{Conductivity, HeatCapacity, Orientation};
 use thermo_fem::mesh::{Facet, Mesh, MeshData, MeshError, TiedSurfaces};
 use thermo_fem::thermal::{ConductionModel, ThermalLoads, Value};
 
+use crate::description::Entry;
 use crate::mechanical::{
     MechanicalLoads, Pairs, PoissonRatios, SupportEntry, elastic_model, mechanical_loads,
 };
@@ -698,7 +699,7 @@ impl Kind {
 impl Problem {
     /// Reads a problem from data of another format or program, such as JSON, with the same entries as a [problem file](read_problem).
     ///
-    /// Only `mesh` is optional here. Without it, [`build_mesh`](Self::build_mesh) takes a mesh from memory. Paths are kept as written.
+    /// Entries that are not used must be left out instead of being null. Only `mesh` is optional here. Without it, [`build_mesh`](Self::build_mesh) takes a mesh from memory. Paths are kept as written.
     ///
     /// ```
     /// # use thermo_fem_io::Problem;
@@ -718,7 +719,8 @@ impl Problem {
     pub fn from_description<'de, D: Deserializer<'de>>(description: D) -> Result<Self, ProblemError> {
         // Errors of this form name the entry, those of most others only a position in the text.
         let entries =
-            toml::Table::deserialize(description).map_err(|error| ProblemError::Syntax(error.to_string()))?;
+            Entry::deserialize(description).map_err(|error| ProblemError::Syntax(error.to_string()))?;
+        let entries = entries.into_value("")?;
         let syntax = |error: toml::de::Error| ProblemError::Syntax(error.to_string().trim_end().into());
         let version: Version = entries.clone().try_into().map_err(syntax)?;
         if version.format != 1 {
