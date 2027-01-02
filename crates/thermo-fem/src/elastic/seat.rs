@@ -27,14 +27,14 @@ const PLANE: f64 = 1e-4;
 const SURROUNDED: f64 = 5.2;
 
 /// Number of facets from which on a smooth surface is judged on its own. Single facets of a round seat can seem to hold what the whole seat leaves free.
-const MANY: usize = 8;
+pub(super) const MANY: usize = 8;
 
 /// Largest sine of the angle between a facet and the real surface that is assumed where the mesh does not show it.
 const STEEPEST: f64 = 0.46;
 
 /// Smallest ratio between the mean square of the displacement along the normals of the seat and that along the kinks between its facets, for which the seat holds a motion.
 ///
-/// With these limits, no free motion passed in about 29 000 random shafts and balls on pads, with 10 to 40 facets around the axis.
+/// With these limits, a free motion passed in 5 of about 38 600 random shafts and balls on pads, with 10 to 40 facets around the axis.
 fn least_hold(mesh: &Mesh) -> f64 {
     match mesh.elements() {
         Elements::Tet4(_) => 1.5,
@@ -59,8 +59,8 @@ pub(super) enum Shape {
 pub(super) struct Curve {
     /// Number of the surface.
     pub patch: usize,
-    /// Whether the surface has enough facets to be judged on its own.
-    pub is_large: bool,
+    /// Whether smooth facets surround one of its corners.
+    pub is_surrounded: bool,
     kinks: Kinks,
     /// Corners and vectors by which the normal may be wrong there, with the area in m² that they count for.
     doubts: Vec<(usize, [f64; 3], f64)>,
@@ -192,15 +192,16 @@ pub(super) fn shapes(mesh: &Mesh, owners: &[usize], facets: &[Facet]) -> Vec<Sha
     let flats = flats.into_iter().chain(bent.into_iter().flat_map(|flat| flat.members).map(single));
 
     let patches = connect(&|_| true, &|a, b| dot(a, b) >= SMOOTH);
-    let mut sizes = vec![(0, false); facets.len()];
-    for (index, &patch) in patches.iter().enumerate() {
-        sizes[patch].0 += 1;
-        sizes[patch].1 |= found[index].is_surrounded.contains(&true);
-    }
+    let mut sizes = vec![0; facets.len()];
+    patches.iter().for_each(|&patch| sizes[patch] += 1);
     let curve = |index: usize, doubts| {
-        let (count, is_surrounded) = sizes[patches[index]];
-        let (patch, is_large) = (patches[index], is_surrounded && count >= MANY);
-        Shape::Curved(Curve { patch, is_large, kinks: found[index].kinks, doubts })
+        let Found { kinks, is_surrounded, .. } = found[index];
+        Shape::Curved(Curve {
+            patch: patches[index],
+            is_surrounded: is_surrounded.contains(&true),
+            kinks,
+            doubts,
+        })
     };
 
     // Facets that are curved themselves. Without neighbours around a corner, the angle between the corners tells how far the normal may be wrong: for
@@ -223,7 +224,7 @@ pub(super) fn shapes(mesh: &Mesh, owners: &[usize], facets: &[Facet]) -> Vec<Sha
             found[index].kinks.into_iter().enumerate().map(move |(i, kink)| (index, i, kink))
         };
         let largest = members.iter().flat_map(kinks_of).map(|(.., kink)| length(kink)).fold(0.0, f64::max);
-        let is_alone = sizes[patches[members[0].0]].0 == members.len();
+        let is_alone = sizes[patches[members[0].0]] == members.len();
         if is_alone && largest < PLANE {
             members.iter().for_each(|&(index, _)| shapes[index] = Some(Shape::Flat(normal)));
             continue;

@@ -62,9 +62,9 @@ So the library reports such motions as an error that names the joints. It looks 
   and across a single row of facets, it is estimated from the curvature beside it.
 
 A seat holds a motion if the hold is larger than 1.5 times the doubt with linear elements, and than 3 times with quadratic ones. With several seats, each difference may be multiplied by any positive factor before they are added, because a motion that is really free fails at every seat. The library looks for factors with which
-the sum is positive for all motions. It judges faces of fewer than 8 facets only together.
+the sum is positive for all motions. It judges faces of fewer than 8 facets only together. Parts that are held in this way then hold others. Parts that only hold each other are judged together, and if they have more than 100 free motions, without these factors.
 
-This criterion is our own, and its factors come from experiments. In about 29 000 random cases, irregular shafts and balls on up to four pads, with 10 to 40 elements around the axis, it accepted no motion that is free. In a fifth of them, it also had doubts about a motion that the seat does hold.
+This criterion is our own, and its factors come from experiments. In about 38 600 random cases, irregular shafts and balls on up to four pads, with 10 to 40 elements around the axis, it accepted a free motion of a ball in 5 and of a shaft in none. All 5 had a pad that is a single element wide. In a quarter of the cases, it also had doubts about a motion that the seat does hold.
 
 **The check can refuse a seat that does hold its part**, if its mesh is too coarse to show it. In the tests, a cone with a half angle of 10 to 30 degrees was recognized with 48 linear elements around it, or with 12 quadratic ones whose middle nodes lie on the cone. Middle nodes on the chords make a quadratic mesh as angular as a linear one.
 Smaller elements help if their nodes lie on the real surface; dividing the elements of a coarse mesh does not. A small tangential stiffness helps too, as real seats have friction. An oval or conical section that continues smoothly into a long round one belongs to the same face and can be too small a part of it.

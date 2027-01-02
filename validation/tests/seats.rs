@@ -671,3 +671,56 @@ fn a_ball_turns_in_a_narrow_ring() {
         }
     }
 }
+
+/// Gives every ring of a cylinder a region of its own, `p0` inside, with the surface `seats` between them.
+fn rings(radii: &[f64], heights: &[f64], sectors: usize) -> MeshData {
+    let mut data = cylinder(Degree::Linear, radii, heights, sectors);
+    let width = std::f64::consts::TAU / sectors as f64;
+    let stretch = (width / width.sin()).sqrt();
+    let radius = |x: Vector| x[0].hypot(x[1]) / stretch;
+    let Elements::Tet4(all) = &data.elements else { panic!("linear elements") };
+    let mut elements = vec![Vec::new(); radii.len()];
+    for (index, nodes) in all.iter().enumerate() {
+        let outer = nodes.iter().map(|&node| radius(data.nodes[node])).fold(0.0, f64::max);
+        let ring = radii.iter().position(|r| outer < r + 1e-6).expect("inside");
+        elements[ring].push(index);
+    }
+    data.regions = elements.into_iter().enumerate().map(|(i, all)| (format!("p{i}"), all)).collect();
+    data.surfaces.clear();
+    let (last, inner) = radii.split_last().expect("rings");
+    for (i, r) in inner.iter().enumerate() {
+        add_faces(&mut data, &format!("s{i}"), |x| (radius(x) - r).abs() < 0.02 * r / sectors as f64);
+    }
+    add_outer_faces(&mut data, "outside", |x| radius(x) > 0.98 * last);
+    data
+}
+
+/// Oval cones hold each other, from the outermost one that is fixed to the innermost. So many parts cannot be judged at once.
+#[test]
+fn parts_hold_each_other_in_turn() {
+    let radii: Vec<_> = (0..=25).map(|i| 1.0 + 0.1 * f64::from(i)).collect();
+    let data = rings(&radii, &[0.0, 0.5, 1.0], 48);
+    let data = moved(data, |[x, y, z]| placed([x * (1.0 + 0.3 * z), 0.6 * y * (1.0 + 0.3 * z), z]));
+    let names: Vec<_> = (0..25).map(|i| format!("s{i}")).collect();
+    let mesh = split(&data, &names.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut of = model(&mesh, [("outside", Support::fixed())], &[]);
+    of.joints = names.iter().map(|name| (name.clone(), SLIDES)).collect();
+    check(&mesh, &of).expect("every ring is held by the next");
+    // Without the support, all move together, and nothing blames the seats.
+    of.supports.clear();
+    of.supports.insert("outside".into(), along(&[placed_axis()]));
+    let result = check(&mesh, &of);
+    assert!(matches!(result, Err(ElasticError::Free { .. })), "{result:?}");
+}
+
+/// A plate without a support is free, whatever sits in it.
+#[test]
+fn a_free_part_is_not_blamed_on_a_seat_in_it() {
+    let mut data = rings(&[1.0, 2.0], &[0.0, 1.0, 2.0], 24);
+    add_outer_faces(&mut data, "under", |x| x[2] == 0.0 && x[0].hypot(x[1]) > 0.97);
+    data.regions.reverse();
+    let mesh = split(&moved(data, placed), &["s0"]);
+    let result = check(&mesh, &model(&mesh, [("under", along(&[placed_axis()]))], &["s0"]));
+    let Err(ElasticError::Free { regions, motions, .. }) = result else { panic!("{result:?}") };
+    assert_eq!((regions, motions.len()), (vec!["p1".to_owned()], 3));
+}
