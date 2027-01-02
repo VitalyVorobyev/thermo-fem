@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, overload
@@ -139,12 +139,45 @@ class RigidMotion:
     """Root mean square over the area of the displacement that is left, in m."""
 
 
-class SurfaceResult:
-    """Results on one side of a named surface.
+AXES_OF_ROWS = 2
 
-    It gives values for the surface as a whole. Single nodes have values at their own position only, which may be some
-    way from the point of interest, see `Mesh.nearest_node`.
-    """
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class SurfacePoints:
+    """Results at points of a surface, with the accuracy of the elements between the nodes."""
+
+    positions: FloatArray
+    """Positions in m with the shape ``(points, 3)``, without displacement."""
+    distances: FloatArray
+    """Distance in m of each of them from the position asked for."""
+    nodes: IntArray
+    """Nodes of the triangle around each point."""
+    weights: FloatArray
+    """Weight of each of these nodes in the value at the point."""
+    result: Result = field(repr=False)
+    """Result that they belong to."""
+
+    def values(self, values: npt.ArrayLike) -> FloatArray:
+        """Interpolate values at all nodes of the mesh, either one or several for each node."""
+        array = np.asarray(values, dtype=np.float64)
+        if array.shape[:1] != (len(self.result.mesh.points),):
+            raise InputError(f"values: expected one row for each node, not the shape {array.shape}")
+        found: FloatArray = np.einsum("pn,pn...->p...", self.weights, array[self.nodes])
+        return found
+
+    @property
+    def temperature(self) -> FloatArray:
+        """Temperature in K at each point."""
+        return self.values(self.result.temperature)
+
+    @property
+    def displacement(self) -> FloatArray:
+        """Displacement in m with the shape ``(points, 3)``."""
+        return self.values(self.result.displacement)
+
+
+class SurfaceResult:
+    """Results on one side of a named surface."""
 
     def __init__(self, state: _native.State, result: Result, name: str, *, opposite: bool) -> None:
         self.name = name
@@ -164,6 +197,29 @@ class SurfaceResult:
     def mean_temperature(self) -> float:
         """Mean temperature over the area in K."""
         return self.mean(self._result.temperature)
+
+    def at(self, points: npt.ArrayLike) -> SurfacePoints:
+        """Evaluate results at the points of the surface closest to the given ones.
+
+        Args:
+            points: Positions in m, three coordinates in each row. They need not be nodes.
+
+        Example:
+            >>> centre = result.surface("lid").at([[0.05, 0.03, 0.02]])  # doctest: +SKIP
+            >>> centre.displacement[0]  # doctest: +SKIP
+
+        """
+        array = floats(points)
+        if array.ndim != AXES_OF_ROWS:
+            raise InputError(f"points: expected rows of three coordinates, not the shape {array.shape}")
+        nodes, weights, positions = self._state.surface_points(self.name, self._opposite, array)
+        return SurfacePoints(
+            positions=read_only(positions),
+            distances=read_only(np.linalg.norm(positions - array, axis=1)),
+            nodes=read_only(nodes),
+            weights=read_only(weights),
+            result=self._result,
+        )
 
     def rigid_motion(self) -> RigidMotion:
         """Fit a rigid motion to the displacement, such as the shift and tilt of a mirror."""

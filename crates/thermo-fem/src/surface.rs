@@ -92,6 +92,9 @@ pub enum SurfaceError {
         /// Coordinates given.
         xi: [f64; 2],
     },
+    /// The distance to a position is infinite or not a number.
+    #[error("the surface has no finite distance to the position {0:?}")]
+    TooFar([f64; 3]),
     /// A field does not have one value for each node of the mesh.
     #[error("{found} values for {expected} nodes")]
     Size {
@@ -111,6 +114,59 @@ struct Place {
     position: [f64; 3],
     /// Normal with the length of the area factor in m².
     area_vector: [f64; 3],
+}
+
+/// Position on a facet with its derivatives by the reference coordinates.
+struct Tangents {
+    position: [f64; 3],
+    first: [[f64; 3]; 2],
+    /// Twice by the first, once by each, and twice by the second.
+    second: [[f64; 3]; 3],
+}
+
+impl Tangents {
+    /// Exact `t` from 0 to 1 whose point `ξ + t d` is closest to a position. Along this line, `x - p = r + t A + ½ t² B`, and half the derivative of its square is
+    /// `r·A + (A·A + r·B) t + 3/2 A·B t² + ½ B·B t³`. Between the ends and the places where this cubic has extremes, it has at most one root each.
+    fn closest_along(&self, [d, e]: [f64; 2], position: [f64; 3]) -> f64 {
+        const HALVINGS: usize = 60;
+        let ([a, b], [aa, ab, bb]) = (self.first, self.second);
+        let r = minus(self.position, position);
+        let first: [f64; 3] = std::array::from_fn(|i| d * a[i] + e * b[i]);
+        let second: [f64; 3] = std::array::from_fn(|i| d * d * aa[i] + 2.0 * d * e * ab[i] + e * e * bb[i]);
+        let c = [
+            dot(r, first),
+            dot(first, first) + dot(r, second),
+            1.5 * dot(first, second),
+            0.5 * dot(second, second),
+        ];
+        let slope = |t: f64| c[0] + t * (c[1] + t * (c[2] + t * c[3]));
+        // Half the change of the square since the start.
+        let change = |t: f64| t * (c[0] + t * (c[1] / 2.0 + t * (c[2] / 3.0 + t * c[3] / 4.0)));
+        // Roots of `c1 + 2 c2 t + 3 c3 t²`, without the difference of two similar numbers. Those that do not exist are not finite or NaN.
+        let q = -(c[2] + (c[2] * c[2] - 3.0 * c[1] * c[3]).sqrt().copysign(c[2]));
+        let mut ends =
+            [0.0, q / (3.0 * c[3]), c[1] / q, 1.0].map(|t| if t > 0.0 && t < 1.0 { t } else { 0.0 });
+        ends[3] = 1.0;
+        ends.sort_by(f64::total_cmp);
+        let mut best = if change(1.0) < 0.0 { 1.0 } else { 0.0 };
+        for [mut low, mut high] in [[ends[0], ends[1]], [ends[1], ends[2]], [ends[2], ends[3]]] {
+            if slope(low) < 0.0 && slope(high) > 0.0 {
+                for _ in 0..HALVINGS {
+                    let middle = 0.5 * (low + high);
+                    if slope(middle) < 0.0 { low = middle } else { high = middle }
+                }
+                if change(high) < change(best) {
+                    best = high;
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Whether `a` is closer to `p` than `b`. The part that both distances have in common is not rounded.
+fn is_closer(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> bool {
+    dot(minus(a, b), plus(minus(a, p), minus(b, p))) < 0.0
 }
 
 /// Point of an integral over a displaced surface.
@@ -192,6 +248,116 @@ impl<'m> SurfaceView<'m> {
             })
         };
         self.facets.iter().enumerate().flat_map(of_facet).collect()
+    }
+
+    /// Point of the surface that is closest to a position in m, without displacement. [`position`](Self::position) tells how far away it is.
+    ///
+    /// On a strongly curved facet, several points can be closer than all others around them. The search starts from every node and the middle of a facet,
+    /// but it is not proven to find the closest one of them.
+    ///
+    /// # Errors
+    /// If the position is not finite, or so far away that its distance cannot be calculated.
+    pub fn closest(&self, position: [f64; 3]) -> Result<SurfacePoint, SurfaceError> {
+        // The shape functions of a facet add up to 1, and their absolute values to at most 5/3. No point of the facet is therefore
+        // farther from its first node than 5/3 of the largest distance between that node and another one.
+        let least = |facet: &FacetNodes| {
+            let [first, others @ ..] = facet.as_slice() else { return 0.0 };
+            let first = self.mesh.nodes()[*first];
+            let to_others = others.iter().map(|&node| length(minus(self.mesh.nodes()[node], first)));
+            length(minus(first, position)) - 5.0 / 3.0 * to_others.fold(0.0, f64::max)
+        };
+        let least: Vec<_> = self.facets.iter().map(least).collect();
+        // The facet that may be closest first, so that most of the others need no search.
+        let first = (0..least.len()).min_by(|&a, &b| least[a].total_cmp(&least[b]));
+        let mut best = None;
+        let mut foot = [f64::INFINITY; 3];
+        for facet in first.into_iter().chain(0..least.len()) {
+            if least[facet] < length(minus(foot, position)) {
+                let (xi, found) = self.closest_on(&self.facets[facet], position);
+                if best.is_none() || is_closer(position, found, foot) {
+                    (best, foot) = (Some(SurfacePoint { facet, xi }), found);
+                }
+            }
+        }
+        best.filter(|_| length(minus(foot, position)).is_finite()).ok_or(SurfaceError::TooFar(position))
+    }
+
+    /// Point of a facet that is closest to a position, and where it is: the better one of the closest point of its edges, which is exact, and those that
+    /// [`descend`](Self::descend) finds inside.
+    fn closest_on(&self, facet: &FacetNodes, position: [f64; 3]) -> ([f64; 2], [f64; 3]) {
+        const STARTS: [[f64; 2]; 7] =
+            [[1.0 / 3.0; 2], [0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]];
+        // All points inside a flat facet are found from any start.
+        let starts = if facet.as_slice().len() == 3 { &STARTS[..1] } else { &STARTS[..] };
+        let inside = starts.iter().map(|&start| self.descend(facet, position, start));
+        let edges = [([0.0, 0.0], [1.0, 0.0]), ([1.0, 0.0], [-1.0, 1.0]), ([0.0, 1.0], [0.0, -1.0])];
+        let on_edges = edges.map(|(start, along)| {
+            let t = self.tangents(facet, start).closest_along(along, position);
+            in_triangle([0, 1].map(|i| start[i] + t * along[i]))
+        });
+        let feet = on_edges.into_iter().chain(inside).map(|xi| (xi, self.place(facet, xi).position));
+        feet.reduce(|a, b| if is_closer(position, b.1, a.1) { b } else { a })
+            .unwrap_or((STARTS[0], [f64::INFINITY; 3]))
+    }
+
+    /// Newton's method for the least `|x(ξ) - p|² / 2` in the triangle of reference coordinates.
+    ///
+    /// Its matrix is `Jᵀ J + (x - p) · ∂²x/∂ξ²`. Where this is not positive definite, the second part is left out (Gauss–Newton), so that every step leads to shorter distances.
+    fn descend(&self, facet: &FacetNodes, position: [f64; 3], start: [f64; 2]) -> [f64; 2] {
+        // Near a minimum inside, steps converge quadratically, and next to a centre of curvature each reduces the error to about two thirds.
+        const MOST_STEPS: usize = 100;
+        const SHORTEST_PART: f64 = 1e-9;
+        const ROUNDING: f64 = 4.0 * f64::EPSILON;
+        let mut xi = start;
+        for _ in 0..MOST_STEPS {
+            let Tangents { position: x, first: [a, b], second: [aa, ab, bb] } = self.tangents(facet, xi);
+            let to = minus(x, position);
+            let tangential = [dot(a, a), dot(a, b), dot(b, b)];
+            let complete =
+                [tangential[0] + dot(to, aa), tangential[1] + dot(to, ab), tangential[2] + dot(to, bb)];
+            let is_convex = complete[0] > 0.0 && complete[0] * complete[2] > complete[1] * complete[1];
+            let matrix = if is_convex { complete } else { tangential };
+            let step = step_in_triangle(xi, matrix, [dot(to, a), dot(to, b)]);
+            if step.iter().all(|part| part.abs() <= ROUNDING) {
+                break;
+            }
+            // Change of the square of the distance. Positions are quadratic, so that this is exact, and it does not suffer
+            // from rounding like the difference of two distances, which hides steps below about 1e-8 of them.
+            let change = |next: [f64; 2]| {
+                let [s, t] = [next[0] - xi[0], next[1] - xi[1]];
+                let moved: [f64; 3] = std::array::from_fn(|i| {
+                    s * a[i] + t * b[i] + 0.5 * (s * s * aa[i] + t * t * bb[i]) + s * t * ab[i]
+                });
+                dot(moved, std::array::from_fn(|i| moved[i] + 2.0 * to[i]))
+            };
+            let mut best = (xi, 0.0);
+            let mut part = 1.0;
+            while part > SHORTEST_PART {
+                let next = in_triangle([0, 1].map(|i| xi[i] + part * step[i]));
+                let gain = change(next);
+                if gain < best.1 {
+                    best = (next, gain);
+                } else if best.1 < 0.0 {
+                    break; // shorter parts gain less again
+                }
+                part *= 0.5;
+            }
+            if best.1 == 0.0 {
+                break;
+            }
+            xi = best.0;
+        }
+        xi
+    }
+
+    /// Nodes of this side whose values determine that at a point, with their weights, whose sum is 1.
+    ///
+    /// # Errors
+    /// If the surface has no such point.
+    pub fn weights(&self, point: SurfacePoint) -> Result<Vec<(usize, f64)>, SurfaceError> {
+        let facet = self.facet(point)?;
+        let shape = self.place(facet, point.xi).shape;
+        Ok(facet.as_slice().iter().copied().zip(shape).collect())
     }
 
     /// Position in m, without displacement.
@@ -329,6 +495,32 @@ impl<'m> SurfaceView<'m> {
         }
     }
 
+    fn tangents(&self, facet: &FacetNodes, xi: [f64; 2]) -> Tangents {
+        fn tangents<E: ReferenceElement<2, N>, const N: usize>(
+            mesh: &Mesh,
+            nodes: &[usize; N],
+            xi: [f64; 2],
+        ) -> Tangents {
+            let x = nodes.map(|node| mesh.nodes()[node]);
+            let sum = |weight: &dyn Fn(usize) -> f64| {
+                std::array::from_fn(|i| (0..N).map(|n| weight(n) * x[n][i]).sum::<f64>())
+            };
+            let along = |xi: [f64; 2]| {
+                let gradients = E::gradients(xi);
+                [sum(&|n| gradients[n][0]), sum(&|n| gradients[n][1])]
+            };
+            // First derivatives are at most linear, so that their differences over the triangle are the second ones.
+            let [origin, right, up] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].map(along);
+            let second = [minus(right[0], origin[0]), minus(up[0], origin[0]), minus(up[1], origin[1])];
+            let values = E::values(xi);
+            Tangents { position: sum(&|n| values[n]), first: along(xi), second }
+        }
+        match facet {
+            FacetNodes::Tri3(nodes) => tangents::<Tri3, 3>(self.mesh, nodes, xi),
+            FacetNodes::Tri6(nodes) => tangents::<Tri6, 6>(self.mesh, nodes, xi),
+        }
+    }
+
     fn unit_normal(&self, place: &Place) -> [f64; 3] {
         let size = self.sign * length(place.area_vector);
         place.area_vector.map(|a| a / size)
@@ -354,6 +546,34 @@ impl<'m> SurfaceView<'m> {
 fn interpolate(field: &[[f64; 3]], facet: &FacetNodes, place: &Place) -> [f64; 3] {
     let nodes = || facet.as_slice().iter().zip(place.shape);
     std::array::from_fn(|i| nodes().map(|(&node, shape)| shape * field[node][i]).sum())
+}
+
+/// The step `d` that makes `½ dᵀ H d + gᵀ d` least without leaving the triangle of reference coordinates. `H` is positive definite and given by its entries 11, 12 and 22.
+///
+/// The step instead of its end, so that rounding in thin triangles is corrected by the steps that follow.
+fn step_in_triangle([x, y]: [f64; 2], [h11, h12, h22]: [f64; 3], [g1, g2]: [f64; 2]) -> [f64; 2] {
+    let determinant = h11 * h22 - h12 * h12;
+    let [s, t] = [(h12 * g2 - h22 * g1) / determinant, (h12 * g1 - h11 * g2) / determinant];
+    if x + s >= 0.0 && y + t >= 0.0 && x + s + y + t <= 1.0 {
+        return [s, t];
+    }
+    // Otherwise it ends on one of the three edges.
+    let down = -y;
+    let left = -x;
+    let to_third = 1.0 - x - y;
+    let along_first = (-(g1 + h12 * down) / h11).clamp(-x, 1.0 - x);
+    let along_second = (-(g2 + h12 * left) / h22).clamp(-y, 1.0 - y);
+    // On the third edge, the second part of the step is `to_third` minus the first.
+    let along_third = ((g2 - g1 - (h12 - h22) * to_third) / (h11 - 2.0 * h12 + h22)).clamp(-x, 1.0 - x);
+    let ends = [[along_first, down], [left, along_second], [along_third, to_third - along_third]];
+    let value = |[s, t]: [f64; 2]| 0.5 * (h11 * s * s + h22 * t * t) + h12 * s * t + g1 * s + g2 * t;
+    ends.into_iter().reduce(|a, b| if value(b) < value(a) { b } else { a }).unwrap_or([0.0; 2])
+}
+
+/// Removes what rounding adds beyond the edges.
+fn in_triangle([x, y]: [f64; 2]) -> [f64; 2] {
+    let x = x.clamp(0.0, 1.0);
+    [x, y.clamp(0.0, 1.0 - x)]
 }
 
 fn is_finite(value: &[f64; 3]) -> bool {
