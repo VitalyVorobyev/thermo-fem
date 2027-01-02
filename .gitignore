@@ -7,3 +7,7 @@
 .claude/settings.local.json
 .claude/worktrees
 __pycache__/
+
+.venv/
+*.so
+dist/

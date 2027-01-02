@@ -3,7 +3,7 @@
 A Rust finite element library for **heat conduction** and **linear thermo-elasticity**, made for precision mechanical and
 optical assemblies: compute the temperature field, then the deformation it causes.
 
-It solves steady and transient heat conduction and the thermo-elastic deformation from Rust or on the command line.
+It solves steady and transient heat conduction and the thermo-elastic deformation from Rust, from [Python](https://vitalyvorobyev.github.io/thermo-fem/python.html) or on the command line.
 [Capabilities](https://vitalyvorobyev.github.io/thermo-fem/capabilities.html) lists what works. Before version 1.0, a new minor version can change the interface.
 
 A steady problem from a file, and what it does to a mirror:
@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The library reads [Gmsh](https://gmsh.info) meshes and solves conduction first, then elasticity with the resulting thermal
 strain. It does not mesh geometry, read CAD files, or simulate contact mechanics, plasticity or fluid flow. Meshes of adjacent
-parts must match at their interface.
+parts match at their interface or are tied there.
 
 ## Packages
 
@@ -54,6 +54,7 @@ parts must match at their interface.
 | `thermo-fem` | The solver: meshes, materials, conduction, elasticity, evaluation of results |
 | `thermo-fem-io` | Gmsh meshes, problem files, VTU and CSV results |
 | `thermo-fem-cli` | The program `thermo-fem`, which solves a problem file |
+| `thermo-fem-py` | The Python package, in this repository only |
 
 `cargo add thermo-fem thermo-fem-io` adds the libraries to a Rust program. From a copy of this repository, `cargo install --path crates/thermo-fem-cli` installs the program. They need Rust 1.90 or newer and nothing else.
 

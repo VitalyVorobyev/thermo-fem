@@ -10,7 +10,7 @@ around and the reasons for choosing them; a method is available only if it appea
 | Elasticity | Linear, static, with [mechanical loads and thermal expansion](#elasticity) |
 | Result output | VTU files with node and element fields; nodal values as CSV; collections of output times for ParaView, see [below](#result-files) |
 
-All of this is available from Rust, see [Embedding the library](embedding.md), and for problem files on the command line, see [Solving a problem](usage.md).
+All of this is available for problem files on the command line, see [Solving a problem](usage.md), from [Python](python.md), and from Rust, see [Embedding the library](embedding.md).
 Before version 1.0, a new minor version can change the interface.
 
 ## Mesh files
@@ -120,7 +120,7 @@ Use quadratic elements (Tet10). Linear ones are far too stiff in bending: a cant
 
 ## Values on surfaces
 
-Used from Rust only, with `thermo_fem::surface::SurfaceView`, for named surfaces on the boundary or between two regions. Where a mesh is split at a joint, each side has its own values.
+For named surfaces on the boundary or between two regions: from Rust with `thermo_fem::surface::SurfaceView`, and from Python with `result.surface(...)`, which gives mean values and rigid motions. Where a mesh is split at a joint, each side has its own values.
 
 - Position and normal of the undeformed surface, and any field given at the nodes, such as temperature or displacement, at every point of a face. The additional displacement between the nodes of
   [nearly incompressible](incompressibility.md) elements is not included.
