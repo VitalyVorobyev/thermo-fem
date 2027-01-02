@@ -4,11 +4,12 @@
 //! corners, the surface is smooth, and the difference measures how far the normals of the mesh are in doubt.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::convert::Infallible;
 
 use rayon::prelude::*;
 
 use super::add;
-use super::motion::Groups;
+use super::motion::{Groups, cross};
 use crate::element::{ReferenceElement, TET4_FACES, Tri3, Tri6, map_surface};
 use crate::integrate::{self, dot, face_array, length};
 use crate::mesh::{Elements, Face, Facet, Mesh};
@@ -22,27 +23,55 @@ const SMOOTH_BESIDE: f64 = 0.766;
 /// Largest difference between unit normals that still belong to one plane. Coordinates may be rounded to a few decimals.
 const PLANE: f64 = 1e-4;
 
+/// Angles around a corner from which on it counts as surrounded by smooth facets, 300 degrees. At a border they add up to 180, at a corner of a face to 270.
+const SURROUNDED: f64 = 5.2;
+
+/// Number of facets from which on a smooth surface is judged on its own. Single facets of a round seat can seem to hold what the whole seat leaves free.
+const MANY: usize = 8;
+
+/// Largest sine of the angle between a facet and the real surface that is assumed where the mesh does not show it.
+const STEEPEST: f64 = 0.46;
+
 /// Smallest ratio between the mean square of the displacement along the normals of the seat and that along the kinks between its facets, for which the seat holds a motion.
 ///
-/// Measured on meshes of balls, shafts, cones and pads, regular and irregular, with at least 8 facets around the axis: at most 0.73 for motions that are free with
-/// linear elements and 1.74 with quadratic ones.
+/// With these limits, no free motion passed in about 29 000 random shafts and balls on pads, with 10 to 40 facets around the axis.
 fn least_hold(mesh: &Mesh) -> f64 {
     match mesh.elements() {
-        Elements::Tet4(_) => 1.0,
-        Elements::Tet10(_) => 2.0,
+        Elements::Tet4(_) => 1.5,
+        Elements::Tet10(_) => 3.0,
     }
 }
 
 /// Differences at the corners of a facet between the normal of the smooth surface and that of the facet.
-pub(super) type Kinks = [[f64; 3]; 3];
+type Kinks = [[f64; 3]; 3];
 
 /// Shape of a seat at one of its facets.
 #[derive(Clone)]
 pub(super) enum Shape {
     /// Part of a flat face with this unit normal, up to its sign.
     Flat([f64; 3]),
-    /// Part of the smooth surface with the number `patch`.
-    Curved { patch: usize, kinks: Kinks },
+    /// Part of a smooth surface.
+    Curved(Curve),
+}
+
+/// A facet of a smooth surface.
+#[derive(Clone)]
+pub(super) struct Curve {
+    /// Number of the surface.
+    pub patch: usize,
+    /// Whether the surface has enough facets to be judged on its own.
+    pub is_large: bool,
+    kinks: Kinks,
+    /// Corners and vectors by which the normal may be wrong there, with the area in m² that they count for.
+    doubts: Vec<(usize, [f64; 3], f64)>,
+}
+
+/// A facet as the mesh has it.
+struct Found {
+    normals: [[f64; 3]; 3],
+    kinks: Kinks,
+    /// For each corner, whether smooth facets surround it.
+    is_surrounded: [bool; 3],
 }
 
 /// A direction in which a seat can hold a motion at a point, or in which its mesh leaves this in doubt.
@@ -95,101 +124,196 @@ pub(super) fn shapes(mesh: &Mesh, owners: &[usize], facets: &[Facet]) -> Vec<Sha
     };
     let of_facet = |facet: &Facet| {
         let normals = corner_normals(mesh, facet.face);
+        let mut is_surrounded = [false; 3];
         let kinks: Kinks = std::array::from_fn(|i| {
             let own = normals[i];
             let mut mean = [0.0; 3];
             for (corner, sign) in nodes_at(facet, i) {
+                let mut angles = 0.0;
                 for (normal, angle, limit) in around.get(&corner).into_iter().flatten() {
                     let normal = normal.map(|n| sign * n);
                     if dot(normal, own) >= *limit {
                         add(&mut mean, normal.map(|n| angle * n));
+                        angles += angle;
                     }
                 }
+                is_surrounded[i] |= angles > SURROUNDED;
             }
             let size = length(mean);
             if size > 0.0 { std::array::from_fn(|k| mean[k] / size - own[k]) } else { [0.0; 3] }
         });
-        (normals, kinks)
+        Found { normals, kinks, is_surrounded }
     };
     let found: Vec<_> = facets.par_iter().map(of_facet).collect();
 
-    // Facets that meet smoothly at a corner, among those with `is_member`, get the same number.
-    let connect = |is_member: &dyn Fn(usize) -> bool| {
+    // Facets with `is_member` that meet at a corner, with normals there that `is_joined` accepts, get the same number.
+    let connect = |is_member: &dyn Fn(usize) -> bool, is_joined: &dyn Fn([f64; 3], [f64; 3]) -> bool| {
         let mut groups = Groups::new(facets.len());
         let mut at_corner: BTreeMap<usize, Vec<(usize, [f64; 3])>> = BTreeMap::new();
         for (index, facet) in facets.iter().enumerate().filter(|(index, _)| is_member(*index)) {
-            for (i, own) in found[index].0.iter().enumerate() {
+            for (i, own) in found[index].normals.iter().enumerate() {
                 for (corner, sign) in nodes_at(facet, i) {
                     let own = own.map(|n| sign * n);
                     let others = at_corner.entry(corner).or_default();
-                    others
-                        .iter()
-                        .filter(|(_, normal)| dot(*normal, own) >= SMOOTH)
-                        .for_each(|&(other, _)| groups.join(index, other));
+                    let joined = others.iter().filter(|(_, normal)| is_joined(*normal, own));
+                    joined.for_each(|&(other, _)| groups.join(index, other));
                     others.push((index, own));
                 }
             }
         }
         (0..facets.len()).map(|index| groups.find(index)).collect::<Vec<_>>()
     };
-    let is_plane = |a: [f64; 3], b: [f64; 3]| length(std::array::from_fn(|k| a[k] - b[k])) < PLANE;
-    let is_level = |index: usize| {
-        let (normals, kinks) = &found[index];
-        kinks.iter().all(|&kink| length(kink) < PLANE) && normals.iter().all(|&n| is_plane(n, normals[0]))
+    let is_plane = |a: [f64; 3], b: [f64; 3]| length(difference(a, b)) < PLANE;
+    let is_even = |index: usize| {
+        let normals = found[index].normals;
+        normals.iter().all(|&normal| is_plane(normal, normals[0]))
     };
-    // A fine mesh of a gently curved seat looks flat at every facet, so the whole face has to be flat.
-    let levels = connect(&is_level);
-    let aligned = |normal: [f64; 3], first: usize| {
-        let sign = if dot(normal, found[first].0[0]) < 0.0 { -1.0 } else { 1.0 };
-        normal.map(|n| sign * n)
+    let faces = connect(&is_even, &is_plane);
+    let mut flats: BTreeMap<usize, Flat> = BTreeMap::new();
+    for (index, &first) in faces.iter().enumerate().filter(|(index, _)| is_even(*index)) {
+        let normal = found[index].normals[0];
+        let sign = if dot(normal, found[first].normals[0]) < 0.0 { -1.0 } else { 1.0 };
+        let flat = flats.entry(first).or_default();
+        flat.members.push((index, sign));
+        add(&mut flat.normal, normal.map(|n| sign * n));
+    }
+    for flat in flats.values_mut() {
+        let size = length(flat.normal);
+        flat.normal = flat.normal.map(|n| n / size);
+    }
+    // A fine mesh of a gently curved seat looks flat from facet to facet, so each is compared with the whole face.
+    let is_level = |flat: &Flat| {
+        let of_member = |&(index, sign): &(usize, f64)| found[index].normals[0].map(|n: f64| sign * n);
+        flat.members.iter().all(|member| is_plane(of_member(member), flat.normal))
     };
-    let mut means = vec![[0.0; 3]; facets.len()];
-    for (index, &first) in levels.iter().enumerate() {
-        add(&mut means[first], aligned(found[index].0[0], first));
+    let (flats, bent): (Vec<_>, Vec<_>) = flats.into_values().partition(is_level);
+    let single =
+        |(index, _): (usize, f64)| Flat { members: vec![(index, 1.0)], normal: found[index].normals[0] };
+    let flats = flats.into_iter().chain(bent.into_iter().flat_map(|flat| flat.members).map(single));
+
+    let patches = connect(&|_| true, &|a, b| dot(a, b) >= SMOOTH);
+    let mut sizes = vec![(0, false); facets.len()];
+    for (index, &patch) in patches.iter().enumerate() {
+        sizes[patch].0 += 1;
+        sizes[patch].1 |= found[index].is_surrounded.contains(&true);
     }
-    for mean in means.iter_mut().filter(|mean| length(**mean) > 0.0) {
-        let size = length(*mean);
-        *mean = mean.map(|n| n / size);
-    }
-    let mut is_flat: Vec<_> = (0..facets.len()).map(is_level).collect();
-    for (index, &first) in levels.iter().enumerate() {
-        if !is_plane(aligned(found[index].0[0], first), means[first]) {
-            is_flat[first] = false;
+    let curve = |index: usize, doubts| {
+        let (count, is_surrounded) = sizes[patches[index]];
+        let (patch, is_large) = (patches[index], is_surrounded && count >= MANY);
+        Shape::Curved(Curve { patch, is_large, kinks: found[index].kinks, doubts })
+    };
+
+    // Facets that are curved themselves. Without neighbours around a corner, the angle between the corners tells how far the normal may be wrong: for
+    // half an arc of the angle a, a parabola has an error of about a³ / 4 at its ends. This takes twice as much, for irregular facets.
+    let bent = |index: usize| {
+        let Found { normals, kinks, is_surrounded } = &found[index];
+        let area = area(mesh, &facets[index]);
+        let centre = [0, 1, 2].map(|k| normals.iter().map(|n| n[k]).sum::<f64>() / 3.0);
+        let at_border = |i: usize| {
+            let bend = difference(normals[i], centre);
+            bend.map(|b| 0.5 * dot(bend, bend) * b)
+        };
+        let border = (0..3).filter(|&i| !is_surrounded[i]).map(|i| (i, at_border(i), area));
+        curve(index, (0..3).map(|i| (i, kinks[i], area)).chain(border).collect())
+    };
+    let mut shapes: Vec<Option<Shape>> =
+        (0..facets.len()).map(|index| (!is_even(index)).then(|| bent(index))).collect();
+    for Flat { members, normal } in flats {
+        let kinks_of = |&(index, _): &(usize, f64)| {
+            found[index].kinks.into_iter().enumerate().map(move |(i, kink)| (index, i, kink))
+        };
+        let largest = members.iter().flat_map(kinks_of).map(|(.., kink)| length(kink)).fold(0.0, f64::max);
+        let is_alone = sizes[patches[members[0].0]].0 == members.len();
+        if is_alone && largest < PLANE {
+            members.iter().for_each(|&(index, _)| shapes[index] = Some(Shape::Flat(normal)));
+            continue;
+        }
+        // The face may be a chord of a round seat, however many facets it has. The kinks at its border count for all of it.
+        let is_at_border = |(.., kink): &(usize, usize, [f64; 3])| length(*kink) > 0.01 * largest;
+        let kinks: Vec<_> = members.iter().flat_map(kinks_of).filter(is_at_border).collect();
+        let whole: f64 = members.iter().map(|&(index, _)| area(mesh, &facets[index])).sum();
+        let share = 3.0 * whole / kinks.len() as f64;
+        let is_in_one_row = !members.iter().any(|&(index, _)| found[index].is_surrounded.contains(&true));
+        let mut doubts = BTreeMap::<usize, Vec<_>>::new();
+        for &(index, i, kink) in &kinks {
+            let of_facet = doubts.entry(index).or_default();
+            of_facet.push((i, kink, share));
+            // A single row of facets does not show how the surface bends across it. This takes the same curvature as along it.
+            if is_in_one_row {
+                let size = length(kink);
+                let along = kink.map(|k| k / size);
+                let across = cross(normal, along);
+                let width = |direction: [f64; 3]| {
+                    let corners =
+                        members.iter().flat_map(|&(index, _)| corner_positions(mesh, facets[index].face));
+                    let at = corners.map(|x| dot(x, direction));
+                    let (low, high) =
+                        at.fold((f64::MAX, f64::MIN), |(low, high), at| (low.min(at), high.max(at)));
+                    high - low
+                };
+                let size = (size * width(across) / width(along)).min(STEEPEST);
+                of_facet.push((i, across.map(|a| size * a), share));
+            }
+        }
+        for (index, _) in members {
+            shapes[index] = Some(curve(index, doubts.remove(&index).unwrap_or_default()));
         }
     }
-    let is_flat: Vec<_> = (0..facets.len()).map(|index| is_level(index) && is_flat[levels[index]]).collect();
-    let patches = connect(&|index| !is_flat[index]);
-    let shape = |index: usize| {
-        if is_flat[index] {
-            Shape::Flat(means[levels[index]])
-        } else {
-            Shape::Curved { patch: patches[index], kinks: found[index].1 }
-        }
-    };
-    (0..facets.len()).map(shape).collect()
+    shapes
+        .into_iter()
+        .zip(&found)
+        .map(|(shape, found)| shape.unwrap_or(Shape::Flat(found.normals[0])))
+        .collect()
+}
+
+/// Facets in one plane that are connected.
+#[derive(Default)]
+struct Flat {
+    /// Indices, and the signs that turn the normals of all to the same side.
+    members: Vec<(usize, f64)>,
+    normal: [f64; 3],
 }
 
 /// The directions in which a curved facet holds motions, and those in which this is in doubt, weighted such that it holds a motion if the
 /// sum of squares of its displacements along the former is larger than along the latter.
-pub(super) fn directions(mesh: &Mesh, facet: &Facet, kinks: &Kinks) -> (Vec<Direction>, Vec<Direction>) {
+pub(super) fn directions(mesh: &Mesh, facet: &Facet, curve: &Curve) -> (Vec<Direction>, Vec<Direction>) {
     let mut holds = Vec::new();
     let face = facet.face;
     let Ok(()) = integrate::over_facets(mesh, std::slice::from_ref(facet), |point, area| {
         let mut along = area.map(|a| a / point.measure);
-        for (corner, kink) in TET4_FACES[face.local].into_iter().zip(kinks) {
+        for (corner, kink) in TET4_FACES[face.local].into_iter().zip(curve.kinks) {
             add(&mut along, kink.map(|k| point.barycentric[corner] * k));
         }
         holds.push(Direction { at: point.position, along, weight: point.measure });
-        Ok::<_, std::convert::Infallible>(())
+        Ok::<_, Infallible>(())
     });
-    let area: f64 = holds.iter().map(|hold| hold.weight).sum();
-    let nodes = mesh.elements().nodes(face.element);
-    let doubt = |(corner, &along): (usize, &[f64; 3])| {
-        let at = mesh.nodes()[nodes[corner]];
-        Direction { at, along, weight: least_hold(mesh) * area }
+    let corners = corner_positions(mesh, face);
+    let doubt = |&(corner, along, area): &(usize, [f64; 3], f64)| Direction {
+        at: corners[corner],
+        along,
+        weight: least_hold(mesh) * area,
     };
-    let doubts = TET4_FACES[face.local].into_iter().zip(kinks).map(doubt).collect();
-    (holds, doubts)
+    (holds, curve.doubts.iter().map(doubt).collect())
+}
+
+fn difference(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|k| a[k] - b[k])
+}
+
+/// Area of a facet in m².
+fn area(mesh: &Mesh, facet: &Facet) -> f64 {
+    let mut sum = 0.0;
+    let Ok(()) = integrate::over_facets(mesh, std::slice::from_ref(facet), |point, _| {
+        sum += point.measure;
+        Ok::<_, Infallible>(())
+    });
+    sum
+}
+
+/// Positions of the corners of an element face in m.
+fn corner_positions(mesh: &Mesh, face: Face) -> [[f64; 3]; 3] {
+    let nodes = mesh.elements().nodes(face.element);
+    TET4_FACES[face.local].map(|corner| mesh.nodes()[nodes[corner]])
 }
 
 /// Outward unit normals of an element face at its corners.
@@ -209,8 +333,7 @@ fn corner_normals(mesh: &Mesh, face: Face) -> [[f64; 3]; 3] {
 
 /// Angles of the triangle between the corners of an element face.
 fn corner_angles(mesh: &Mesh, face: Face) -> [f64; 3] {
-    let nodes = mesh.elements().nodes(face.element);
-    let x = TET4_FACES[face.local].map(|corner| mesh.nodes()[nodes[corner]]);
+    let x = corner_positions(mesh, face);
     std::array::from_fn(|i| {
         let [a, b] = [1, 2].map(|j| std::array::from_fn(|k| x[(i + j) % 3][k] - x[i][k]));
         (dot(a, b) / (length(a) * length(b))).clamp(-1.0, 1.0).acos()

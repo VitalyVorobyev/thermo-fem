@@ -411,7 +411,7 @@ pub enum ElasticError {
     },
     /// Joints without tangential stiffness have curved faces, and the mesh does not show that these hold a part. A shaft or a ball is free to turn in a round seat, but the facets
     /// of the mesh resist a little.
-    #[error("without tangential stiffness, the curved faces of `{}` do not clearly hold the part of `{}` with its centre at ({:.6}, {:.6}, {:.6}) m: {}. Give a joint tangential stiffness or the part a support; for a seat that does hold it, use smaller or quadratic elements", joints.join("`, `"), regions.join("`, `"), centre[0], centre[1], centre[2], list(motions))]
+    #[error("without tangential stiffness, the curved faces of `{}` do not clearly hold the part of `{}` with its centre at ({:.6}, {:.6}, {:.6}) m: {}. Give a joint tangential stiffness or the part a support; for a seat that does hold it, use smaller elements with their nodes on the real surface", joints.join("`, `"), regions.join("`, `"), centre[0], centre[1], centre[2], list(motions))]
     CurvedSeat {
         /// Names of the joints at the part, or of all that hold it together with others.
         joints: Vec<String>,

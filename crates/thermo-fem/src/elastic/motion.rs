@@ -202,6 +202,8 @@ struct Coupling {
 #[derive(Default)]
 struct CurvedSeat {
     joints: BTreeSet<String>,
+    /// Whether it is judged on its own.
+    is_large: bool,
     /// Area in m².
     area: f64,
     /// For each pair of parts that meet there, the smaller number first, the sums of `row rowᵀ` with their twelve unknowns.
@@ -335,7 +337,7 @@ pub(super) fn check_supports(
     }
     // Curved seats are judged last, by the motions that everything else leaves.
     let mut seats: BTreeMap<usize, CurvedSeat> = BTreeMap::new();
-    for CurvedFacet { joint, facet, patch, kinks } in joints.curved() {
+    for CurvedFacet { joint, facet, curve } in joints.curved() {
         let Some(opposite) = facet.opposite else { continue };
         let mut pair = [facet.face, opposite].map(|face| part_of[face.element]);
         pair.sort_unstable();
@@ -345,11 +347,12 @@ pub(super) fn check_supports(
         if let [true, true] = pair.map(|part| is_loose(&part)) {
             groups.join(pair[0], pair[1]);
         }
-        let seat = seats.entry(patch).or_default();
+        let seat = seats.entry(curve.patch).or_default();
+        seat.is_large = curve.is_large;
         if !seat.joints.contains(joint) {
             seat.joints.insert(joint.to_owned());
         }
-        let (holds, doubts) = seat::directions(mesh, facet, kinks);
+        let (holds, doubts) = seat::directions(mesh, facet, curve);
         seat.area += holds.iter().map(|hold| hold.weight).sum::<f64>();
         let sums = seat.pairs.entry(pair).or_insert([[[0.0; 12]; 12]; 2]);
         for (directions, sum) in [holds, doubts].into_iter().zip(sums) {
@@ -406,10 +409,14 @@ pub(super) fn check_supports(
         let mut free = Mat::from_fn(n, free.len(), |i, j| vectors[(i, free[j])]);
         let mut is_doubtful = false;
         if !seats.is_empty() {
-            let judge = |seat: &&CurvedSeat| {
+            let (large, small): (Vec<_>, Vec<_>) = seats.iter().copied().partition(|seat| seat.is_large);
+            let units = large.into_iter().map(|seat| vec![seat]).chain((!small.is_empty()).then_some(small));
+            // Small ones are judged together.
+            let judge = |unit: Vec<&CurvedSeat>| {
+                let area: f64 = unit.iter().map(|seat| seat.area).sum();
                 let m = free.ncols();
                 let mut sums = [Mat::zeros(m, m), Mat::zeros(m, m)];
-                for (pair, of_pair) in &seat.pairs {
+                for (pair, of_pair) in unit.iter().flat_map(|seat| &seat.pairs) {
                     if !pair.iter().any(|part| members.binary_search(part).is_ok()) {
                         continue;
                     }
@@ -418,7 +425,7 @@ pub(super) fn check_supports(
                         if is_loose(&part) { free[(start(part) + i % 6, j)] } else { 0.0 }
                     });
                     for (sum, of_pair) in sums.iter_mut().zip(of_pair) {
-                        let of_pair = Mat::from_fn(12, 12, |i, j| of_pair[i][j] / seat.area);
+                        let of_pair = Mat::from_fn(12, 12, |i, j| of_pair[i][j] / area);
                         *sum += motions.transpose() * of_pair * &motions;
                     }
                 }
@@ -426,7 +433,19 @@ pub(super) fn check_supports(
                 Judgement { holds, doubts }
             };
             let left;
-            (left, is_doubtful) = not_held(seats.iter().map(judge))?;
+            let mut judged: Vec<Judgement> = Vec::new();
+            for unit in units {
+                let next = judge(unit);
+                // With many motions, one sum for all seats saves much time and memory.
+                match judged.first_mut() {
+                    Some(all) if free.ncols() > MOST_WEIGHED => {
+                        all.holds += next.holds;
+                        all.doubts += next.doubts;
+                    }
+                    _ => judged.push(next),
+                }
+            }
+            (left, is_doubtful) = not_held(&judged)?;
             free = &free * &left;
         }
         let of_part = |part: usize| -> Vec<[f64; 6]> {
@@ -471,12 +490,12 @@ pub(super) fn check_supports(
 /// The doubt of a seat is at least its hold for every motion that it leaves free. So is the sum over all seats for a motion that all of them leave free, with any positive factor for each.
 /// Motions are held if there are factors with which the sum of the holds is larger for all of them. This looks for such factors: it raises those of
 /// the seats that hold a motion in question, because others without a bearing on it may cause the doubt.
-fn not_held(seats: impl Iterator<Item = Judgement>) -> Result<(Mat<f64>, bool), ElasticError> {
-    let seats: Vec<_> = seats.collect();
+fn not_held(seats: &[Judgement]) -> Result<(Mat<f64>, bool), ElasticError> {
     let m = seats.first().map_or(0, |seat| seat.holds.nrows());
     let mut factors = vec![1.0; seats.len()];
     let mut best: Option<(Vec<Vec<f64>>, bool)> = None;
-    for _ in 0..if m <= MOST_WEIGHED { MOST_ROUNDS } else { 1 } {
+    // There is nothing to weigh with a single seat.
+    for _ in 0..if seats.len() > 1 { MOST_ROUNDS } else { 1 } {
         let sum_of = |select: fn(&Judgement) -> &Mat<f64>| {
             let mut sum = Mat::<f64>::zeros(m, m);
             for (seat, &factor) in seats.iter().zip(&factors) {
@@ -509,7 +528,9 @@ fn not_held(seats: impl Iterator<Item = Judgement>) -> Result<(Mat<f64>, bool), 
             let seats = seats.iter().enumerate();
             seats.filter(|(_, seat)| square(&seat.holds) > square(&seat.doubts)).map(|(k, _)| k).collect()
         };
-        let raised = doubtful.iter().map(holds_it).find(|holding| !holding.is_empty());
+        let raised = (seats.len() > 1)
+            .then(|| doubtful.iter().map(holds_it).find(|holding| !holding.is_empty()))
+            .flatten();
         let is_doubtful = !doubtful.is_empty();
         let definite = definite.iter().map(|&j| (0..m).map(|i| vectors[(i, j)]).collect());
         let left: Vec<Vec<f64>> = definite.chain(doubtful).collect();

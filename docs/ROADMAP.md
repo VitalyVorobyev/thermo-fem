@@ -215,5 +215,7 @@ The facets of a mesh seem to hold a shaft in its bearings or a ball in its socke
 
 - [x] Shaft in one or two bearings with 12 to 48 elements around it, regular and irregular, linear and quadratic: turn and slide are reported, and only the turn with a stop at the end. Ball in a socket: three rotations through its centre.
 - [x] Long pin in a blind hole: only the turn. Cone: only the turn, from 48 linear or 12 quadratic elements around it.
-- [x] A shaft on pads that are one element wide is reported as free to turn.
-- [x] Flat seats hold as before: three faces at right angles, and grooves with flanks from 5 to 45 degrees.
+- [x] Seats of which the mesh shows little: pads that are one element wide, divided chords, a ball in a ring of one row, a lens on a sphere of 1000 times its size.
+- [x] Random irregular shafts and balls on random pads: no free motion is accepted. Measured: none in 28 894 cases, of which 1454 run with the tests.
+- [x] Flat seats hold as before, if they meet at 55 degrees or more: three faces at right angles, a hexagonal key, grooves with flanks of 30 and 45 degrees.
+- [x] A chain of 100 parts on curved seats is checked in less than a second.

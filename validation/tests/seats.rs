@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
 use thermo_fem::elastic::*;
 use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::material::Elasticity;
@@ -303,20 +304,22 @@ fn flat_seats_hold() {
                 Err(error) => panic!("{degree:?}, {name}: {error}"),
             }
         }
-        // A groove whose flanks rise by this angle leaves the slide along it.
-        for flank in [5.0_f64, 15.0, 30.0, 45.0] {
+        // A groove whose flanks rise by this angle leaves the slide along it. If it is shallow, it looks like two chords of a round seat.
+        for (flank, is_clear) in [(5.0_f64, false), (15.0, false), (30.0, true), (45.0, true)] {
             let across: Vec<_> = (-4..=4).map(|i| f64::from(i) / 4.0).collect();
             let data = grid(degree, [&across, &[0.0, 0.25, 0.5, 0.75, 1.0], &[-1.0, 0.0, 1.0]]);
             let data = divide(data, ["upper", "lower"], "seat", |x| x[2] < 0.0);
             let slope = flank.to_radians().tan();
             let data = moved(data, |[x, y, z]| placed([x, y, z + slope * x.abs()]));
             let mesh = split(&data, &["seat"]);
-            let found = check(&mesh, &model(&mesh, [("z0", Support::fixed())], &["seat"]));
-            let Err(ElasticError::Free { motions, .. }) = found else {
-                panic!("{degree:?}, {flank} degrees: {found:?}")
-            };
-            assert_eq!(motions.len(), 1, "{degree:?}, {flank} degrees: {motions:?}");
-            assert!(matches!(motions[0], RigidMotion::Translation { .. }), "{motions:?}");
+            match check(&mesh, &model(&mesh, [("z0", Support::fixed())], &["seat"])) {
+                Err(ElasticError::Free { motions, .. }) => {
+                    assert!(is_clear, "{degree:?}, {flank} degrees: {motions:?}");
+                    assert!(matches!(motions[..], [RigidMotion::Translation { .. }]), "{motions:?}");
+                }
+                Err(ElasticError::CurvedSeat { .. }) => assert!(!is_clear, "{degree:?}, {flank} degrees"),
+                other => panic!("{degree:?}, {flank} degrees: {other:?}"),
+            }
         }
     }
 }
@@ -478,4 +481,193 @@ fn a_further_seat_does_not_loosen_a_part() {
     let mesh = split(&moved(data, oval), &["oval", "round"]);
     let supports = [("outside", Support::fixed()), ("end", along(&[placed_axis()]))];
     check(&mesh, &model(&mesh, supports, &["oval", "round"])).expect("held by the oval end");
+}
+
+/// Numbers between 0 and 1 that are the same in every run (xorshift).
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    fn between(&mut self, low: f64, high: f64) -> f64 {
+        low + (high - low) * self.next()
+    }
+
+    fn up_to(&mut self, count: usize) -> usize {
+        (count as f64 * self.next()) as usize
+    }
+}
+
+/// An irregular shaft or ball on pads anywhere around it, with the number of its free motions. Nothing if the pads have no faces, or if they and the lands of the shaft are flat.
+fn random_seat(random: &mut Random, shape: Shape, is_ball: bool) -> Option<(MeshData, usize)> {
+    let (sectors, rows) = (10 + random.up_to(30), 1 + random.up_to(5));
+    let width = std::f64::consts::TAU / sectors as f64;
+    let low = if is_ball { random.between(-0.8, 0.2) } else { 0.0 };
+    let most = if is_ball { 0.85 - low } else { f64::MAX };
+    let height = (width * random.between(0.5, 2.0) * rows as f64).min(most) / rows as f64;
+    let heights: Vec<_> = (0..=rows).map(|i| low + height * i as f64).collect();
+
+    // Every pad covers some sectors and rows completely.
+    let pads: Vec<[usize; 4]> = (0..=random.up_to(3))
+        .map(|_| {
+            let wide = 1 + random.up_to(sectors / 2);
+            [random.up_to(sectors), wide, random.up_to(rows), 1 + random.up_to(rows)]
+        })
+        .collect();
+    let (is_closed, has_lands) = (random.next() < 0.25, random.next() < 0.4);
+    if !is_closed && has_lands && shape != Shape::Round && pads.iter().any(|pad| pad[1] == 1) {
+        return None;
+    }
+    let sector = |x: Vector| (x[1].atan2(x[0]).rem_euclid(std::f64::consts::TAU) / width) as usize;
+    let is_on_pad = |x: Vector| {
+        let row = ((x[2] - low) / height) as usize;
+        pads.iter().any(|&[first, wide, lowest, high]| {
+            (sector(x) + sectors - first) % sectors < wide && (lowest..lowest + high).contains(&row)
+        })
+    };
+    // The rings of elements are polygons: distance of a point from the axis along the middle of its sector.
+    let stretch = (width / width.sin()).sqrt() * (0.5 * width).cos();
+    let radius = |x: Vector| x[0].hypot(x[1]);
+    let ring = |x: Vector| radius(x) * (x[1].atan2(x[0]).rem_euclid(width) - 0.5 * width).cos() / stretch;
+    let data = round(shape, &[0.5, 1.0, 2.0], &heights, sectors);
+    let innermost = if has_lands { 0.5 } else { 1.0 };
+    let is_removed = |x: Vector| !is_closed && ring(x) > innermost && !is_on_pad(x);
+    let mut data =
+        divide(validation::ties::without(&data, is_removed), ["peg", "hole"], "seat", |x| ring(x) > 1.0);
+    add_outer_faces(&mut data, "rim", |x| radius(x) > 1.7);
+    data.surfaces.retain(|(name, _)| name == "seat" || name == "rim");
+
+    // Corners move within the surface, and middle nodes follow.
+    let amount = random.between(0.0, 0.45);
+    let corners: std::collections::BTreeSet<usize> = match &data.elements {
+        Elements::Tet4(all) => all.iter().flatten().copied().collect(),
+        Elements::Tet10(all) => all.iter().flat_map(|nodes| &nodes[..4]).copied().collect(),
+    };
+    let places = data.nodes.clone();
+    let on_ball = |[x, y, z]: Vector| {
+        let factor = if is_ball { (1.0 - z * z).sqrt() } else { 1.0 };
+        [factor * x, factor * y, z]
+    };
+    let mut cylinder = places.clone();
+    for &node in &corners {
+        let [x, y, z] = places[node];
+        let angle = y.atan2(x) + amount * width * random.between(-0.5, 0.5);
+        let is_inside = heights[1..rows].iter().any(|height| (z - height).abs() < 1e-9);
+        let rise = if is_inside { amount * height * random.between(-0.5, 0.5) } else { 0.0 };
+        cylinder[node] = [x.hypot(y) * angle.cos(), x.hypot(y) * angle.sin(), z + rise];
+        data.nodes[node] = on_ball(cylinder[node]);
+    }
+    if let Elements::Tet10(all) = &data.elements {
+        for nodes in all {
+            for (edge, ends) in EDGES.into_iter().enumerate() {
+                let [a, b] = ends.map(|corner| nodes[corner]);
+                let between =
+                    |of: &[Vector]| -> Vector { std::array::from_fn(|i| f64::midpoint(of[a][i], of[b][i])) };
+                data.nodes[nodes[4 + edge]] = if shape == Shape::Round {
+                    let [x, y, z] = between(&cylinder);
+                    let same =
+                        (radius(places[a]) - radius(places[b])).abs() < 1e-9 && radius(places[a]) > 0.0;
+                    let factor = if same { radius(places[a]) / x.hypot(y) } else { 1.0 };
+                    on_ball([factor * x, factor * y, z])
+                } else {
+                    between(&data.nodes)
+                };
+            }
+        }
+    }
+    let has_seat = data.surfaces.iter().any(|(name, _)| name == "seat");
+    has_seat.then_some((moved(data, placed), if is_ball { 3 } else { 2 }))
+}
+
+/// Whatever the mesh and the pads look like, a shaft turns and slides, and a ball turns about three axes. A few further motions may be in doubt.
+#[test]
+fn random_seats_hold_nothing_that_is_free() {
+    let further = |case: u64| -> Option<bool> {
+        let mut random = Random((case + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        random.next();
+        let (shape, is_ball) = (SHAPES[(case % 3) as usize], case / 3 % 2 == 1);
+        let (data, free) = random_seat(&mut random, shape, is_ball)?;
+        // Strongly moved corners can turn an element inside out.
+        let mesh = Mesh::new(data).ok()?.split(&["seat"]).expect("can be split");
+        let result = check(&mesh, &model(&mesh, [("rim", Support::fixed())], &["seat"]));
+        let Err(ElasticError::CurvedSeat { motions, .. } | ElasticError::Free { motions, .. }) = result
+        else {
+            panic!("case {case}, {shape:?}, ball: {is_ball}: {result:?}")
+        };
+        assert!(motions.len() >= free, "case {case}, {shape:?}, ball: {is_ball}: {motions:?}");
+        Some(motions.len() > free)
+    };
+    let found: Vec<_> = (0..1500).into_par_iter().filter_map(further).collect();
+    assert!(found.len() > 1200, "only {} seats", found.len());
+    let in_doubt = found.iter().filter(|&&is_further| is_further).count();
+    assert!(in_doubt < found.len() / 3, "{in_doubt} of {} with further motions", found.len());
+}
+
+/// Elements of a round shaft that are divided without moving the new nodes to the circle form flat faces, which are still chords.
+#[test]
+fn a_shaft_turns_if_its_chords_are_divided() {
+    for shape in [Shape::Linear, Shape::Straight] {
+        for (sectors, pieces) in [(12, 2), (12, 4), (24, 3)] {
+            let heights: Vec<_> = (0..=3 * pieces).map(|i| i as f64 / pieces as f64).collect();
+            let mut data = shaft(shape, sectors * pieces, &heights, 0.0);
+            let width = std::f64::consts::TAU / sectors as f64;
+            let on_chord = |[x, y, z]: Vector| {
+                let (radius, angle) = (x.hypot(y), y.atan2(x).rem_euclid(std::f64::consts::TAU));
+                if radius == 0.0 {
+                    return [x, y, z];
+                }
+                let first = ((angle + 1e-9) / width).floor();
+                let share = (angle - first * width) / width;
+                let ends = [first, first + 1.0].map(|i| (i * width).sin_cos());
+                let [(s, c), (t, d)] = ends;
+                [radius * (c + share * (d - c)), radius * (s + share * (t - s)), z]
+            };
+            let corners: std::collections::BTreeSet<usize> = match &data.elements {
+                Elements::Tet4(all) => all.iter().flatten().copied().collect(),
+                Elements::Tet10(all) => all.iter().flat_map(|nodes| &nodes[..4]).copied().collect(),
+            };
+            corners.into_iter().for_each(|node| data.nodes[node] = on_chord(data.nodes[node]));
+            if let Elements::Tet10(all) = &data.elements {
+                for (nodes, (edge, ends)) in
+                    all.iter().flat_map(|nodes| EDGES.into_iter().enumerate().map(move |edge| (nodes, edge)))
+                {
+                    let [a, b] = ends.map(|corner| data.nodes[nodes[corner]]);
+                    data.nodes[nodes[4 + edge]] = std::array::from_fn(|i| f64::midpoint(a[i], b[i]));
+                }
+            }
+            let mesh = split(&moved(data, placed), &["seat"]);
+            let supports = [("rim", Support::fixed()), ("end", along(&[placed_axis()]))];
+            let case = format!("{shape:?}, {sectors} chords in {pieces} pieces");
+            let found = motions(check(&mesh, &model(&mesh, supports, &["seat"])), "peg", &case);
+            assert_eq!(found.len(), 1, "{case}: {found:?}");
+        }
+    }
+}
+
+/// A ring with a single row of elements around a ball looks like a cone.
+#[test]
+fn a_ball_turns_in_a_narrow_ring() {
+    for (sectors, low, high) in
+        [(12, 0.2, 0.5), (24, 0.2, 0.5), (24, 0.6, 0.8), (48, 0.2, 0.4), (48, 0.0, 0.3)]
+    {
+        for (shape, rows) in SHAPES.into_iter().flat_map(|shape| [(shape, 1), (shape, 2)]) {
+            let heights: Vec<_> =
+                (0..=rows).map(|i| low + (high - low) * f64::from(i) / f64::from(rows)).collect();
+            let data = shaft(shape, sectors, &heights, 0.0);
+            let on_ball = |[x, y, z]: Vector| {
+                let factor = (1.0 - z * z).sqrt();
+                placed([factor * x, factor * y, z])
+            };
+            let mesh = split(&moved(data, on_ball), &["seat"]);
+            let case = format!("{shape:?}, {sectors} sectors, {rows} rows from {low} to {high}");
+            let result = check(&mesh, &model(&mesh, [("rim", Support::fixed())], &["seat"]));
+            let Err(ElasticError::CurvedSeat { motions, .. }) = result else { panic!("{case}: accepted") };
+            assert!(motions.len() >= 3, "{case}: {motions:?}");
+        }
+    }
 }

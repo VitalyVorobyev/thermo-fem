@@ -55,17 +55,23 @@ much stiffer than the joint, the seat resists turning as if $k_t$ were the follo
 | 24 | 6·10⁻³ | 3·10⁻⁸ |
 | 48 | 1·10⁻³ | 5·10⁻¹⁰ |
 
-So the library reports such motions as an error that names the joints. It compares two quantities for the motions that everything else leaves free: supports, ties, flat seats and joints with tangential stiffness.
+So the library reports such motions as an error that names the joints. It looks at the motions that everything else leaves free: supports, ties, flat seats and joints with tangential stiffness. For each smooth curved face, it compares two quantities:
 
-- **The hold** is the mean of $(\tilde{\mathbf n} \cdot \mathbf d)^2$ over the curved facets, with the displacement $\mathbf d$ of one side against the other. The normal $\tilde{\mathbf n}$ comes closer to that of the real surface than the normal $\mathbf n$ of the facet: at each corner of a facet, it is the mean over the facets around it, and it is interpolated in between.
-- **The doubt** is the mean of $\sum_i \left( (\tilde{\mathbf n}_i - \mathbf n_i) \cdot \mathbf d \right)^2$ over the same facets, with their three corners $i$. It tells how much the mesh bends between its facets in the direction of the motion.
+- **The hold** is the mean of $(\tilde{\mathbf n} \cdot \mathbf d)^2$ over the face, with the displacement $\mathbf d$ of one side against the other. The normal $\tilde{\mathbf n}$ comes closer to that of the real surface than the normal $\mathbf n$ of the facet: at each corner, it is the mean over the facets around it, weighted with their angles there, and it is interpolated in between.
+- **The doubt** is the mean of $\sum_i \left( (\tilde{\mathbf n}_i - \mathbf n_i) \cdot \mathbf d \right)^2$ over the same face, with the corners $i$ of each facet. It tells how much the mesh bends between its facets in the direction of the motion. Facets in one plane count as one, so that dividing them does not make the seat seem flat. Where the mesh does not show a curvature, at the border of a face
+  and across a single row of facets, it is estimated from the curvature beside it.
 
-A motion counts as held if the hold is larger than the doubt with linear elements, and than twice the doubt with quadratic ones. This criterion is our own. We chose the factors with balls, shafts, cones and narrow pads in regular and irregular meshes with at least 8 elements around the axis: for free motions, the hold
-was at most 0.73 times the doubt with linear elements and 1.74 times with quadratic ones.
+A seat holds a motion if the hold is larger than 1.5 times the doubt with linear elements, and than 3 times with quadratic ones. With several seats, each difference may be multiplied by any positive factor before they are added, because a motion that is really free fails at every seat. The library looks for factors with which
+the sum is positive for all motions. It judges faces of fewer than 8 facets only together.
 
-**The check can refuse a seat that does hold its part**, if its mesh is too coarse to show it. In the tests, a cone with a half angle of 10 to 30 degrees was recognized with 48 linear elements around it, or with 12 quadratic ones whose middle nodes lie on the cone. Middle nodes on the chords make a quadratic mesh as angular as a linear one. Smaller elements help, and so does a small tangential stiffness, as real seats have friction.
+This criterion is our own, and its factors come from experiments. In about 29 000 random cases, irregular shafts and balls on up to four pads, with 10 to 40 elements around the axis, it accepted no motion that is free. In a fifth of them, it also had doubts about a motion that the seat does hold.
 
-**Where facets meet at more than 60 degrees, the check sees an edge between separate faces**, which hold a part like any other flat seats. At the border of a seat, this applies from 40 degrees to the faces beside it. A round seat therefore needs at least 9 elements around it: a shaft with 5 looks like a prism.
+**The check can refuse a seat that does hold its part**, if its mesh is too coarse to show it. In the tests, a cone with a half angle of 10 to 30 degrees was recognized with 48 linear elements around it, or with 12 quadratic ones whose middle nodes lie on the cone. Middle nodes on the chords make a quadratic mesh as angular as a linear one.
+Smaller elements help if their nodes lie on the real surface; dividing the elements of a coarse mesh does not. A small tangential stiffness helps too, as real seats have friction. An oval or conical section that continues smoothly into a long round one belongs to the same face and can be too small a part of it.
+
+**Two flat faces at less than 55 degrees to each other look like a coarse round seat**, such as the flanks of a shallow groove. The check then has doubts about the motion across them. At larger angles, it sees an edge between separate flat faces, which hold a part as described above. For faces beside a seat, this limit is 40 degrees. So a round seat needs at least 9 elements around it: a shaft with 6 is a hexagon.
+
+**It cannot recognize a round seat of which the mesh shows only separate flat faces:** linear elements on narrow pads that are a single element wide, if the shaft has no surface beside them either.
 
 ## Accuracy
 

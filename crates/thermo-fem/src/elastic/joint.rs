@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 
 use super::motion::Groups;
-use super::seat::{self, Kinks, Shape};
+use super::seat::{self, Curve, Shape};
 use super::support::HeldNode;
 use super::{ElasticError, ElasticModel, Formulation, add};
 use crate::assembly::SymmetricMatrix;
@@ -51,9 +51,7 @@ struct Joint {
 pub(super) struct CurvedFacet<'j> {
     pub joint: &'j str,
     pub facet: &'j Facet,
-    /// Number of the smooth surface that it belongs to, also across joints.
-    pub patch: usize,
-    pub kinks: &'j Kinks,
+    pub curve: &'j Curve,
 }
 
 /// Point of integration on a joint.
@@ -234,7 +232,7 @@ impl<'a> Joints<'a> {
                 let directions = match shape {
                     None => &HeldNode::fixed_axes()[..],
                     Some(Shape::Flat(normal)) => std::slice::from_ref(normal),
-                    Some(Shape::Curved { .. }) => continue,
+                    Some(Shape::Curved(_)) => continue,
                 };
                 self.at_points(facet, |JointPoint { jump, .. }| {
                     for direction in directions {
@@ -252,9 +250,7 @@ impl<'a> Joints<'a> {
     pub fn curved(&self) -> impl Iterator<Item = CurvedFacet<'_>> {
         self.all.iter().flat_map(|(joint, Joint { facets, shapes, .. })| {
             facets.iter().zip(shapes).filter_map(move |((facet, _), shape)| match shape {
-                Some(Shape::Curved { patch, kinks }) => {
-                    Some(CurvedFacet { joint, facet, patch: *patch, kinks })
-                }
+                Some(Shape::Curved(curve)) => Some(CurvedFacet { joint, facet, curve }),
                 _ => None,
             })
         })
