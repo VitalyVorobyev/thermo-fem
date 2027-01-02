@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use thermo_fem::elastic::{ElasticError, ElasticModel, Elastostatics};
 use thermo_fem::enclosure::Enclosure;
 use thermo_fem::linsolve::LinearSolver;
@@ -22,7 +22,8 @@ use crate::property::{ExpansionEntry, Property};
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Problem {
-    /// Mesh files of the parts, at least one. [`read_problem`] resolves them relative to the problem file.
+    /// Mesh files of the parts. [`read_problem`] resolves them relative to the problem file. Empty if a [description](Self::from_description) has none, whose mesh
+    /// comes from [`build_mesh`](Self::build_mesh).
     pub meshes: Vec<PathBuf>,
     /// Surfaces to tie whose triangles do not match.
     pub ties: Vec<TiedSurfaces>,
@@ -194,7 +195,8 @@ struct Version {
 pub(crate) struct File {
     #[serde(rename = "format")]
     _format: i64,
-    mesh: MeshFiles,
+    /// Required in files.
+    mesh: Option<MeshFiles>,
     #[serde(default)]
     unused: Vec<String>,
     #[serde(default)]
@@ -510,7 +512,14 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
         return Err(ProblemError::Format(version.format));
     }
     let file: File = toml::from_str(text).map_err(syntax)?;
+    if file.mesh.is_none() {
+        return Err(ProblemError::Syntax("missing field `mesh`".into()));
+    }
+    problem(file)
+}
 
+/// The problem that the entries describe.
+fn problem(file: File) -> Result<Problem, ProblemError> {
     let has_temperature = has_temperature(&file)?;
     let mut model = ConductionModel::default();
     for (name, region) in &file.regions {
@@ -635,9 +644,12 @@ pub fn parse_problem(text: &str) -> Result<Problem, ProblemError> {
     let transient = file.transient.as_ref().map(|entry| transient(entry, &file)).transpose()?;
 
     let meshes = match file.mesh {
-        MeshFiles::One(path) => vec![path],
-        MeshFiles::Parts(paths) if paths.is_empty() => return Err(invalid("mesh", "the list is empty")),
-        MeshFiles::Parts(paths) => paths,
+        None => Vec::new(),
+        Some(MeshFiles::One(path)) => vec![path],
+        Some(MeshFiles::Parts(paths)) if paths.is_empty() => {
+            return Err(invalid("mesh", "the list is empty"));
+        }
+        Some(MeshFiles::Parts(paths)) => paths,
     };
     let tie = |(name, TieEntry { dependent, independent, max_gap }): (String, TieEntry)| {
         let surfaces = TiedSurfaces::new(name, dependent, independent);
@@ -684,6 +696,37 @@ impl Kind {
 }
 
 impl Problem {
+    /// Reads a problem from data of another format or program, such as JSON, with the same entries as a [problem file](read_problem).
+    ///
+    /// Only `mesh` is optional here. Without it, [`build_mesh`](Self::build_mesh) takes a mesh from memory. Paths are kept as written.
+    ///
+    /// ```
+    /// # use thermo_fem_io::Problem;
+    /// let text = r#"{
+    ///     "format": 1,
+    ///     "materials": { "steel": { "conductivity": 15.0 } },
+    ///     "regions": { "plate": { "material": "steel" } },
+    ///     "cases": { "cooled": { "temperature": { "base": "20 °C" }, "flux": { "top": 100.0 } } }
+    /// }"#;
+    /// let problem = Problem::from_description(&mut serde_json::Deserializer::from_str(text))?;
+    /// assert!(problem.has_temperature());
+    /// # Ok::<(), thermo_fem_io::ProblemError>(())
+    /// ```
+    ///
+    /// # Errors
+    /// If the description is not valid. The message names the entry.
+    pub fn from_description<'de, D: Deserializer<'de>>(description: D) -> Result<Self, ProblemError> {
+        // Errors of this form name the entry, those of most others only a position in the text.
+        let entries =
+            toml::Table::deserialize(description).map_err(|error| ProblemError::Syntax(error.to_string()))?;
+        let syntax = |error: toml::de::Error| ProblemError::Syntax(error.to_string().trim_end().into());
+        let version: Version = entries.clone().try_into().map_err(syntax)?;
+        if version.format != 1 {
+            return Err(ProblemError::Format(version.format));
+        }
+        problem(entries.try_into().map_err(syntax)?)
+    }
+
     /// Whether heat conduction is part of the problem. If not, it is purely mechanical.
     pub fn has_temperature(&self) -> bool {
         !self.model.conductivities.is_empty()
@@ -710,8 +753,27 @@ impl Problem {
         let read = |path: &PathBuf| {
             read_msh_data(path).map_err(|source| ProblemError::MeshFile { path: path.clone(), source })
         };
+        if self.meshes.is_empty() {
+            return Err(invalid("mesh", "missing, so there is no file to read"));
+        }
         let parts = self.meshes.iter().map(read).collect::<Result<Vec<_>, _>>()?;
         let data = MeshData::join(parts).map_err(|error| self.locate(error, read))?;
+        self.connect(data, |error| self.locate(error, read))
+    }
+
+    /// Builds the mesh from data in memory instead of files: connects the parts by the [`ties`](Self::ties), and [prepares](Self::prepare_mesh) the mesh. [`MeshData::join`] puts several parts together.
+    ///
+    /// # Errors
+    /// If the data are not valid, the parts cannot be tied, or for the reasons of [`prepare_mesh`](Self::prepare_mesh).
+    pub fn build_mesh(&self, data: MeshData) -> Result<Mesh, ProblemError> {
+        self.connect(data, ProblemError::Mesh)
+    }
+
+    fn connect(
+        &self,
+        data: MeshData,
+        describe: impl FnOnce(MeshError) -> ProblemError,
+    ) -> Result<Mesh, ProblemError> {
         for tie in &self.ties {
             for (side, name) in [("dependent", &tie.dependent), ("independent", &tie.independent)] {
                 if !data.surfaces.iter().any(|(surface, _)| surface == name) {
@@ -722,7 +784,7 @@ impl Problem {
         }
         match Mesh::with_ties(data, &self.ties) {
             Ok(mesh) => self.prepare_mesh(mesh),
-            Err(error) => Err(self.locate(error, read)),
+            Err(error) => Err(describe(error)),
         }
     }
 

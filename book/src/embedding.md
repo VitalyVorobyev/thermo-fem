@@ -63,7 +63,8 @@ of them, steady and transient, with and without deformation:
 {{#include ../../crates/thermo-fem-io/examples/problem_file.rs:solve}}
 ```
 
-`read_mesh` reads all mesh files, finds names that do not match, [ties](ties.md) parts, and separates them at joints with a [conductance](heat-conduction.md), where the temperature jumps. For a mesh that does not come from a file, use `prepare_mesh`.
+`read_mesh` reads all mesh files, finds names that do not match, [ties](ties.md) parts, and separates them at joints with a [conductance](heat-conduction.md), where the temperature jumps. For mesh data in memory, `build_mesh` does the same, and `prepare_mesh` checks a mesh that is already built and separates its joints.
+`Problem::from_description` reads the same entries from other formats, such as JSON, in which `mesh` is optional.
 Without problem files, call `Mesh::split` for such joints. If the meshes of two parts do not match, read each with `read_msh_data`, put them together with `MeshData::join`, and tie their surfaces with `Mesh::with_ties`.
 
 In transient problems, the callback receives every accepted step, and the calculation keeps none of them. With an error, the callback can end the calculation, for example when a limit is reached or the user cancels.
