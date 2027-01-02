@@ -254,16 +254,36 @@ fn sides_slide_freely_without_tangential_stiffness() {
     }
 }
 
+/// The field of the first part in all parts.
+struct Whole<E>(E);
+
+impl<E: Bonded> Bonded for Whole<E> {
+    fn material(&self, _: usize) -> Material {
+        self.0.material(0)
+    }
+
+    fn displacement(&self, _: usize, x: Vector) -> Vector {
+        self.0.displacement(0, x)
+    }
+
+    fn stress(&self, _: usize, x: Vector) -> Tensor {
+        self.0.stress(0, x)
+    }
+}
+
 /// A body under uniform tension along z with a slit whose plane contains z and that ends inside the body. Both sides of the slit deform in the same way, so that the joint carries nothing, and the field of the
 /// whole body stays exact for any stiffness. Nodes at the end of the slit stay shared: if they opened, the supports at both ends would still hold everything, but the count of nodes would differ.
+///
+/// The sides are regions of their own, with the same material, because the force of a joint inside one region has no meaning.
 #[test]
 fn tension_along_a_slit_does_not_notice_it() {
     const SIZE: f64 = 0.04;
     let planes = [0.0, 0.25, 0.5, 0.75, 1.0].map(|v| SIZE * v);
     let half = planes[2];
-    let field = Column { planes: vec![0.0, SIZE], young: vec![70e9], across: 0.33 / 70e9, stress: 2e7 };
+    let field =
+        Whole(Column { planes: vec![0.0, SIZE], young: vec![70e9], across: 0.33 / 70e9, stress: 2e7 });
     for (degree, points) in [(Degree::Linear, 5), (Degree::Quadratic, 9)] {
-        let mut data = grid(degree, [&planes; 3]);
+        let mut data = divide(grid(degree, [&planes; 3]), ["left", "right"], "middle", |x| x[0] > half);
         add_faces(&mut data, "slit", |[x, y, _]| x == half && y <= half);
         let before = data.nodes.len();
         let mesh = split(data, &["slit"]);
@@ -272,14 +292,14 @@ fn tension_along_a_slit_does_not_notice_it() {
         for stiffness in [[1e9, 0.0], [1e12, 4e11], [7e15, 7e15]] {
             let setup = Setup { joints: vec![("slit", stiffness)], ..Default::default() };
             let Solved { found, .. } = solve_bonded(&mesh, &field, &setup, |surface| match surface {
-                "slit" => None,
+                "slit" | "middle" => None,
                 "z0" | "z1" => Some(Fixed),
                 _ => Some(Traction),
             });
             let case = format!("{degree:?}, {stiffness:?} N/m³");
             let (error, size) = largest_error(&mesh, &found.values, |part, x| field.displacement(part, x));
             assert!(error <= SOLVER_PRECISION * size, "{case}: {error:e} of {size:e} m");
-            let pull = field.stress * SIZE * SIZE;
+            let pull = field.0.stress * SIZE * SIZE;
             assert_force(found.forces.joints["slit"], [0.0; 3], pull, &case);
             assert_balanced(&found, pull, &case);
         }
