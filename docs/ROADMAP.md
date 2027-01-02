@@ -172,10 +172,10 @@ factorized matrix stays sparse and symmetric. Steady, transient, and response at
 Parts without supports: inertia balances the loads, and the displacement is relative to the mean motion of the mass. A mode of its own, never a silent
 reaction to missing supports.
 
-- [ ] Accelerated rod and disc spinning up: closed form within 1e-10, or with the expected order.
-- [ ] The choice of temporary conditions changes nothing beyond 1e-10.
-- [ ] Free heated part: same stress as with 3-2-1 supports.
-- [ ] Unsymmetric part: parity 1e-4 with CalculiX, which gets the inertia forces from a separate program.
+- [x] Accelerated rod and disc spinning up: closed form within 1e-10, or with the expected order. *Rod 1.1e-13, and 3.7e-11 at a Poisson's ratio of 0.4999; ring with orders 3.0 in u, 1.9 in stress and 4.0 in the acceleration*
+- [x] The choice of temporary conditions changes nothing beyond 1e-10. *2e-12 with other numbers, position and orientation*
+- [x] Free heated part: same stress as with 3-2-1 supports. *6e-13*
+- [x] Unsymmetric part: parity 1e-4 with CalculiX, which gets the inertia forces from a separate program. *5.4e-8*
 
 ## 13. Python package
 

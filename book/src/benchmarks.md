@@ -54,6 +54,14 @@ An exact plane elasticity solution exists, but only for parabolic shear traction
 this is a known source of confusion {{#cite augarde2008use}}. A fully clamped root is a different problem with singular corners. Convergence rates need
 the exact boundary data; a slender clamped beam can be compared with beam theory to about one percent.
 
+### Bodies without supports
+
+A bar of length $L$ that a traction $P$ pulls at $x = 0$ accelerates with $P / (\rho L)$. [Inertia](thermo-elasticity.md#inertia-relief) balances the traction, and the stress falls linearly, $\sigma_{xx} = P\,(1 - x/L)$. With the mean motion of the mass taken out, the displacement along the axis of a bar with $\nu = 0$ is
+
+$$ u_x = \frac{P}{E} \left( x - \frac{x^2}{2L} - \frac{L}{3} \right) . $$
+
+Quadratic elements contain this solution and give it to 10⁻¹³, and to 4·10⁻¹¹ with $\nu$ = 0.4999 and elements for nearly incompressible materials. A ring that is driven by shear traction at its inner or outer edge has curved elements. Displacement converges with order 3.0, stress with 1.9 and the angular acceleration with 4.0.
+
 ### View factors
 
 [View factors](surface-radiation.md) between surfaces, on meshes of both element types. Plates have between 2 and 32 triangles per side, and circles are polygons with 24 sides. The closed forms are entries of a catalogue {{#cite howell2010catalog}}. The values marked with * come from a separate
@@ -223,6 +231,11 @@ a volume force and a displaced support. The table compares with CalculiX on the 
 | Handling | 7.6·10⁻⁶ of 12 K | 5.9·10⁻⁸ of 105 µm |
 
 The difference in temperature comes from the integration of films in CalculiX, which uses three points per face.
+
+### Free bracket
+
+An aluminium bracket with a steel boss is pushed at two faces and a corner, and nothing holds it. CalculiX cannot balance loads by inertia, so a separate program calculates the acceleration and passes the forces of inertia to CalculiX as nodal loads.
+On a mesh of 2454 nodes (Tet10), the largest difference in displacement is 5.4·10⁻⁸ of 8.6 µm. The mass and the accelerations agree with their closed forms within 10⁻⁹.
 
 ## Mechanical NAFEMS cases
 

@@ -196,7 +196,35 @@ fn a_problem_without_supports_is_purely_thermal() {
     ] {
         let message = parse_problem(&text).expect_err(start).to_string();
         let rest = message.strip_prefix(start).unwrap_or_else(|| panic!("{start}: {message}"));
-        assert_eq!(rest, "only used for deformation, which needs the section `[supports]`");
+        assert_eq!(
+            rest,
+            "only used for deformation, which needs the section `[supports]` or `inertia_relief = true`"
+        );
+    }
+}
+
+#[test]
+fn inertia_relief_takes_the_place_of_supports() {
+    let free = COLD
+        .replace("supports = { base = \"fixed\" }", "inertia_relief = true")
+        .replace("poisson = 0.33", "poisson = 0.33, density = 2700.0");
+    let problem = read(&free);
+    assert!(problem.inertia_relief && problem.elastic.is_some_and(|model| model.supports.is_empty()));
+    assert!(!read(COLD).inertia_relief);
+    let off = COLD.replace("supports", "inertia_relief = false\nsupports");
+    assert!(read(&off).elastic.is_some_and(|model| !model.supports.is_empty()));
+
+    let with_supports = format!("inertia_relief = true\n{}", COLD.replace("0.33", "0.33, density = 2700.0"));
+    for (text, start) in [
+        (with_supports, "supports: not possible with `inertia_relief`"),
+        (free.replace(", density = 2700.0", ""), "materials.metal.density: missing"),
+        (
+            free.replace("pressure = { side = 1e5 }", "displacement = { base = [0.0, 0.0, 1e-6] }"),
+            "cases.pushed.displacement.base: ",
+        ),
+    ] {
+        let message = parse_problem(&text).expect_err(start).to_string();
+        assert!(message.starts_with(start), "{message}");
     }
 }
 

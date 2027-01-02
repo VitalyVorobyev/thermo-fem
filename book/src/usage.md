@@ -169,7 +169,7 @@ The values in this example only show the format. Do not use them as material dat
 
 ### Deformation
 
-With the section `[supports]`, the program also calculates how the body deforms by its temperature and by mechanical loads. In a transient problem, it does so at every output time. This shows only what is added:
+With the section `[supports]`, or with [`inertia_relief`](#bodies-without-supports), the program also calculates how the body deforms by its temperature and by mechanical loads. In a transient problem, it does so at every output time. This shows only what is added:
 
 ```toml
 stress_free = "20 °C"           # before the first section
@@ -179,7 +179,7 @@ conductivity = 167.0
 young = 70e9                    # Pa
 poisson = 0.33
 expansion = 23e-6               # 1/K
-density = 2700.0                # kg/m³, needed for gravity
+density = 2700.0                # kg/m³, needed for gravity and inertia
 
 [materials.board]
 conductivity = [20.0, 5.0, 0.4]
@@ -228,6 +228,19 @@ Mechanical loads do not depend on time. Axes of a region apply to all properties
 
 If no material has a conductivity, the problem has no temperature, and the deformation comes from mechanical loads alone.
 
+#### Bodies without supports
+
+A body in free flight has `inertia_relief = true` before the first section, and no section `[supports]`. The loads then accelerate it, and its [inertia](thermo-elasticity.md#inertia-relief) balances them. All regions need a `density`, and the parts must be joined, by common faces or ties, so that they cannot move against each other.
+
+```toml
+inertia_relief = true
+
+[cases.thrust]
+traction = { mount = [0.0, 0.0, 2e4] }      # Pa
+```
+
+The displacement is relative to the mean motion of the mass.
+
 #### Nearly incompressible materials
 
 Standard elements are [far too stiff](incompressibility.md) for rubber or silicone. Regions of such materials should use an element of their own. It needs a mesh of quadratic elements, as do all regions then:
@@ -263,7 +276,7 @@ For each tie, `ties` has the tied area in m² and the largest gap in m, `heat` h
 
 Heat is in W for a steady problem. For a transient one it is the heat in J since time 0, and `stored` is the part that remained in the body.
 
-Under `deformation`, `force` lists the force of every support and the resultant of every load, each as a vector. Their sum `imbalance` is zero up to rounding.
+Under `deformation`, `force` lists the force of every support and the resultant of every load, each as a vector. Their sum `imbalance` is zero up to rounding. Without supports, `force` has the `inertia` of every region, and `acceleration` lists the mass, its centre, and the linear (m/s²) and angular (rad/s²) acceleration.
 Under `stress`, each region has its largest equivalent stress `von_mises`, and the smallest and largest of all `principal` stresses, where positive values are tension. They are the extremes of the
 [stress recovered at the nodes](thermo-elasticity.md#stress-recovery). Where the exact stress is infinite, such as at re-entrant corners, at the rim of a bond and at point supports, the values depend on the mesh and grow with every refinement. Within about four elements from such an edge, recovered stress can also show peaks that do not exist. Use `element_stress` in the VTU file there, which is not extrapolated, and compare several meshes.
 

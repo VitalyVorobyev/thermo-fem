@@ -8,6 +8,8 @@ All three packages share one version. In 0.x releases, the interface and the fil
 
 - Surfaces can exchange radiation with each other, with reflection and shadows, in closed and open enclosures: `ConductionModel::enclosures`, and `[enclosures]` in problem files. The report describes what the surfaces of each enclosure see. The linear response includes it.
 - `enclosure::ViewFactors` calculates how much radiation goes from one surface to another, past everything between them.
+- `Elastostatics::unsupported` and `inertia_relief = true` in problem files calculate bodies without supports, whose inertia balances the loads. `Displacement::acceleration` and the report have their acceleration.
+- `Problem::elastostatics` prepares the deformation of a problem file.
 
 ## 0.2.0 (2027-01-01)
 

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Serialize;
-use thermo_fem::elastic::{Displacement, ForceBalance};
+use thermo_fem::elastic::{Acceleration, Displacement, ForceBalance};
 use thermo_fem::enclosure::ViewFactors;
 use thermo_fem::mesh::{Elements, Mesh, Tie};
 use thermo_fem::recover::{RegionStress, principal_stresses, von_mises};
@@ -103,6 +103,9 @@ struct DeformationReport {
     /// Largest length of a displacement in m.
     maximum: f64,
     force: ForceReport,
+    /// Only without supports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acceleration: Option<AccelerationReport>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     tie_difference: Differences,
     /// By region. Empty if the stress is not known.
@@ -120,6 +123,25 @@ struct StressReport {
     principal: Range,
 }
 
+/// Motion of the body as a whole by the loads, starting from rest.
+#[derive(Debug, Serialize)]
+struct AccelerationReport {
+    /// In kg.
+    mass: f64,
+    /// Centre of mass in m.
+    centre: [f64; 3],
+    /// Of the centre of mass in m/s².
+    linear: [f64; 3],
+    /// In rad/s².
+    angular: [f64; 3],
+}
+
+impl AccelerationReport {
+    fn new(&Acceleration { mass, centre, linear, angular, .. }: &Acceleration) -> Self {
+        Self { mass, centre, linear, angular }
+    }
+}
+
 /// Forces on the body in N.
 #[derive(Debug, Serialize)]
 struct ForceReport {
@@ -130,6 +152,9 @@ struct ForceReport {
     force: BTreeMap<String, [f64; 3]>,
     body_force: BTreeMap<String, [f64; 3]>,
     gravity: BTreeMap<String, [f64; 3]>,
+    /// Of every region. Only without supports.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    inertia: BTreeMap<String, [f64; 3]>,
     /// On the part with the dependent surface. The opposite force acts on the other one.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     ties: BTreeMap<String, [f64; 3]>,
@@ -239,6 +264,7 @@ impl DeformationReport {
         Self {
             maximum: lengths.fold(0.0, f64::max),
             force: ForceReport::new(&result.forces),
+            acceleration: result.acceleration.as_ref().map(AccelerationReport::new),
             tie_difference: of_displacement(mesh, &result.values),
             stress: regions.zip(stress.iter().map(StressReport::new)).collect(),
             backward_error: result.backward_error,
@@ -255,6 +281,7 @@ impl ForceReport {
             force: forces.forces.clone(),
             body_force: forces.body_forces.clone(),
             gravity: forces.gravity.clone(),
+            inertia: forces.inertia.clone(),
             ties: forces.ties.clone(),
             imbalance: forces.imbalance(),
         }

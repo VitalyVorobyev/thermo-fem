@@ -98,3 +98,7 @@ CalculiX facts that affect comparisons:
   a short `*STATIC` step, which takes the temperatures from there. `*UNCOUPLED TEMPERATURE-DISPLACEMENT` would add inertia. The first step must request output, with `FREQUENCY=0` if none is wanted, or the mesh is written as text.
 - In `cold_start_assembly`, temperatures agree to 4.1e-5 and displacements to 3.0e-5, and to 2.2e-5 and 1.0e-5 with a tenth of the tolerance per step. An orthotropic elasticity must be interpolated by the components of its matrix for this.
 - CalculiX has no locking-free quadratic tetrahedron, so it is not a reference for nearly incompressible materials. Use exact solutions.
+- CalculiX cannot balance loads by inertia. For `free_bracket`, `validation/inertia.py` calculates the accelerations and consistent nodal forces of inertia (`@INERTIA` in `job.inp`), and removes the mean
+  motion of the mass from the result. The 3-2-1 supports then carry nothing. A separate program without any supports agrees with this reference to 5.4e-8, the rounding of the output. The limit of 1e-4 notices each
+  input: a density that is wrong by 1 % changes the displacement by 3.2e-3, the modulus of the small boss by 1.9e-4, and a mean over the volume instead of the mass by 7.7e-2.
+- CalculiX reads at most 20 characters of a number in `*CLOAD`.
