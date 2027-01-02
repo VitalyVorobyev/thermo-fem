@@ -1,18 +1,19 @@
-# Builds the Python package for all platforms and tests it there. When a version tag such as v0.4.0 is pushed, it is then published to PyPI.
-# PyPI trusts this file name and environment, so renaming either one needs a change there too.
-name: Release Python
+# Builds the Python package for all platforms and tests it there. A release does this before it publishes anything.
+name: Python wheels
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
   pull_request:
     paths:
-      - .github/workflows/release-python.yml
-      - crates/thermo-fem-py/Cargo.toml
+      - .github/workflows/python-wheels.yml
+      - Cargo.lock
+      - Cargo.toml
+      - crates/*/Cargo.toml
       - crates/thermo-fem-py/pyproject.toml
+      - rust-toolchain.toml
       - scripts/third_party_licences.py
   workflow_dispatch:
 concurrency:
-  group: release-python-${{ github.ref }}
+  group: python-wheels-${{ github.ref }}
 permissions: {}
 defaults:
   run:
@@ -43,12 +44,16 @@ jobs:
           mkdir licenses
           rm LICENSE && cp ../../LICENSE LICENSE # a link otherwise, which Windows does not follow
           uv run --no-project python ../../scripts/third_party_licences.py ${{ matrix.target }} > licenses/THIRD-PARTY.txt
-      # The stable interface serves every version from 3.11, except free-threaded Python.
+      # One wheel for the stable interface from 3.11, one for its successor that free-threaded Python has too, from 3.15, and one
+      # for free-threaded 3.14, which has neither.
       - name: Build
         run: |
-          uv python install 3.11 3.14t
-          uvx --from 'maturin[zig]==1.17.3' maturin build --release --locked --out dist --target ${{ matrix.target }} ${{ matrix.options }} \
-            --interpreter "$(uv python find 3.11)" "$(uv python find 3.14t)"
+          uv python install 3.11 3.14t 3.15t
+          build() {
+            uvx --from 'maturin[zig]==1.17.3' maturin build --release --locked --out dist --target ${{ matrix.target }} ${{ matrix.options }} "$@"
+          }
+          build --interpreter "$(uv python find 3.11)" "$(uv python find 3.14t)"
+          build --interpreter "$(uv python find 3.15t)" --features pyo3/abi3t-py315
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.target }}
@@ -88,8 +93,9 @@ jobs:
           - { target: x86_64-pc-windows-msvc, on: windows-latest, python: windows-x86_64-none }
         python:
           - { version: "3.11", numpy: "numpy==1.26.0" } # the oldest of both
-          - { version: "3.14", numpy: numpy }
+          - { version: "3.15", numpy: numpy }
           - { version: "3.14+freethreaded", numpy: numpy }
+          - { version: "3.15+freethreaded", numpy: numpy }
         release:
           - ${{ github.event_name != 'pull_request' }}
         exclude: # macOS runners are scarce
@@ -115,23 +121,3 @@ jobs:
         run: |
           source .venv/*/activate # the folder is `Scripts` on Windows, and otherwise `bin`
           python -m pytest -m "not slow" --ignore tests/test_command_line.py
-
-  publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [source, test]
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      contents: read
-      actions: read # result of the CI run
-      id-token: write # short-lived token for PyPI
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/release-check
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@v1.14.3
-        with:
-          skip-existing: true # files of an earlier attempt

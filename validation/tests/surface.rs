@@ -639,9 +639,10 @@ fn closest_points_of_flat_faces() {
                 let expected = global(expected, 0.0);
                 // Nodes and positions are rounded. The tilt of a triangle by this is its ratio to the height of the triangle, and moves the foot by the
                 // distance times the tilt.
-                let rounding = f64::EPSILON * (length(position) + length(place.origin));
+                let rounding = |x: Vector| f64::EPSILON * length(x);
                 let distance = length(difference(position, expected));
-                let tolerance = 16.0 * rounding * (1.0 + distance / lowest);
+                let tolerance =
+                    16.0 * (rounding(position) + rounding(place.origin) * (1.0 + distance / lowest));
                 let case = format!("{degree:?}, {third:?}, {at:?}, height {height}");
                 assert_vector(foot(&side, position), expected, tolerance, &case);
             }
@@ -714,6 +715,37 @@ fn closest_points_of_strongly_curved_facets() {
     }
 }
 
+/// Feet on edges of facets that are so strongly curved that the distance is not convex across the edge. The expected positions come from a search
+/// with 40 digits in a separate program.
+#[test]
+fn closest_points_on_edges_of_strongly_curved_facets() {
+    for (position, third, middles, expected) in [
+        (
+            [0.49462191320406357, -0.5710275423774573, -1.0223855624388687],
+            [0.28243598672946324, 0.6419077312651087, 0.0],
+            [
+                [0.4953839651070687, 0.024632959472210426, 0.09557216527492945],
+                [0.6308683865453092, 0.3222518727490432, 0.06061750977639651],
+                [0.1574920655531707, 0.3222512775515097, -0.06563464085359015],
+            ],
+            [0.4666937543481582, 0.024551769096100594, 0.0952571588684497],
+        ),
+        (
+            [2.1380087487295967, 3.6305345315206443, 5.329192796954485],
+            [0.5965024944298933, 0.8960497723206498, 0.0],
+            [
+                [0.4837002159942152, 0.10363539846476653, -0.11406862271945832],
+                [0.7922640375343029, 0.5403118421099424, 0.06357117914321757],
+                [0.3398960787357978, 0.346986508504862, 0.2341363166447459],
+            ],
+            [0.5647668440096776, 0.8047556657054578, 0.06243069763324831],
+        ),
+    ] {
+        let mesh = single(Degree::Quadratic, [[0.0; 3], [1.0, 0.0, 0.0], third, [0.5, 0.35, 1.5]], middles);
+        assert_vector(foot(&view(&mesh, "face"), position), expected, 1e-12, &format!("{position:?}"));
+    }
+}
+
 /// Positions around a curved surface whose feet lie on edges between facets and at its border. Each can be evaluated, and it is the foot on the sphere up to the
 /// difference between the sphere and the facets.
 #[test]
@@ -737,7 +769,7 @@ fn closest_points_on_edges_can_be_evaluated() {
     }
 }
 
-/// Every point of a curved surface is closest to itself and, moved along the normal by less than the radius of curvature, still the foot.
+/// Every point of a curved surface is closest to itself, and after a move along the normal, the surface is not farther away than this move.
 /// No other point of a fine raster is closer, wherever the position is.
 #[test]
 fn closest_points_of_a_curved_surface() {

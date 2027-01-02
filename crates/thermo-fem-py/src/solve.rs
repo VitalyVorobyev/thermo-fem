@@ -98,17 +98,23 @@ impl State {
                 "points: expected three coordinates in each row, not {found}"
             )));
         }
-        let count = points.shape()[0];
-        let view = self.view(surface, opposite)?;
-        let (mut nodes, mut weights, mut positions) = (Vec::new(), Vec::new(), Vec::with_capacity(count));
-        for row in points.as_array().rows() {
-            let point = view.closest([row[0], row[1], row[2]])?;
-            for (node, weight) in view.weights(point)? {
-                nodes.push(node as i64);
-                weights.push(weight);
+        let points: Vec<_> =
+            points.as_array().rows().into_iter().map(|row| [row[0], row[1], row[2]]).collect();
+        let count = points.len();
+        let (nodes, weights, positions) = py.detach(|| {
+            let view = self.view(surface, opposite)?;
+            let (mut nodes, mut weights, mut positions) = (Vec::new(), Vec::new(), Vec::with_capacity(count));
+            for position in points {
+                check_signals()?;
+                let point = view.closest(position)?;
+                for (node, weight) in view.weights(point)? {
+                    nodes.push(node as i64);
+                    weights.push(weight);
+                }
+                positions.push(view.position(point)?);
             }
-            positions.push(view.position(point)?);
-        }
+            Ok::<_, Failure>((nodes, weights, positions))
+        })?;
         let per_point = match self.mesh.elements() {
             thermo_fem::mesh::Elements::Tet4(_) => 3,
             thermo_fem::mesh::Elements::Tet10(_) => 6,
@@ -229,7 +235,7 @@ pub(crate) fn solve(
     Ok(Solution { mesh, report, cases: cases.collect::<PyResult<_>>()?, failures })
 }
 
-/// Lets Ctrl-C end a calculation.
+/// Lets Ctrl-C end a calculation in which other Python threads run.
 fn check_signals() -> Result<(), Failure> {
     Ok(Python::attach(|py| py.check_signals())?)
 }

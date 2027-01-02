@@ -30,7 +30,7 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 def linked(target: str) -> dict[str, dict]:
     """Packages that become part of the module, by their id, without those that only run during the build."""
     command = ["cargo", "metadata", "--format-version=1", "--locked", f"--filter-platform={target}"]
-    metadata = json.loads(subprocess.run(command, check=True, capture_output=True, text=True).stdout)
+    metadata = json.loads(subprocess.run(command, check=True, capture_output=True, encoding="utf-8").stdout)
     packages = {package["id"]: package for package in metadata["packages"]}
     needs = {
         node["id"]: [need["pkg"] for need in node["deps"] if any(kind["kind"] is None for kind in need["dep_kinds"])]
@@ -66,6 +66,7 @@ def main() -> None:
     for package in sorted(packages.values(), key=lambda package: (package["name"], package["version"])):
         name = f"{package['name']} {package['version']} ({package['license']}) {package['repository'] or ''}".strip()
         same.setdefault(text(package), []).append(name)
+    sys.stdout.reconfigure(encoding="utf-8")  # Windows has another default
     print("The native module of thermo-fem contains these Rust packages in compiled form.")
     for licence, names in same.items():
         print("\n" + "=" * 100, *names, "-" * 100, licence, sep="\n")

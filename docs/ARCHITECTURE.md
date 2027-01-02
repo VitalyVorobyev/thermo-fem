@@ -164,13 +164,12 @@ no line numbers.
 
 ## Releases
 
-Pushing a tag `v<version>` publishes `thermo-fem`, `thermo-fem-io` and `thermo-fem-cli` to crates.io (`.github/workflows/release.yml`), and the Python package to PyPI (`.github/workflows/release-python.yml`), which cannot be undone. Release when a significant batch has gathered, not after each PR.
+Pushing a tag `v<version>` starts `.github/workflows/release.yml`. It builds and tests the wheels of the Python package, then publishes `thermo-fem`, `thermo-fem-io` and `thermo-fem-cli` to crates.io and the Python package to PyPI, which cannot be undone. Release when a significant batch has gathered, not after each PR.
 
 1. Review the public interface (`rust-api-revision`). In a PR, give "Unreleased" in `CHANGELOG.md` the version and date, and raise `version` in the root `Cargo.toml` at `[workspace.package]`, and for `thermo-fem` and `thermo-fem-io` at `[workspace.dependencies]`. Run `just package`.
-2. After the merge, wait for CI on `main`, then tag that commit and push the tag. The job fails if the tag differs from the version or if CI has not passed for the commit.
+2. After the merge, wait for CI on `main`, then tag that commit and push the tag. The workflow stops if the tag differs from the version or if CI has not passed for the commit.
 3. Install the published program and the Python package, and solve an example with each.
 
-There is no stored token: crates.io trusts this repository, workflow file and the environment `release`, and PyPI the same with `release-python.yml` and `pypi`. It accepts only packages that exist already, so the first version of a new one is published by hand, and its name
-then added to the workflow.
+There is no stored token: crates.io and PyPI trust this repository, the workflow `release.yml`, and the environments `release` and `pypi`. crates.io accepts only packages that exist already, so the first version of a new one is published by hand, and its name then added to the workflow.
 
-Wheels for Linux and macOS are linked with Zig on Linux, because there are few macOS runners; those for Windows are built there. Every platform has one wheel for the stable interface of Python, which serves all versions from 3.11, and one for free-threaded Python, which has no such interface. Each is tested on its platform before anything is published. Pull requests that change the packaging do the same, except on macOS. Wheels contain the licences of the compiled packages (`scripts/third_party_licences.py`).
+Wheels (`.github/workflows/python-wheels.yml`) for Linux and macOS are linked with Zig on Linux, because there are few macOS runners; those for Windows are built there. Every platform has three: one for the stable interface of Python, which serves all versions from 3.11, one for its successor, which serves all from 3.15, also without the global lock, and one for free-threaded 3.14, which has neither. Each is tested on its platform with the oldest and newest Python. Pull requests that change the packaging or the dependencies do the same, except on macOS: start the workflow by hand before a release, so that the tag does not meet a surprise there. Wheels contain the licences of the compiled packages (`scripts/third_party_licences.py`).
