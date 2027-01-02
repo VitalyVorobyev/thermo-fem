@@ -1,0 +1,9 @@
+# A project that uses the installed package, with the strict settings of both type checkers.
+[tool.mypy]
+strict = true
+warn_unreachable = true
+
+[tool.pyright]
+typeCheckingMode = "strict"
+venvPath = "../.."
+venv = ".venv"

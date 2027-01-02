@@ -1,0 +1,30 @@
+name: Release check
+description: The tag is the version of the packages, and CI has passed for its commit on main
+outputs:
+  version:
+    description: Version of the packages
+    value: ${{ steps.version.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - name: The tag is the version of the packages
+      id: version
+      shell: bash
+      run: |
+        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+        if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          echo "::error::the tag is $GITHUB_REF_NAME, but the version in Cargo.toml is $version"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - name: CI has passed for this commit on main
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        passed=$(gh run list --workflow ci.yml --branch main --event push --commit "$GITHUB_SHA" \
+          --status success --json databaseId --jq length)
+        if [ "$passed" = 0 ]; then
+          echo "::error::CI has not passed for $GITHUB_SHA on main. If it is still running, rerun this job afterwards"
+          exit 1
+        fi

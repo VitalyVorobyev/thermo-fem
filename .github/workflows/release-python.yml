@@ -1,0 +1,133 @@
+# Builds the Python package for all platforms and tests it there. When a version tag such as v0.4.0 is pushed, it is then published to PyPI.
+# PyPI trusts this file name and environment, so renaming either one needs a change there too.
+name: Release Python
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release-python.yml
+      - crates/thermo-fem-py/Cargo.toml
+      - crates/thermo-fem-py/pyproject.toml
+      - scripts/third_party_licences.py
+  workflow_dispatch:
+concurrency:
+  group: release-python-${{ github.ref }}
+permissions: {}
+defaults:
+  run:
+    shell: bash
+    working-directory: crates/thermo-fem-py
+
+jobs:
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Zig links for old versions of Linux, and for macOS without one of its few runners.
+          - { target: x86_64-unknown-linux-gnu, on: ubuntu-latest, options: --zig --compatibility manylinux2014 }
+          - { target: aarch64-unknown-linux-gnu, on: ubuntu-latest, options: --zig --compatibility manylinux2014 }
+          - { target: aarch64-apple-darwin, on: ubuntu-latest, options: --zig }
+          - { target: x86_64-apple-darwin, on: ubuntu-latest, options: --zig }
+          - { target: x86_64-pc-windows-msvc, on: windows-latest, options: "" }
+    runs-on: ${{ matrix.on }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show && rustup target add ${{ matrix.target }}
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Licences
+        run: |
+          mkdir licenses
+          rm LICENSE && cp ../../LICENSE LICENSE # a link otherwise, which Windows does not follow
+          uv run --no-project python ../../scripts/third_party_licences.py ${{ matrix.target }} > licenses/THIRD-PARTY.txt
+      # The stable interface serves every version from 3.11, except free-threaded Python.
+      - name: Build
+        run: |
+          uv python install 3.11 3.14t
+          uvx --from 'maturin[zig]==1.17.3' maturin build --release --locked --out dist --target ${{ matrix.target }} ${{ matrix.options }} \
+            --interpreter "$(uv python find 3.11)" "$(uv python find 3.14t)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.target }}
+          path: crates/thermo-fem-py/dist
+          if-no-files-found: error
+
+  source:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uvx maturin==1.17.3 sdist --out dist
+      - name: It can be installed
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" dist/*.tar.gz
+          "$RUNNER_TEMP/venv/bin/python" -c "import thermo_fem"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: source
+          path: crates/thermo-fem-py/dist
+          if-no-files-found: error
+
+  test:
+    needs: wheels
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { target: x86_64-unknown-linux-gnu, on: ubuntu-latest, python: linux-x86_64-gnu }
+          - { target: aarch64-unknown-linux-gnu, on: ubuntu-24.04-arm, python: linux-aarch64-gnu }
+          - { target: aarch64-apple-darwin, on: macos-latest, python: macos-aarch64-none }
+          - { target: x86_64-apple-darwin, on: macos-latest, python: macos-x86_64-none }
+          - { target: x86_64-pc-windows-msvc, on: windows-latest, python: windows-x86_64-none }
+        python:
+          - { version: "3.11", numpy: "numpy==1.26.0" } # the oldest of both
+          - { version: "3.14", numpy: numpy }
+          - { version: "3.14+freethreaded", numpy: numpy }
+        release:
+          - ${{ github.event_name != 'pull_request' }}
+        exclude: # macOS runners are scarce
+          - { release: false, platform: { on: macos-latest } }
+    runs-on: ${{ matrix.platform.on }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheels-${{ matrix.platform.target }}
+          path: crates/thermo-fem-py/dist
+      - name: Install
+        run: |
+          uv venv --managed-python --python "cpython-${{ matrix.python.version }}-${{ matrix.platform.python }}"
+          uv pip install --only-binary :all: pytest "${{ matrix.python.numpy }}"
+          uv pip install --no-index --no-deps --find-links dist thermo-fem
+      # The comparison with the command line is part of CI.
+      - run: uv run --no-project pytest -m "not slow" --ignore tests/test_command_line.py
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [source, test]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      actions: read # result of the CI run
+      id-token: write # short-lived token for PyPI
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/release-check
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          skip-existing: true # files of an earlier attempt

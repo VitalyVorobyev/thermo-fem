@@ -11,3 +11,4 @@ __pycache__/
 .venv/
 *.so
 dist/
+/crates/thermo-fem-py/licenses/
