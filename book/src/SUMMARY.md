@@ -1,6 +1,7 @@
 # Summary
 
 [Introduction](introduction.md)
+[Try it in the browser](demo.md)
 [Capabilities](capabilities.md)
 [Solving a problem](usage.md)
 [Using Python](python.md)

@@ -8,12 +8,12 @@ use faer::sparse::linalg::cholesky::{
     factorize_symbolic_cholesky,
 };
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
-use faer::{Conj, MatMut, Par, Side};
+use faer::{Conj, MatMut, Side};
 
 use super::dissection;
 use super::{
     Analysis, Factorization, LinearSolver, Solution, SolveError, Structure, check_finite, check_size,
-    check_structure, solve_checked, solve_scaled,
+    check_structure, solve_checked, solve_scaled, threads,
 };
 use crate::assembly::{Pattern, SymmetricMatrix};
 
@@ -111,7 +111,7 @@ impl CholeskyAnalysis {
         check_finite("the matrix", matrix.values())?;
 
         let mut factor = zeros(symbolic.factor.len_val())?;
-        let par = Par::rayon(0);
+        let par = threads();
         let mut memory =
             workspace(symbolic.factor.factorize_numeric_llt_scratch::<f64>(par, Default::default()))?;
         let result = symbolic.factor.factorize_numeric_llt(
@@ -195,7 +195,7 @@ impl CholeskyFactorization {
     /// Solves without checking the result.
     pub(super) fn substitute(&self, load: &[f64]) -> Result<Vec<f64>, SolveError> {
         let mut values = load.to_vec();
-        let par = Par::rayon(0);
+        let par = threads();
         let mut memory = workspace(self.symbolic.factor.solve_in_place_scratch::<f64>(1, par))?;
         LltRef::new(&self.symbolic.factor, &self.factor).solve_in_place_with_conj(
             Conj::No,

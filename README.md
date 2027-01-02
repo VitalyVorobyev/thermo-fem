@@ -54,6 +54,7 @@ parts match at their interface or are tied there.
 | `thermo-fem` | The solver: meshes, materials, conduction, elasticity, evaluation of results |
 | `thermo-fem-io` | Gmsh meshes, problem files, VTU and CSV results |
 | `thermo-fem-cli` | The program `thermo-fem`, which solves a problem file |
+| `thermo-fem-wasm` | The demo in the book, in this repository only |
 | `thermo-fem-py` | The Python package, in this repository only |
 
 `cargo add thermo-fem thermo-fem-io` adds the libraries to a Rust program. From a copy of this repository, `cargo install --path crates/thermo-fem-cli` installs the program. They need Rust 1.90 or newer and nothing else.

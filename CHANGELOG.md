@@ -7,6 +7,7 @@ All three packages share one version. In 0.x releases, the interface and the fil
 ### Added
 
 - A Python package with the same capabilities as the command line: `crates/thermo-fem-py`, described in the book.
+- A demo in the book that calculates in the browser. The library compiles for `wasm32-unknown-unknown`, where it uses one thread.
 - `Problem::from_description` reads a problem from other formats than TOML, such as JSON, and `Problem::build_mesh` takes its mesh from memory instead of files.
 
 ## 0.3.0 (2027-01-02)

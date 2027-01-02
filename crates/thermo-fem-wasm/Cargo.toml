@@ -1,0 +1,22 @@
+[package]
+name = "thermo-fem-wasm"
+description = "Solves problem files in a browser, for the demo in the book"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+thermo-fem.workspace = true
+thermo-fem-io.workspace = true
+wasm-bindgen = "=0.2.132" # the version of its program in `just tools`
