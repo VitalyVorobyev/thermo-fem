@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use thermo_fem::elastic::Elastostatics;
+use thermo_fem::enclosure::ViewFactors;
 use thermo_fem::linsolve::{Automatic, ConjugateGradients, LinearSolver, Multigrid, SparseCholesky};
 use thermo_fem::mesh::{Mesh, Tie};
 use thermo_fem::recover::{nodal_stress, von_mises};
@@ -219,6 +220,9 @@ fn calculate(
                 .then(|| SteadyConduction::new(mesh, &problem.model, solvers.of_temperature))
                 .transpose()?;
             results = open(conduction.as_ref().map(SteadyConduction::solver_name))?;
+            for (name, factors) in conduction.iter().flat_map(SteadyConduction::view_factors) {
+                results.add_enclosure(name, factors, problem);
+            }
             for (name, case) in &problem.cases {
                 let (mut state, mut deformation) = (None, None);
                 let mut solve = || {
@@ -257,6 +261,9 @@ fn calculate(
                 solvers.of_temperature,
             )?;
             results = open(Some(conduction.solver_name()))?;
+            for (name, factors) in conduction.view_factors() {
+                results.add_enclosure(name, factors, problem);
+            }
             for (name, case) in &problem.cases {
                 let initial = Value::Uniform(transient.initial);
                 let loads = case.loads();
@@ -386,6 +393,20 @@ impl<'a> Results<'a> {
         let is_bonded = |tie: &&Tie| !problem.model.conductances.contains_key(tie.name());
         let bonded = mesh.ties().iter().filter(is_bonded).collect();
         Ok(Self { directory, mesh, bonded, nodal, report, messages })
+    }
+
+    /// Describes what the surfaces of an enclosure see.
+    fn add_enclosure(&mut self, name: &str, factors: &ViewFactors, problem: &Problem) {
+        self.report.add_enclosure(name, factors);
+        let seen = if problem.model.enclosures.get(name).is_some_and(|enclosure| enclosure.is_open) {
+            let share =
+                |surface| Some(format!("{surface} {:.1} %", 100.0 * factors.to_surroundings(surface)?));
+            let shares: Vec<_> = factors.surfaces().filter_map(share).collect();
+            format!("radiation to the surroundings: {}", shares.join(", "))
+        } else {
+            format!("sums of the view factors within {:.1e} of 1", factors.largest_deficit())
+        };
+        self.messages.push(format!("enclosure {name}: {} faces, {seen}", factors.face_count()));
     }
 
     /// Writes temperatures in K, displacements and stresses. `output` is the number and the time in s of an output, and `None` for a steady state, which has

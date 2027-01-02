@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 use thermo_fem::elastic::{ElasticLoads, ElasticModel, Elastostatics, Support, VectorValue};
+use thermo_fem::enclosure::Enclosure;
 use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::material::{
     Conductivity, Elasticity, EngineeringConstants, Expansion, HeatCapacity, Orientation,
@@ -123,6 +124,74 @@ fn radiating_module() {
         assert!((result.heat.radiation[name] / heat - 1.0).abs() <= 1e-4, "{:?}", result.heat);
     }
     assert!((result.heat.convection["top"] / -0.737966 - 1.0).abs() <= 1e-4, "{:?}", result.heat);
+}
+
+/// Chip on a board under a lid. Radiation in the closed cavity between them carries 0.2 W of the 2.24 W. Without it, temperatures would differ by 9 % of their range, and by 0.3 % without the shadow of the chip.
+///
+/// The view factors of CalculiX are approximate. A separate program with exact ones differs from the reference by 8.4e-4 of the temperature range, and by 1.3e-7 with the view factors and rules of
+/// CalculiX, so these are the only cause (`docs/VERIFICATION.md`). The view factors here may be wrong by 1e-3, which adds up to 9e-5. This makes 9.3e-4 together.
+///
+/// The results of the separate program are the stricter reference, as far as view factors within 1e-3 allow: 1e-4 of the range and 1e-3 of the heat of the chip. It has exact factors from 112 points of each face to all
+/// other faces. Four times as many points change the temperatures by 3e-7 of the range.
+#[test]
+fn covered_chip() {
+    const CASE: &str = "covered_chip";
+    /// Corners of the chip, the board and the lid, inside and outside, with temperatures in K.
+    const CORNERS: [([f64; 3], f64); 7] = [
+        ([0.014, 0.012, 0.006], 440.7497),
+        ([0.014, 0.012, 0.002], 431.4813),
+        ([0.0, 0.0, 0.0], 314.1762),
+        ([0.038, 0.03, 0.01], 319.1213),
+        ([0.008, 0.006, 0.012], 326.1838),
+        ([0.04, 0.032, 0.002], 317.5170),
+        ([0.05, 0.04, 0.0], 306.6019),
+    ];
+    let mesh = read_msh(reference_path(CASE, "mesh.msh")).expect("mesh");
+    let films = ["base", "lid_top"];
+    let cavity = Enclosure::closed([("lid_inside", 0.3), ("chip_faces", 0.8), ("board_inside", 0.9)]);
+    let model = ConductionModel {
+        conductivities: [("board", 1.0), ("chip", 20.0), ("lid", 15.0)]
+            .map(|(name, k)| (name.into(), Conductivity::isotropic(k).expect("positive")))
+            .into(),
+        film_coefficients: films.map(|name| (name.into(), 30.0)).into(),
+        enclosures: [("cavity".into(), cavity)].into(),
+        ..Default::default()
+    };
+    let loads = ThermalLoads {
+        ambient: films.map(|name| (name.into(), Value::Uniform(300.0))).into(),
+        sources: [("chip".into(), Value::Uniform(7e6))].into(),
+        ..Default::default()
+    };
+    let problem = SteadyConduction::new(&mesh, &model, &SparseCholesky).expect("valid model");
+    let result = problem.solve(&loads).expect("solvable");
+
+    let reference: HashMap<_, _> = read_nodal(CASE)
+        .expect("reference")
+        .into_iter()
+        .map(|record| (record.node, record.temperature.expect("a temperature")))
+        .collect();
+    assert_eq!(reference.len(), mesh.nodes().len());
+    let expected: Vec<_> = mesh.node_tags().iter().map(|tag| reference[tag]).collect();
+    let range = range(&expected);
+    let deviation = largest_difference(&result.values, &expected) / range;
+    println!("deviation {deviation:.2e} of the temperature range {range:.1} K");
+    assert!(deviation <= 1e-3, "{deviation:e}");
+
+    for (corner, expected) in CORNERS {
+        let is_here = |x: &[f64; 3]| x.iter().zip(corner).all(|(a, b)| (a - b).abs() < 1e-9);
+        let node = mesh.nodes().iter().position(is_here).expect("a node at the corner");
+        let error = (result.values[node] - expected) / range;
+        println!("{corner:?}: {:.4} K, {error:.1e} of the range", result.values[node]);
+        assert!(error.abs() <= 1e-4, "{corner:?}: {} instead of {expected} K", result.values[node]);
+    }
+    for (name, heat) in [("lid_inside", 0.155_818), ("chip_faces", -0.195_602), ("board_inside", 0.039_784)] {
+        let found = result.heat.radiation[name];
+        println!("{name}: {found:.6} W, expected {heat} W");
+        assert!((found - heat).abs() <= 1e-3 * 0.1956, "{name}: {found} instead of {heat} W");
+    }
+    // The chip fills 10 x 8 x 4 mm³.
+    assert!((result.heat.sources["chip"] / 2.24 - 1.0).abs() <= 1e-12);
+    assert!(result.heat.net_flow().abs() <= 1e-9 * result.heat.total_inflow());
 }
 
 /// Module, steel base and aluminium upright that warm up from 295.15 K. The module has full power for 600 s and less

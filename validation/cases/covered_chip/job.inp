@@ -1,0 +1,45 @@
+** Chip with a heat source on a poorly conducting board under a lid. The chip, the board and the lid exchange radiation in the closed cavity between
+** them, where the chip hides parts of the walls from each other. The underside of the board and the top of the lid have convection. All other surfaces
+** are insulated.
+*INCLUDE, INPUT=mesh.inp
+** Heat flows are in uW, because CalculiX takes residuals below 1E-6 as zero. In W it would stop here with an error of 1.6E-5 of the temperature range.
+** Temperatures are absolute. Constant in uW/(m2 K4).
+*PHYSICAL CONSTANTS, ABSOLUTE ZERO=0., STEFAN BOLTZMANN=5.670374419E-2
+** Conductivities in uW/(m K).
+*MATERIAL, NAME=LAMINATE
+*CONDUCTIVITY
+1.E6
+*MATERIAL, NAME=CERAMIC
+*CONDUCTIVITY
+20.E6
+*MATERIAL, NAME=STEEL
+*CONDUCTIVITY
+15.E6
+*SOLID SECTION, ELSET=board, MATERIAL=LAMINATE
+*SOLID SECTION, ELSET=chip, MATERIAL=CERAMIC
+*SOLID SECTION, ELSET=lid, MATERIAL=STEEL
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+Nall, 400.
+*STEP, INC=1000
+*HEAT TRANSFER, STEADY STATE
+1., 1.
+** Limits for the largest residual and the largest correction, relative to the average flux and the total change. Each iteration takes the radiation between
+** the faces from the temperatures of the one before and reduces the error only to about a fifth.
+*CONTROLS, PARAMETERS=FIELD, FIELD=TEMPERATURE
+1.E-7, 1.E-7
+** Volumetric source in uW/m3.
+*DFLUX
+chip, BF, 7.E12
+** Radiation between all faces with the same CAVITY: temperature of the surroundings in K, emissivity. A negative temperature closes the cavity: the view
+** factors of every face are divided by their sum.
+*RADIATE, CAVITY=CAV
+@FACES lid_inside, R{n}CR, -1., 0.3
+@FACES chip_faces, R{n}CR, -1., 0.8
+@FACES board_inside, R{n}CR, -1., 0.9
+** Ambient temperature in K, film coefficient in uW/(m2 K).
+*FILM
+@FACES base, F{n}, 300., 30.E6
+@FACES lid_top, F{n}, 300., 30.E6
+*NODE OUTPUT
+NT
+*END STEP

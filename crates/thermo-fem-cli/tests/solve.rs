@@ -332,6 +332,57 @@ fn a_radiating_problem_is_solved_and_written() {
     assert!(corrections.len() >= 3 && corrections.last().is_some_and(|&last| last < 1e-6), "{case}");
 }
 
+/// A chip under a lid that exchange radiation, against CalculiX. Limit as in the parity test in `validation`. The same enclosure as an open one has nothing to send outside, because its surfaces leave no gap.
+#[test]
+fn radiation_between_surfaces_is_solved_and_reported() {
+    let output = directory("enclosure");
+    let case = format!("{VALIDATION}/cases/covered_chip/problem.toml");
+    let result = run(&["solve", &case, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let printed = String::from_utf8_lossy(&result.stdout).into_owned();
+    assert!(printed.contains("enclosure cavity: ") && printed.contains(" of 1\n"), "{printed}");
+
+    let read = |path: &Path| thermo_fem_io::read_nodal(path).expect("nodal values");
+    let temperatures = |records: Vec<thermo_fem_io::NodalRecord>| -> HashMap<_, _> {
+        records.iter().map(|r| (r.node, r.temperature.expect("a temperature"))).collect()
+    };
+    let expected = temperatures(read(&Path::new(VALIDATION).join("reference/covered_chip/nodal.csv")));
+    let found = temperatures(read(&output.join("nodal.csv")));
+    let extreme = |f: fn(f64, f64) -> f64| expected.values().copied().reduce(f).expect("nodes");
+    let range = extreme(f64::max) - extreme(f64::min);
+    assert_eq!(found.len(), expected.len());
+    assert!(found.iter().all(|(node, t)| (t - expected[node]).abs() <= 1e-3 * range));
+
+    let report = self::report(&output);
+    let cavity = &report["enclosures"]["cavity"];
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    assert!(number(&cavity["faces"]) > 100.0, "{cavity}");
+    for surface in ["lid_inside", "chip_faces", "board_inside"] {
+        assert!(number(&cavity["to_surroundings"][surface]).abs() < 1e-3, "{cavity}");
+    }
+    let sum: f64 = ["lid_inside", "chip_faces", "board_inside"]
+        .map(|surface| number(&report["cases"]["operation"]["heat"]["radiation"][surface]))
+        .iter()
+        .sum();
+    assert!(sum.abs() < 1e-9, "{report}");
+
+    let text = std::fs::read_to_string(&case).expect("the case");
+    let text = text
+        .replace("../../reference", &format!("{VALIDATION}/reference"))
+        .replace("[enclosures.cavity]", "[enclosures.cavity]\nopen = true")
+        .replace("[cases.operation]", "[cases.operation]\nsurroundings = { cavity = 300.0 }");
+    let open = output.join("open.toml");
+    std::fs::write(&open, text).expect("a file");
+    let paths = [&open, &output].map(|path| path.to_str().expect("UTF-8"));
+    let result = run(&["solve", paths[0], "--output", paths[1]]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let printed = String::from_utf8_lossy(&result.stdout).into_owned();
+    assert!(
+        printed.contains("radiation to the surroundings: ") && printed.contains("lid_inside 0.0 %"),
+        "{printed}"
+    );
+}
+
 /// A radiating assembly that passes from sun to shadow, against CalculiX. Limits as in the parity test with many steps in `validation`.
 #[test]
 fn a_transient_problem_with_radiation_is_solved_and_written() {

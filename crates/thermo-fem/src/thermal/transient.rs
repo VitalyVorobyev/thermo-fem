@@ -14,6 +14,7 @@ use crate::assembly::SymmetricMatrix;
 use crate::constraint::Elimination;
 use crate::element::quadrature::{TET_4, TET_14};
 use crate::element::{Tet4, Tet10};
+use crate::enclosure::ViewFactors;
 use crate::linsolve::{Analysis, Factorization, LinearSolver};
 use crate::material::HeatCapacity;
 use crate::mesh::{Elements, Mesh};
@@ -246,6 +247,11 @@ impl<'a> TransientConduction<'a> {
     /// [Name](Analysis::name) of the linear solver, which may have been chosen for this problem.
     pub fn solver_name(&self) -> &'static str {
         self.analysis.name()
+    }
+
+    /// Names and view factors of the enclosures.
+    pub fn view_factors(&self) -> impl Iterator<Item = (&str, &ViewFactors)> {
+        self.system.view_factors()
     }
 
     /// Integrates one load case from the temperature `initial` in K, and calls `output` at time 0 and at the end

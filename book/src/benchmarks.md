@@ -184,6 +184,13 @@ Temperatures range from 430.6 to 503.5 K on a mesh of 2681 Tet10 elements. `ther
 integration of radiation and convection, for which CalculiX uses three points per face: an independent calculation with this rule agrees with CalculiX to 2.2·10⁻⁷. CalculiX by default
 stops its iteration at corrections of 1 % of the total change, so the reference uses stricter limits.
 
+### Chip under a lid
+
+A chip of 10 × 8 × 4 mm releases 2.24 W on a board with $k$ = 1 W/(m K), under a steel lid. The chip ($\varepsilon$ = 0.8), the board (0.9) and the inside of the lid (0.3) exchange [radiation](surface-radiation.md) in the closed space between them. The bottom of the board and the top of the lid have convection of 30 W/(m² K) to 300 K.
+The radiation carries 0.196 W away from the chip, of which the lid takes 0.156 W. Without it, temperatures would change by up to 9 % of their range.
+
+`thermo-fem` differs from CalculiX by at most 8.4·10⁻⁴ of the range. This comes from the approximate view factors and radiosities of CalculiX: a separate program with exact ones agrees with `thermo-fem` to 6·10⁻⁷ at seven points, and with those of CalculiX it agrees with CalculiX to 1.3·10⁻⁷.
+
 ### Module that passes from sun to shadow
 
 A ceramic module of 20 × 16 × 10 mm with $k$ = 4 W/(m K) releases 4.8 W on an aluminium panel of 60 × 40 × 3 mm. All parts start at 293.15 K. The lower face of the panel, $\varepsilon$ = 0.85, radiates to

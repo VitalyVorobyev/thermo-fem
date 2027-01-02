@@ -1,0 +1,27 @@
+# The problem of job.inp.
+format = 1
+mesh = "../../reference/covered_chip/mesh.msh"
+
+[materials.laminate]
+conductivity = 1.0
+[materials.ceramic]
+conductivity = 20.0
+[materials.steel]
+conductivity = 15.0
+
+[regions]
+board = { material = "laminate" }
+chip = { material = "ceramic" }
+lid = { material = "steel" }
+
+[convection]
+base = 30.0
+lid_top = 30.0
+
+# The surfaces around the closed space under the lid.
+[enclosures.cavity]
+emissivities = { lid_inside = 0.3, chip_faces = 0.8, board_inside = 0.9 }
+
+[cases.operation]
+ambient = { base = 300.0, lid_top = 300.0 }
+source = { chip = 7e6 }

@@ -1,5 +1,6 @@
 //! Problem files: values with their units, and an error that names the place for everything that cannot be used.
 
+use thermo_fem::enclosure::Enclosure;
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem::thermal::Value;
 use thermo_fem_io::{Course, Problem, ProblemError, parse_problem, read_problem};
@@ -85,7 +86,14 @@ fn the_example_in_the_book_is_valid() {
     let simple = "[materials.m]\nconductivity = 1.0\n[regions]\nboard = { material = \"m\" }\n[cases.a]\n";
     let problem = parse_problem(&format!("format = 1\n{}\n{simple}", part(2))).expect("valid");
     assert_eq!((problem.meshes.len(), problem.ties.len(), problem.model.conductances.len()), (2, 1, 1));
-    let transient = part(3);
+    let problem = parse_problem(&format!(
+        "format = 1\nmesh = \"block.msh\"\n{}{}",
+        simple.replace("[cases.a]\n", ""),
+        part(3)
+    ));
+    let enclosures = problem.expect("valid").model.enclosures;
+    assert!(enclosures["fins"].is_open && !enclosures["housing"].is_open);
+    let transient = part(4);
     // This part shows only what a transient problem has in addition.
     let materials = "\nformat = 1\nmesh = \"block.msh\"\nregions = { board = { material = \"board\" } }\n";
     let problem = parse_problem(&format!("{materials}{transient}")).expect("valid");
@@ -97,11 +105,11 @@ fn the_example_in_the_book_is_valid() {
              [cases.on]\nsource = {{ body = 1.0 }}\n"
         )
     };
-    let problem = parse_problem(&around(part(4))).expect("valid");
+    let problem = parse_problem(&around(part(5))).expect("valid");
     let tables = problem.elastic.expect("supports");
     assert!(tables.elasticities["body"].matrix(300.0).is_some());
     assert!(tables.elasticities["body"].matrix(500.0).is_none());
-    let problem = parse_problem(&format!("format = 1\nmesh = \"block.msh\"\n{}", part(5))).expect("valid");
+    let problem = parse_problem(&format!("format = 1\nmesh = \"block.msh\"\n{}", part(6))).expect("valid");
     assert_eq!(problem.elastic.expect("supports").supports.len(), 2);
 }
 
@@ -395,6 +403,52 @@ fn radiating_surfaces_have_an_emissivity_and_surroundings() {
     let joint = "surroundings = { joint = 300.0 }";
     let message = with("joint = 0.85", joint, joint).expect_err("used and unused").to_string();
     assert_eq!(message, "unused: `joint` is used in radiation");
+}
+
+#[test]
+fn enclosures_have_emissivities_and_open_ones_surroundings() {
+    let with = |entries: &str, warm: &str, cold: &str| {
+        let text = VALID
+            .replace("[convection]", &format!("{entries}\n\n[convection]"))
+            .replace("[cases.warm]", &format!("[cases.warm]\n{warm}"))
+            .replace("[cases.cold]", &format!("[cases.cold]\n{cold}"));
+        parse_problem(&text)
+    };
+    let (warm, cold) = ("surroundings = { duct = \"20 °C\" }", "surroundings = { duct = 77.0 }");
+    let two = "[enclosures.housing]\nemissivities = { sink = 0.1 }\n\n[enclosures.duct]\nopen = true\nemissivities = { top = 0.9 }";
+    let problem = with(two, warm, cold).expect("valid");
+    assert_eq!(problem.model.enclosures["housing"], Enclosure::closed([("sink", 0.1)]));
+    assert_eq!(problem.model.enclosures["duct"], Enclosure::open([("top", 0.9)]));
+    let [(_, cold_loads), (_, warm_loads)] = &problem.cases[..] else { panic!("{:?}", problem.cases) };
+    assert!((uniform(&warm_loads.surroundings["duct"]) - 293.15).abs() < 1e-12);
+    assert_eq!(uniform(&cold_loads.surroundings["duct"]), 77.0);
+
+    let duct = |rest: &str| format!("[enclosures.duct]\n{rest}");
+    for (entries, warm, start) in [
+        (duct("open = true\nemissivities = { top = 0.0 }"), warm, "enclosures.duct.emissivities.top: "),
+        (duct("open = true\nemissivities = { top = 1.1 }"), warm, "enclosures.duct.emissivities.top: "),
+        (duct("open = true\nemissivities = {}"), warm, "enclosures.duct.emissivities: "),
+        (duct("open = true\nemissivities = { top = 0.9 }"), "", "cases.warm.surroundings: "),
+        // A closed one has none.
+        (duct("emissivities = { top = 0.9 }"), warm, "cases.cold.surroundings.duct: "),
+        // Both temperatures would have the same name.
+        (
+            "[radiation]\nsink = 0.5\n\n[enclosures.sink]\nopen = true\nemissivities = { top = 0.9 }".into(),
+            warm,
+            "enclosures.sink: ",
+        ),
+    ] {
+        let message = with(&entries, warm, cold).expect_err("not usable").to_string();
+        assert!(message.starts_with(start), "{entries}, {warm}: {message}");
+    }
+    let message = with(&duct("open = true"), warm, cold).expect_err("no emissivities").to_string();
+    assert!(message.contains("emissivities"), "{message}");
+
+    let text = "format = 1\nmesh = 'm'\n[materials.m]\nconductivity = 1\n[regions]\nbody = { material = 'm' }\n\
+                [enclosures.housing]\nemissivities = { lid = 0.1 }\n[cases.a]\ntemperature = { base = 300 }\n";
+    let unknown = parse_problem(text).expect("valid");
+    let message = unknown.prepare_mesh(mesh("tip")).expect_err("no such surface").to_string();
+    assert!(message.contains("enclosures.housing.emissivities") && message.contains("`lid`"), "{message}");
 }
 
 /// Inside one region nothing tells the two sides apart, neither in the nodal results nor for the direction of the heat.

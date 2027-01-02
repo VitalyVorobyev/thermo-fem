@@ -58,7 +58,7 @@ source = { board = 6e5 }        # W/m³
 | `cases` | One or more load cases. Their names become file names |
 | `temperature` | Prescribed temperature of surfaces or node sets. All cases prescribe it for the same names |
 | `ambient` | Ambient temperature for every surface in `convection` |
-| `surroundings` | Temperature of what every surface in `radiation` radiates to, such as the walls of the room |
+| `surroundings` | Temperature of what every surface in `radiation` radiates to, such as the walls of the room, and of what [open enclosures](#radiation-between-surfaces) see outside |
 | `flux` | Heat flux through surfaces, positive into the body |
 | `source` | Heat released per volume of a region |
 | `transient` | Time axis, see [below](#transient-problems). Without it, the problem is steady |
@@ -91,6 +91,30 @@ glue = 5000.0                   # W/(m² K)
 Ties also work between parts from one file. Parts that touch without a tie are an error if nodes lie at the same place, and stay separate otherwise. In messages and results, the numbers of nodes and elements of each further file continue after the largest one of the files before.
 
 The program prints the area that each tie covers and the largest gap. Compare the area with what you expect, because faces that are too far apart stay open.
+
+### Radiation between surfaces
+
+Surfaces that see each other exchange radiation in an [enclosure](surface-radiation.md):
+
+```toml
+[enclosures.housing]
+emissivities = { lid_inside = 0.1, walls = 0.1, chip = 0.9 }
+
+[enclosures.fins]
+open = true
+emissivities = { fin_sides = 0.85, base = 0.85 }
+
+[cases.operation]
+surroundings = { fins = "20 °C" }
+```
+
+| Entry | Meaning |
+|---|---|
+| `enclosures` | Name of each enclosure with its settings |
+| `emissivities` | Emissivity, above 0 and at most 1, of every surface that sees another one of the enclosure. A surface belongs to one enclosure at most, and not to `radiation` at the same time. It can have convection |
+| `open` | `true` if radiation escapes and comes in from outside. Every load case then gives the temperature there in `surroundings`, under the name of the enclosure. Without the entry, the enclosure is closed, and an opening is an error |
+
+The program prints for every open enclosure how much of the radiation of each surface goes directly to the surroundings. Compare it with what you expect, because a forgotten surface lets radiation pass that it should stop. For a closed one, it prints how accurate the view factors are.
 
 ### Transient problems
 
@@ -230,7 +254,7 @@ Support faces of such regions by surfaces. A set of nodes, from a curve or point
 | `<case>.vtu` | Steady: mesh, temperature `T` in K, displacement `u` in m, `stress` and the equivalent stress `von_mises` in Pa, for ParaView. Also the mean stress in each element, `element_stress` and `element_von_mises` |
 | `<case>-0001.vtu`, … | Transient: the same for each output time |
 | `<case>.pvd` | Transient: list of these files with their times. Open it in ParaView to see all of them as an animation |
-| `report.json` | Per case: lowest and highest temperature, heat into the body through each surface and from each region, heat through each joint, and how well the solution satisfies the equations. Steady with radiation: also the largest change of a temperature in each [iteration](heat-conduction.md#radiation-to-the-surroundings), under `corrections`. Transient: these values for each output time, and the number of steps. With supports: under `deformation`, the largest displacement, the forces in N on the body, and for each region the extreme stresses in Pa |
+| `report.json` | For each enclosure: the number of faces, and the share of the radiation of each surface that reaches no other one. Per case: lowest and highest temperature, heat into the body through each surface and from each region, heat through each joint, and how well the solution satisfies the equations. Steady with radiation: also the largest change of a temperature in each [iteration](heat-conduction.md#radiation-to-the-surroundings), under `corrections`. Transient: these values for each output time, and the number of steps. With supports: under `deformation`, the largest displacement, the forces in N on the body, and for each region the extreme stresses in Pa |
 | `nodal.csv` | Temperature and displacement at every node, all cases and output times in one file. The time of a steady solution is 0. A node of a joint has one row for each region it belongs to, with the name in `region` |
 
 Heat through a joint, under `conductance`, is positive if it leaves the part whose region comes first in the mesh file. It stays in the body and does not count in the balance.

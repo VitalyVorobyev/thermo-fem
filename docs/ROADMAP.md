@@ -162,9 +162,9 @@ factorized matrix stays sparse and symmetric. Steady, transient, and response at
 
 - [x] View factors of parallel and perpendicular plates, discs and concentric spheres: closed forms within 1e-3, absolute. *4.3e-5 at most*
 - [x] The same with a blocking plate: within 1e-3 of a closed form or a separate integration, confirmed by ray casting. *4.2e-4 at most, mostly from polygons instead of circles*
-- [x] Sums of a closed enclosure within 1e-3 for every face, reciprocity within 1e-12. *6.4e-4 with the covered area, exact by construction*
+- [x] Sums of a closed enclosure within 1e-3 for every face, reciprocity within 1e-12. *8.0e-4 at most with exact coordinates, and below 1e-3 in 189 cases with rounded ones; reciprocity exact by construction*
 - [x] Heat flow between concentric spheres and through a radiation shield: closed form within 0.5 %. *0.36 % and 0.01 %; the facets of curved faces have less area than the sphere*
-- [ ] Closed cavity against CalculiX, with a tolerance derived from its approximate view factors before comparing.
+- [x] Closed cavity against CalculiX, with a tolerance derived from its approximate view factors before comparing. *8.4e-4 of the range, limit 1e-3; 6e-7 against a separate program with exact factors*
 - [x] 10 000 faces in under 30 s and 4 GB on an Apple M4 Pro. *19 s on a loaded computer, 0.4 GB for the factors (`just bench`); curved faces count as four*
 
 ## 12. Inertia relief

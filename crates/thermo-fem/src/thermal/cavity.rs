@@ -86,6 +86,10 @@ impl<'a> Cavity<'a> {
         Ok(cavity)
     }
 
+    pub(super) fn factors(&self) -> &ViewFactors {
+        self.exchange.factors()
+    }
+
     pub(super) fn surfaces(&self) -> &[CavitySurface<'a>] {
         &self.surfaces
     }
