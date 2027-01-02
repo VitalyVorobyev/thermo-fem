@@ -56,6 +56,7 @@ fn model<const K: usize, const F: usize, const P: usize>(
         film_coefficients: named(films),
         prescribed: prescribed.into_iter().map(str::to_owned).collect(),
         conductances: BTreeMap::new(),
+        enclosures: BTreeMap::new(),
     }
 }
 

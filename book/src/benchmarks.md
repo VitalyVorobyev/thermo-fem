@@ -69,12 +69,30 @@ program that cuts shadows out of polygons, confirmed by ray casting.
 | Discs with radii 1 and 1.5, with a smaller disc between them | 0.32790 | 2.8e-4 |
 | Rings around a cylinder that joins them (C-53) | 0.20359 | 4.2e-4 |
 | Plates with a slit between them, a tenth of their side wide * | 0.02642 | 3.6e-6 |
-| Box that stands on a plate, seen from a second plate * | 0.08132 | 2.6e-5 |
+| Box that stands on a plate, seen from a second plate * | 0.08132 | 5.5e-6 |
+| Plates at a fifth of their side, with a spacer of 0.5 and 0.9 of their side that touches both or cuts into both * | 0.36131, 0.02161 | 1.1e-5 |
 | Side of a chip of 0.01 x 0.01 x 0.003 beside a taller part, to a coarse floor, from ray casting | 0.36966 | 1e-4 |
 | Plates at 1/10 and 1/50 of their side, with a shield between them that leaves 0.03 open at the edges, from ray casting | 0.03047, 0.08193 | 7.7e-4 |
 | Ten pairs of walls in an L-shaped room * | 0 to 0.32900 | 2.5e-6 |
 
 The discs with a smaller one between them and the rings differ mostly by their shape: the disc is 0.01 thick, and circles are polygons. In closed rooms, the factors of every single face and its covered share add up to 1 within 6.4e-4. This includes 10 000 faces, a chip of 0.01 on a floor of one cell, and eight thin fins between such walls.
+
+### Exchange between surfaces
+
+[Radiation between surfaces](surface-radiation.md) with conduction in the parts, for emissivities from 0.02 to 1 and temperatures from 4 K to 1500 K. The expected values follow from Hottel's network of resistances or, with openings and more than two surfaces, from separate programs.
+
+| Case | Largest error |
+|---|---|
+| Heat between plates at a small distance, with their conduction | 5e-5 |
+| Heat between concentric spheres, whose facets are scaled to the area of the sphere | 4.5e-4 |
+| The same with the facets inside the sphere, 128 curved triangles each, and conduction in both shells | 3.6e-3 |
+| Heat through one and two radiation shields between concentric spheres | 1e-4 |
+| Heat from a cubic cavity with black or grey walls to the surroundings, 8 x 8 cells per side | 7e-4 |
+| All seven heat flows in a grey room with a box that casts shadows | 2e-5 of the largest |
+| Order in time of bodies, a shield and an open cup that cool down, against their differential equations | 2.0 to 2.1 |
+| Order of convergence of the temperature, both element types, against a manufactured solution | 2.0 to 2.3 |
+
+If all surfaces have the same temperature, they exchange nothing, within rounding. The linear response agrees with differences of two solutions.
 
 ## Thermal NAFEMS cases
 

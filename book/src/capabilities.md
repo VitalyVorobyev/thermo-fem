@@ -53,7 +53,7 @@ Surfaces can [radiate to surroundings](heat-conduction.md#radiation-to-the-surro
 The solution takes a few Newton steps, and the result lists how much each one changed the temperature. If they do not converge, this is an error.
 
 - Emissivity is constant over each surface and does not depend on temperature or wavelength.
-- Surfaces do not exchange radiation with each other in a solution. Their [view factors](surface-radiation.md) can be calculated from Rust.
+- From Rust, surfaces can also [exchange radiation with each other](surface-radiation.md#use), in closed or open enclosures, with reflection and shadows, steady or transient. At most 30 000 faces can see each other. Like all radiation here, it is grey. Problem files do not have this yet.
 - From Rust, the [linear response](heat-conduction.md#linear-response) to a small change of the loads can be calculated at a steady solution.
 
 ### Joints

@@ -1,6 +1,7 @@
-//! View factors between surfaces that see each other through empty space (book chapter "Radiation between surfaces").
+//! Surfaces that see each other through empty space, and the view factors between them (book chapter "Radiation between surfaces").
 
 mod contact;
+mod exchange;
 mod geometry;
 mod shadow;
 
@@ -11,9 +12,42 @@ use rayon::prelude::*;
 use crate::element::{TET4_FACES, TET10_FACES};
 use crate::integrate::length;
 use crate::mesh::{Elements, Face, Mesh};
-use contact::covered_area;
+use contact::{Covered, covered};
+pub(crate) use exchange::Exchange;
 use geometry::{Polygon, Triangle, Vector, cross, exchange_area, minus};
 use shadow::{Blocker, Blockers, Side, Work, visible_part};
+
+/// Opaque surfaces that exchange radiation with each other through empty space. They are grey and reflect the same in all directions.
+///
+/// Every outer face of the mesh can block the view, so all surfaces that see each other belong to the enclosure.
+///
+/// ```
+/// use thermo_fem::enclosure::Enclosure;
+///
+/// let housing = Enclosure::closed([("walls", 0.1), ("lens", 0.9)]);
+/// assert!(!housing.is_open);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Enclosure {
+    /// Emissivity `ε`, above 0 and up to 1, of every surface. The rest `1 - ε` is reflected.
+    pub emissivities: BTreeMap<String, f64>,
+    /// Whether radiation escapes to surroundings and comes from them, wherever a face does not see the surfaces.
+    pub is_open: bool,
+}
+
+impl Enclosure {
+    /// Surfaces that only see each other, with their emissivities.
+    pub fn closed<Name: Into<String>>(emissivities: impl IntoIterator<Item = (Name, f64)>) -> Self {
+        let emissivities = emissivities.into_iter().map(|(name, value)| (name.into(), value)).collect();
+        Self { emissivities, is_open: false }
+    }
+
+    /// Surfaces that see each other and surroundings, with their emissivities. A load case gives the temperature of the surroundings under the name of the enclosure.
+    pub fn open<Name: Into<String>>(emissivities: impl IntoIterator<Item = (Name, f64)>) -> Self {
+        Self { is_open: true, ..Self::closed(emissivities) }
+    }
+}
 
 /// The view factors of an enclosure cannot be calculated.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -122,9 +156,11 @@ impl ViewFactors {
             first.push(triangles.len());
         }
         let outer = shape.outer(&faces, &first);
-        let all: Vec<Triangle> = outer.iter().map(|blocker| blocker.triangle).collect();
-        let covered =
-            triangles.par_iter().map(|triangle| covered_area(triangle, &all, tolerance)).collect::<Vec<_>>();
+        let covered = triangles
+            .par_iter()
+            .enumerate()
+            .map(|(i, triangle)| covered(i, triangle, &outer, tolerance))
+            .collect::<Vec<_>>();
         let blockers = Blockers::new(shape.blockers(outer, &triangles));
 
         let mut exchange = vec![0.0; faces.len() * (faces.len() + 1) / 2];
@@ -146,7 +182,8 @@ impl ViewFactors {
                     let mut error = 0.0;
                     for i in first[row]..first[row + 1] {
                         for j in first[column]..first[column + 1] {
-                            let [found, uncertain] = between([i, j], &triangles, &blockers, tolerance, work);
+                            let [found, uncertain] =
+                                between([i, j], &triangles, &covered, &blockers, tolerance, work);
                             *value += found;
                             error += uncertain;
                         }
@@ -162,6 +199,7 @@ impl ViewFactors {
             first.windows(2).map(|ends| of_triangles[ends[0]..ends[1]].iter().sum()).collect()
         };
         let areas = of_faces(&triangles.iter().map(|triangle| triangle.area).collect::<Vec<_>>());
+        let covered = of_faces(&covered.iter().map(|covered| covered.area).collect::<Vec<_>>());
         let mut errors = vec![0.0; faces.len()];
         for (row, all) in uncertain.iter().enumerate() {
             for &(column, error) in all {
@@ -172,7 +210,7 @@ impl ViewFactors {
             }
         }
         let uncertainty = errors.iter().zip(&areas).map(|(error, area)| error / area).fold(0.0, f64::max);
-        Ok(Self { surfaces: ranges, areas, exchange, covered: of_faces(&covered), uncertainty })
+        Ok(Self { surfaces: ranges, areas, exchange, covered, uncertainty })
     }
 
     /// Number of faces of all surfaces.
@@ -203,7 +241,7 @@ impl ViewFactors {
 
     /// Share of the surface `from` that lies on or inside another part. Nothing can be seen from there, so this share is missing in the sum of its factors. Without a surface of this name, nothing.
     ///
-    /// Where flat faces lie on each other, it is exact. Where parts cut into each other, it is accurate to about 1 % of the faces concerned. Parts with a gap between them, however small, do not cover each other.
+    /// It is exact for the flat triangles, whether parts lie on each other or cut into each other. Parts with a gap between them, however small, do not cover each other.
     pub fn covered(&self, from: &str) -> Option<f64> {
         let rows = self.surfaces.get(from)?;
         let [area, covered] =
@@ -227,7 +265,7 @@ impl ViewFactors {
     }
 
     /// `A_i F_ij = A_j F_ji` in m².
-    fn exchange_area(&self, i: usize, j: usize) -> f64 {
+    pub(crate) fn exchange_area(&self, i: usize, j: usize) -> f64 {
         let (row, column) = (i.max(j), i.min(j));
         self.exchange[row * (row + 1) / 2 + column]
     }
@@ -237,11 +275,15 @@ impl ViewFactors {
 fn between<'b>(
     pair: [usize; 2],
     triangles: &[Triangle],
+    covered: &[Covered],
     blockers: &'b Blockers,
     tolerance: f64,
     work: &mut Work<'b>,
 ) -> [f64; 2] {
     let [a, b] = pair.map(|index| &triangles[index]);
+    if pair.iter().any(|&index| covered[index].area >= triangles[index].area) {
+        return [0.0; 2];
+    }
     let (Some(part_a), Some(part_b)) = (in_front(a, b, tolerance), in_front(b, a, tolerance)) else {
         return [0.0; 2];
     };
@@ -250,7 +292,7 @@ fn between<'b>(
     if value == 0.0 {
         return [0.0; 2];
     }
-    let side = |index, triangle, part| Side { index, triangle, part };
+    let side = |index: usize, triangle, part| Side { index, triangle, part, covered: &covered[index] };
     let sides = [side(pair[0], a, &part_a), side(pair[1], b, &part_b)];
     visible_part(blockers, sides, value, tolerance, work)
 }

@@ -34,6 +34,9 @@ const SUFFICIENT_DECREASE: f64 = 1e-4;
 /// Shortest part of a step that is worth taking.
 const SHORTEST_STEP: f64 = 0.1;
 
+/// The same with radiation between surfaces. If radiation alone holds a part, the temperature can be far below the solution.
+const SHORTEST_RADIATING_STEP: f64 = 1e-3;
+
 /// The same with a heat capacity that depends on the temperature. At a peak, only short steps help: without the conductivity, the derivative is exact.
 const SHORTEST_STORING_STEP: f64 = 1e-4;
 
@@ -444,6 +447,17 @@ fn first_outside<V: ReferenceElement<3, N>, const N: usize>(
     })
 }
 
+/// Change of a temperature in K whose fourth power grows by `4 T³ step`.
+///
+/// If radiation alone holds a part, its equation is linear in `T⁴`, and from a low start this comes much closer to the solution than `step`, which can be a hundred times too long.
+/// Downwards, `step` itself is never too long.
+fn radiated(temperature: f64, step: f64) -> f64 {
+    if step <= 0.0 || temperature <= 0.0 {
+        return step;
+    }
+    temperature * (0.25 * (4.0 * step / temperature).ln_1p()).exp_m1()
+}
+
 /// Accuracy of a step after one that changed the properties by `last_change`. The error of an exact step would be about the square of this, so more would be wasted.
 fn step_tolerance(last_change: f64) -> f64 {
     (0.1 * last_change * last_change).clamp(TOLERANCE, USEFUL_REDUCTION)
@@ -452,12 +466,14 @@ fn step_tolerance(last_change: f64) -> f64 {
 /// Derivative of the equations at a temperature, for the free unknowns.
 pub(super) struct Derivative<'s, 'a> {
     pub system: &'s System<'a>,
-    /// Matrix for all nodes at this temperature, without the change of the conductivity.
+    /// Matrix for all nodes at this temperature, without the change of the conductivity and what surfaces receive from each other.
     pub symmetric: &'s SymmetricMatrix,
     pub weight: f64,
     /// Relative to `reference`.
     pub temperature: &'s [f64],
     pub reference: f64,
+    /// Whether the gradients of the temperature mean something, and with them the change of the conductivity. At a uniform start, they do not.
+    pub has_gradients: bool,
 }
 
 impl Derivative<'_, '_> {
@@ -466,7 +482,10 @@ impl Derivative<'_, '_> {
         let Self { system, weight, temperature, reference, .. } = self;
         let field = Field { variable: &system.variable, temperature, reference: *reference };
         let mut sum = vec![0.0; direction.len()];
-        for_elements!(conduction, system.mesh, add_change(field, &mut sum, *weight, direction));
+        if self.has_gradients && !system.variable.is_empty() {
+            for_elements!(conduction, system.mesh, add_change(field, &mut sum, *weight, direction));
+        }
+        system.add_enclosed_change(temperature, *reference, direction, -weight, &mut sum);
         sum
     }
 
@@ -492,7 +511,7 @@ impl Derivative<'_, '_> {
         gmres(apply, start, tolerance).map(|found| (found.values, found.reduction))
     }
 
-    /// Step of Newton's method. `start` is the step without the change of the conductivity, which is returned if the exact one cannot be found. Long steps are then shortened or rejected by
+    /// Step of Newton's method. `start` is the step with the symmetric matrix alone, which is returned if the exact one cannot be found. Long steps are then shortened or rejected by
     /// [`damped_length`](System::damped_length), and the residual of the result is checked in any case.
     /// `last_change` is the relative change of the conductivity by the step before, or 0 for the full accuracy.
     pub(super) fn step(
@@ -662,7 +681,7 @@ impl System<'_> {
 
     /// Solves the equations of one stage of a time step from `temperature`, which has the prescribed values. Returns the number of factorizations.
     ///
-    /// Like [`solve_stage`](Self::solve_stage), but for properties that depend on the temperature. Every step uses the exact derivative, whatever temperature `factorization` belongs to: it only has to be close
+    /// Like [`solve_stage`](Self::solve_stage), but for properties that depend on the temperature and for radiation between surfaces. Every step uses the exact derivative, whatever temperature `factorization` belongs to: it only has to be close
     /// enough for the method of generalized minimal residuals to converge, and is replaced when it is not.
     pub(super) fn solve_variable_stage(
         &self,
@@ -703,7 +722,7 @@ impl System<'_> {
             let (current, start) = match solved {
                 Ok(solved) => solved,
                 Err(_) if !is_new => continue,
-                Err(error) if is_hardly_held(&error) && !is_second_attempt && !self.radiators.is_empty() => {
+                Err(error) if is_hardly_held(&error) && !is_second_attempt && self.radiates() => {
                     // In a very long step, only radiation holds the temperature, and hardly does so at a few kelvin.
                     is_second_attempt = true;
                     let warm = self.warm_start(stage.case, stage.time, temperature)?;
@@ -722,6 +741,7 @@ impl System<'_> {
                 weight: stage.weight,
                 temperature: &temperature[..],
                 reference,
+                has_gradients: true,
             };
             let mut step = None;
             // The last step must be accurate, whatever the step before it suggested.
@@ -794,7 +814,7 @@ impl System<'_> {
         direction.iter().map(|step| factor * step).enumerate().map(change).collect()
     }
 
-    /// Changes of the temperature by the part of the step `direction` to take, where `start` is the step without the change of the conductivity. The factorization turns what the equations lack into a
+    /// Changes of the temperature by the part of the step `direction` to take, where `start` is the step with the symmetric matrix alone. The factorization turns what the equations lack into a
     /// temperature, and this must decrease (book chapter "Heat conduction"). Nothing if only a tiny part
     /// would pass: then the start is too far from the solution.
     pub(super) fn damped_length(
@@ -805,10 +825,22 @@ impl System<'_> {
         (start, direction): (&[f64], &[f64]),
     ) -> Result<Option<Vec<f64>>, ThermalError> {
         let size = norm(start);
-        let shortest = if self.variable.storing.is_empty() { SHORTEST_STEP } else { SHORTEST_STORING_STEP };
+        let shortest = match (self.variable.storing.is_empty(), self.cavities.is_empty()) {
+            (false, _) => SHORTEST_STORING_STEP,
+            (true, false) => SHORTEST_RADIATING_STEP,
+            (true, true) => SHORTEST_STEP,
+        };
+        let reference = equations.case.reference;
         let mut factor = 1.0;
+        // With radiation between surfaces, every step is tried along the temperature and along its fourth power.
+        let mut is_curved = false;
         while factor >= shortest {
-            let change = self.transformed(temperature, equations.case.reference, factor, direction);
+            let mut change = self.transformed(temperature, reference, factor, direction);
+            if is_curved {
+                let radiated =
+                    |(change, here): (&mut f64, &f64)| *change = radiated(here + reference, *change);
+                change.iter_mut().zip(temperature).for_each(radiated);
+            }
             let change = self.elimination.tied(change);
             let net = self.net(equations, &moved(temperature, 1.0, &change))?;
             let net = self.elimination.reduce(&net);
@@ -817,7 +849,10 @@ impl System<'_> {
             if norm(&left.values) <= (1.0 - SUFFICIENT_DECREASE * factor) * size {
                 return Ok(Some(change));
             }
-            factor *= 0.5;
+            is_curved = !is_curved && !self.cavities.is_empty();
+            if !is_curved {
+                factor *= 0.5;
+            }
         }
         Ok(None)
     }

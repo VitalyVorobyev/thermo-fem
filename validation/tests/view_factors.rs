@@ -499,8 +499,7 @@ fn box_on_a_plate() {
     }
 }
 
-/// The same box, turned and sunk by 0.1 into the plate. Its sides cut through the faces of the plate, and a fifth of each is inside. No limit is known for the covered area from the points, which
-/// are about 1/40 of an edge apart.
+/// The same box, turned and sunk by 0.1 into the plate. Its sides cut through the faces of the plate, and a fifth of each is inside. All faces are flat, so the covered areas are exact.
 #[test]
 fn box_sunk_into_a_plate() {
     for degree in DEGREES {
@@ -511,8 +510,8 @@ fn box_sunk_into_a_plate() {
         let lower = cuboid(degree, "lower", [0.0, 0.0, -0.2], [1.0, 1.0, 0.0], [3, 3, 1]);
         let mesh = mesh(join([lower, moved(standing, turned)]));
         let factors = view_factors(&mesh, &["lower_z1", "box_x0", "box_z0", "box_z1"], &case);
-        check(&case, covered(&factors, "lower_z1"), 0.25, 5e-3);
-        check(&case, covered(&factors, "box_x0"), 0.2, 5e-3);
+        check(&case, covered(&factors, "lower_z1"), 0.25, 1e-9);
+        check(&case, covered(&factors, "box_x0"), 0.2, 1e-9);
         check(&case, covered(&factors, "box_z0"), 1.0, ROUNDING);
         check(&case, covered(&factors, "box_z1"), 0.0, ROUNDING);
     }
@@ -528,13 +527,36 @@ fn box_with_edges_in_the_plane_of_a_plate() {
             let lower = cuboid(degree, "lower", [0.0, 0.0, -0.2], [1.0, 1.0, 0.0], [cells, cells, 1]);
             let mesh = mesh(join([lower, part(standing, "box")]));
             let factors = view_factors(&mesh, &["lower_z1", "box_x0"], &case);
-            check(&case, covered(&factors, "lower_z1"), 0.25, 5e-3);
-            check(&case, covered(&factors, "box_x0"), 0.2, 5e-3);
+            check(&case, covered(&factors, "lower_z1"), 0.25, 1e-9);
+            check(&case, covered(&factors, "box_x0"), 0.2, 1e-9);
         }
     }
 }
 
-/// A shield between two plates leaves only a strip of 0.03 open at their edges. In large faces, no point of the integration rule is so close to an edge, and the result was 0. The expected values come from separate
+/// A spacer between two plates touches both. It blocks the view between the areas that it covers, although none of its sides is between them. In a second arrangement, it ends inside both plates.
+///
+/// The expected values come from a separate program. A ray between the plates passes the spacer exactly if its projection onto the plates passes the square, so the visible part is a polygon. Ray casting gives the same, with standard errors of 3e-5.
+#[test]
+fn spacer_between_plates() {
+    for (width, expected) in [(0.5, 0.361_31), (0.9, 0.021_61), (1.2, 0.0)] {
+        for (degree, cells) in [(Degree::Linear, 1), (Degree::Linear, 3), (Degree::Quadratic, 2)] {
+            for depth in [0.0, 0.03] {
+                let case = format!("spacer of {width}, {degree:?}, {cells} cells, {depth} deep");
+                let [low, high] = [0.5 - 0.5 * width, 0.5 + 0.5 * width];
+                let spacer =
+                    cuboid(degree, "spacer", [low, low, -depth], [high, high, 0.2 + depth], [2, 2, 1]);
+                let lower = cuboid(degree, "lower", [0.0, 0.0, -0.1], [1.0, 1.0, 0.0], [cells, cells, 1]);
+                let upper = cuboid(degree, "upper", [0.0, 0.0, 0.2], [1.0, 1.0, 0.3], [cells, cells, 1]);
+                let mesh = mesh(join([lower, upper, spacer]));
+                let factors = view_factors(&mesh, &["lower_z1", "upper_z0", "spacer_x0"], &case);
+                check(&case, covered(&factors, "lower_z1"), f64::min(width * width, 1.0), 1e-9);
+                check(&case, between(&factors, "lower_z1", "upper_z0"), expected, SHADOWED);
+            }
+        }
+    }
+}
+
+/// A shield between two plates leaves only a strip of 0.03 open at their edges. In large faces, no point of the integration rule is so close to an edge, and what passes there is easily missed. The expected values come from separate
 /// ray casting with 8e7 rays and have a standard error of 3e-5.
 #[test]
 fn gaps_beside_a_shield() {
@@ -545,7 +567,7 @@ fn gaps_beside_a_shield() {
             let shield = cuboid(Degree::Linear, "shield", [0.03, 0.03, low], [0.97, 0.97, high], [1; 3]);
             let mesh = facing(Degree::Linear, [UNIT; 2], distance, [cells; 2], vec![shield]);
             let factors = view_factors(&mesh, &FACING, &case);
-            check(&case, between(&factors, "lower_z1", "upper_z0"), expected, SHADOWED);
+            check(&case, between(&factors, "lower_z1", "upper_z0"), expected, 2e-4);
         }
     }
 }
@@ -571,6 +593,127 @@ fn room(height: f64, cells: usize) -> MeshData {
 /// Names of the six sides of a cuboid.
 fn sides(name: &str) -> impl Iterator<Item = String> {
     ["x0", "x1", "y0", "y1", "z0", "z1"].into_iter().map(move |side| format!("{name}_{side}"))
+}
+
+/// Three flush faces with steps between them. The first and the last one can be too far apart for contact, although both are in contact with the one between them.
+#[test]
+fn stacked_flush_faces() {
+    let steps = [0.0, 4e-11, 8e-11, 1.6e-10, 2.4e-10, -8e-11, -1.6e-10];
+    for (first, second) in steps.iter().flat_map(|&first| steps.map(|second| (first, second))) {
+        let case = format!("steps {first:e} and {second:e}");
+        let inserts = [[[0.3, 0.3, -0.1], [0.6, 0.7, first]], [[0.35, 0.25, -0.1], [0.7, 0.6, second]]];
+        let factors = furnished(&inserts, 1, &case);
+        // Of the three faces, as much is covered as lies in others: 0.12 and 0.1225 m² of the plate and the 0.075 m² that the inserts have in common, which two of the three lose.
+        let common = covered(&factors, "room_z0")
+            + 0.12 * covered(&factors, "box0_z1")
+            + 0.1225 * covered(&factors, "box1_z1");
+        check(&case, common, 0.12 + 0.1225, 1e-8);
+    }
+}
+
+/// View factors of all sides of a unit room and of the cuboids `boxes` in it, given by two corners. What the room should lose is lost nowhere: every face sends everything to the enclosure.
+fn furnished(boxes: &[[Vector; 2]], cells: usize, case: &str) -> ViewFactors {
+    let factors = furnished_with_noise(boxes, cells, 0.0, 0, case);
+    check_closed(&factors, case);
+    factors
+}
+
+/// The same with every coordinate of every part changed by up to `noise`, as if it were rounded. `seed` selects the random numbers.
+fn furnished_with_noise(
+    boxes: &[[Vector; 2]],
+    cells: usize,
+    noise: f64,
+    seed: u64,
+    case: &str,
+) -> ViewFactors {
+    let names: Vec<String> = (0..boxes.len()).map(|i| format!("box{i}")).collect();
+    let parts = names
+        .iter()
+        .zip(boxes)
+        .map(|(name, [low, high])| cuboid(Degree::Linear, name, *low, *high, [2, 2, 2]));
+    let mut data = join(parts.chain([room(1.0, cells)]));
+    let mut state = seed;
+    for coordinate in data.nodes.iter_mut().flatten() {
+        // Multiplier of Knuth's MMIX generator, whose upper bits are random enough.
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        *coordinate += noise * ((state >> 11) as f64 / (1_u64 << 52) as f64 - 1.0);
+    }
+    let all: Vec<String> = names.iter().map(String::as_str).chain(["room"]).flat_map(sides).collect();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    view_factors(&mesh(data), &all, case)
+}
+
+/// Parts that touch, with coordinates that are rounded. Whether a gap still counts as contact depends on the digits, but both faces must agree, or the radiation from one of them is lost.
+#[test]
+fn rounded_coordinates() {
+    check_rounded(&[1e-11, 5e-11, 3e-10], 1);
+}
+
+#[test]
+#[ignore = "slow: more digits and random numbers"]
+fn rounded_coordinates_in_many_cases() {
+    check_rounded(&[1e-13, 1e-12, 1e-11, 3e-11, 5e-11, 1e-10, 3e-10, 1e-9, 1e-7], 3);
+}
+
+fn check_rounded(noises: &[f64], seeds: u64) {
+    let on_the_floor = [[0.3, 0.3, 0.0], [0.6, 0.7, 0.3]];
+    let arrangements: [(&str, &[[Vector; 2]]); 7] = [
+        ("box", &[on_the_floor]),
+        ("column", &[[[0.3, 0.3, 0.0], [0.6, 0.7, 1.0]]]),
+        ("stack", &[on_the_floor, [[0.35, 0.4, 0.3], [0.7, 0.65, 0.5]]]),
+        ("insert", &[[[0.3, 0.3, -0.1], [0.6, 0.7, 0.0]]]),
+        ("overlapping", &[[[0.2, 0.2, 0.0], [0.6, 0.6, 0.3]], [[0.5, 0.3, 0.1], [0.8, 0.5, 0.3]]]),
+        ("three in a plane", &[[[0.3, 0.3, -0.1], [0.6, 0.7, 0.0]], [[0.35, 0.25, -0.1], [0.7, 0.6, 0.0]]]),
+        ("at a wall", &[[[0.8, 0.6, 0.1], [1.0, 1.1, 0.6]], [[0.9, 0.4, 0.5], [1.0, 0.9, 1.0]]]),
+    ];
+    let mut failed = Vec::new();
+    for (name, boxes) in arrangements {
+        for &noise in noises {
+            for seed in 0..seeds {
+                let case = format!("{name}, rounded to {noise:e}, seed {seed}");
+                let factors = furnished_with_noise(boxes, 1, noise, seed, &case);
+                let deficit = factors.largest_deficit();
+                if deficit > SUM {
+                    println!("{case}: deficit {deficit:.1e}");
+                    failed.push(case);
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} cases: {failed:?}", failed.len());
+}
+
+/// A box above the floor with a gap from far below to far above the rounding of coordinates. Through a gap that counts as open, the floor sees the box where it would else be covered.
+#[test]
+fn smallest_gaps() {
+    for cells in [1, 3] {
+        for gap in [0.0, 1e-12, 5e-12, 9e-12, 1.1e-11, 2e-11, 9e-11, 1.1e-10, 2e-10, 1e-9, 1e-6] {
+            let case = format!("gap of {gap:e}, {cells} cells");
+            let lying = [[0.3, 0.3, gap], [0.6, 0.7, 0.3]];
+            let factors = furnished(&[lying], cells, &case);
+            let below = covered(&factors, "room_z0") + between(&factors, "room_z0", "box0_z0");
+            check(&case, below, 0.12, 1e-6);
+            // Another one through floor and ceiling cuts into a box that ends at a gap below the ceiling.
+            let through = [[0.1, 0.1, -0.05], [0.5, 0.9, 1.05]];
+            furnished(&[through, [[0.47, 0.2, -0.05], [0.8, 0.8, 1.0 - gap]]], cells, &case);
+        }
+    }
+}
+
+/// Parts that are sunk into others until their faces are flush, exactly or with a small step up or down. The common area radiates once.
+#[test]
+fn flush_faces() {
+    let steps = [0.0, 2e-11, -2e-11, 8e-11, -8e-11, 2e-10, -2e-10];
+    for (cells, step) in [1, 3].into_iter().flat_map(|cells| steps.map(|step| (cells, step))) {
+        let case = format!("flush, {cells} cells, step of {step:e}");
+        let factors = furnished(&[[[0.3, 0.3, -0.1], [0.6, 0.7, step]]], cells, &case);
+        let common = covered(&factors, "room_z0") + 0.12 * covered(&factors, "box0_z1");
+        check(&case, common, 0.12, 1e-9);
+        let overlapping = [[[0.2, 0.2, 0.0], [0.6, 0.6, 0.3]], [[0.5, 0.3, 0.1], [0.8, 0.5, 0.3 + step]]];
+        let factors = furnished(&overlapping, cells, &case);
+        let common = 0.16 * covered(&factors, "box0_z1") + 0.06 * covered(&factors, "box1_z1");
+        check(&case, common, 0.02, 1e-9);
+    }
 }
 
 /// A chip of 0.01 x 0.01 x 0.003 and another part beside it on the floor of a unit room, which is a single cell wide. From the whole floor, hardly any point sees where the exchange takes place. The expected values come

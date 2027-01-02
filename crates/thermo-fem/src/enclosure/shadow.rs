@@ -1,6 +1,7 @@
 //! Which part of a triangle can be seen from another one, past the faces of the bodies (book chapter "Radiation between surfaces").
 
-use super::geometry::{Plane, Polygon, Triangle, Vector, cross, minus};
+use super::contact::{CONTACT, Covered};
+use super::geometry::{Plane, Polygon, Triangle, Vector, cross, exchange_area, minus};
 use crate::element::quadrature::{QuadraturePoint, TRI_3, TRI_7};
 use crate::integrate::dot;
 
@@ -130,9 +131,12 @@ const MAX_PARTS: usize = 400;
 /// Number of parts above which the result from one triangle counts if the other one is known to be inaccurate. Before, both must agree, because all points of one may miss a small shadow.
 const ENOUGH_PARTS: usize = 10;
 
-/// Number of blockers above which a few points decide whether anything can be seen at all, if the unobstructed `A F` is below [`SMALL`] times the smaller area. This saves most of the time for fine meshes.
+/// Number of blockers above which a few points decide whether anything can be seen at all, if the unobstructed `A F` is below [`SMALL`] times the smaller area. This saves most of the time for fine meshes. Not for triangles that are partly covered, where all of these points may be on the covered area.
 const MANY: usize = 12;
 const SMALL: f64 = 1e-2;
+
+/// Largest number of uncovered pieces of a triangle that are integrated one by one. Otherwise, the points of the whole triangle are distributed over them.
+const MAX_PIECES: usize = 32;
 
 /// Buffers that are used again for every pair.
 #[derive(Default)]
@@ -149,13 +153,14 @@ pub(super) struct Side<'t> {
     pub index: usize,
     pub triangle: &'t Triangle,
     pub part: &'t Polygon,
+    pub covered: &'t Covered,
 }
 
 /// Part of a triangle with the radiation from there that reaches the other one and that would do so if nothing were between, by the rule and by the coarser one.
 struct Part {
     triangle: Triangle,
     sums: [[f64; 2]; 2],
-    /// Whether a point of [`PROBES`] contradicts the others, which see everything or nothing.
+    /// Whether a point of [`PROBES`] contradicts the others, which see almost everything or almost nothing.
     is_missed: bool,
 }
 
@@ -169,10 +174,16 @@ const PROBED: f64 = 1e-3;
 /// Share of what would reach the other triangle from a part that counts as its error if something is missed there.
 const MISSED: f64 = 0.1;
 
-/// Share that can be seen from one side.
+/// Share of the radiation from a point below which a difference is rounding.
+const ROUNDING: f64 = 1e-6;
+
+/// If a point of [`PROBES`] sees, or does not see, so many times the share that the rule has found, the rule has missed something.
+const CONTRADICTION: f64 = 10.0;
+
+/// What one side sees, as `A F` in m².
 struct Estimate {
     /// Nothing if the side has no points.
-    share: Option<f64>,
+    found: Option<f64>,
     /// In m².
     error: f64,
 }
@@ -194,11 +205,14 @@ impl Sampled {
 
     /// `value` is the exact `A F` with nothing between. If points are too far apart to notice where most of the radiation comes from, their sum misses it.
     fn estimate(&self, value: f64) -> Estimate {
-        let Some(share) = self.share() else { return Estimate { share: None, error: value } };
+        let Some(share) = self.share() else { return Estimate { found: None, error: value } };
         let all: f64 = self.0.iter().map(|part| part.sums[0][1]).sum();
         let errors: f64 = self.0.iter().map(|part| Self::error_of(part, share)).sum();
         let is_mixed = self.0.iter().any(|part| part.is_missed || part.sums[0][0] != share * part.sums[0][1]);
-        Estimate { share: Some(share), error: errors + if is_mixed { (all - value).abs() } else { 0.0 } }
+        Estimate {
+            found: Some(share * value),
+            error: errors + if is_mixed { (all - value).abs() } else { 0.0 },
+        }
     }
 
     /// Divides the parts with the largest errors. Those of the sum without shadows count too, because shadows could be missed there.
@@ -222,6 +236,8 @@ fn add(sum: [f64; 2], part: [f64; 2]) -> [f64; 2] {
 /// Two triangles with the faces that can be between them.
 struct View<'w, 't, 'b> {
     sides: [Side<'t>; 2],
+    /// What is not covered of the part of each side.
+    uncovered: [&'w [Polygon]; 2],
     candidates: &'w [&'b Blocker],
     visible: &'w mut Vec<Polygon>,
     next: &'w mut Vec<Polygon>,
@@ -235,8 +251,13 @@ impl View<'_, '_, '_> {
         if to.triangle.front().height(x) <= self.tolerance {
             return None;
         }
+        let all = to.part.seen_from(x, from.triangle.normal);
+        // The part around the point can end in the plane of the other triangle. Then none of its faces is between them. In the same way, nothing is in front of area of the other triangle that is flush with another face.
+        if from.covered.hides(x) {
+            return Some([0.0, all]);
+        }
         self.visible.clear();
-        self.visible.push(*to.part);
+        self.visible.extend(self.uncovered[1 - side]);
         for face in self.candidates {
             subtract_shadow(&face.triangle, x, self.tolerance, self.visible, self.next);
             if self.visible.is_empty() {
@@ -244,7 +265,7 @@ impl View<'_, '_, '_> {
             }
         }
         let free: f64 = self.visible.iter().map(|part| part.seen_from(x, from.triangle.normal)).sum();
-        Some([free, to.part.seen_from(x, from.triangle.normal)])
+        Some([free, all])
     }
 
     /// The same in m² from a part of the triangle, with the rule and with the coarser one.
@@ -263,14 +284,16 @@ impl View<'_, '_, '_> {
     fn sample(&mut self, side: usize, triangle: Triangle, is_probed: bool) -> Part {
         let sums = self.sums(side, &triangle, TRI_7.points);
         let [free, all] = sums[0];
-        let mut is_missed = false;
-        if is_probed && (free == 0.0 || free == all) {
-            is_missed = PROBES.iter().filter_map(|&xi| self.seen_from(side, triangle.at(xi))).any(|seen| {
-                let other = if free == 0.0 { seen[0] } else { seen[1] - seen[0] };
-                // Far less than that is rounding.
-                other > 1e-6 * seen[1]
-            });
-        }
+        // Share of what the points see that the others do not, or the other way round.
+        let is_mostly_free = free > 0.5 * all;
+        let rare = |[free, all]: [f64; 2]| if is_mostly_free { all - free } else { free };
+        let expected = ROUNDING + CONTRADICTION * rare([free, all]) / all;
+        let is_missed = is_probed
+            && expected < 1.0
+            && PROBES
+                .iter()
+                .filter_map(|&xi| self.seen_from(side, triangle.at(xi)))
+                .any(|seen| rare(seen) > expected * seen[1]);
         Part { triangle, sums, is_missed }
     }
 }
@@ -290,14 +313,35 @@ pub(super) fn visible_part<'b>(
     planes.extend(sides.map(|side| side.triangle.front()));
     blockers.inside(planes, tolerance, candidates);
     candidates.retain(|face| !sides.iter().any(|side| face.index == Some(side.index)));
-    if candidates.is_empty() {
+    let is_covered = sides.iter().any(|side| !side.covered.is_empty());
+    if candidates.is_empty() && !is_covered {
         return [value, 0.0];
     }
 
-    let mut view = View { sides, candidates, visible, next, tolerance };
-    let whole = sides.map(|side| side.part.triangles());
+    let uncovered = [0, 1].map(|side| {
+        let front = sides[1 - side].triangle.front();
+        let pieces = sides[side].covered.free.as_ref()?;
+        Some(pieces.iter().filter_map(|piece| piece.cut(&front, tolerance)[0]).collect::<Vec<_>>())
+    });
+    // Pieces of each side, and the unobstructed `A F` from there, which is exact. Covered area has no points, if there are only a few pieces.
+    let [(first, from_first), (second, from_second)] = [0, 1].map(|side| {
+        let (own, other) = (sides[side], sides[1 - side]);
+        let Some(free) = uncovered[side].as_ref().filter(|free| free.len() <= MAX_PIECES) else {
+            return (own.part.triangles(), value);
+        };
+        let values =
+            free.iter().map(|piece| exchange_area([own.triangle, other.triangle], [piece, other.part], true));
+        (free.iter().flat_map(Polygon::triangles).collect(), values.sum())
+    });
+    let uncovered =
+        [0, 1].map(|side| uncovered[side].as_deref().unwrap_or(std::slice::from_ref(sides[side].part)));
+    let mut view = View { sides, uncovered, candidates, visible, next, tolerance };
+    let (whole, values) = ([first, second], [from_first, from_second]);
+    if values.contains(&0.0) {
+        return [0.0; 2];
+    }
     let smaller = f64::min(sides[0].triangle.area, sides[1].triangle.area);
-    if candidates.len() > MANY && value < SMALL * smaller {
+    if candidates.len() > MANY && !is_covered && value < SMALL * smaller {
         let mut few = |side: usize| {
             let parts = whole[side].iter().map(|part| view.sums(side, part, TRI_3.points)[0]);
             parts.fold([0.0; 2], add)
@@ -313,21 +357,21 @@ pub(super) fn visible_part<'b>(
     });
     let accuracy = ACCURACY * smaller;
     loop {
-        let found = [0, 1].map(|side| sampled[side].estimate(value));
+        let estimates = [0, 1].map(|side| sampled[side].estimate(values[side]));
         // From a large triangle next to a small one, the few places that matter are hard to find. So one side is enough, if the other one agrees within its own error.
-        let (best, other) =
-            if found[0].error <= found[1].error { (&found[0], &found[1]) } else { (&found[1], &found[0]) };
-        // A part as thin as the rounding errors has no points.
-        let Some(share) = best.share else { return [value, 0.0] };
-        let difference = other.share.map_or(0.0, |other| (share - other).abs() * value);
+        let [first, second] = &estimates;
+        let (best, other) = if first.error <= second.error { (first, second) } else { (second, first) };
+        // A part as thin as the rounding errors has no points, nor do faces in contact. What is not covered remains.
+        let Some(found) = best.found else { return [f64::min(values[0], values[1]), 0.0] };
+        let difference = other.found.map_or(0.0, |other| (found - other).abs());
         let is_divided = sampled.iter().any(|parts| parts.0.len() > ENOUGH_PARTS);
         let allowed = if is_divided { other.error } else { 0.0 };
         let error = best.error.max(difference - allowed);
         if error <= accuracy {
-            return [share * value, 0.0];
+            return [found, 0.0];
         }
         if sampled.iter().all(|parts| parts.0.is_empty() || parts.0.len() >= MAX_PARTS) {
-            return [share * value, error];
+            return [found, error];
         }
         for (side, parts) in sampled.iter_mut().enumerate().filter(|(_, parts)| parts.0.len() < MAX_PARTS) {
             parts.divide(|triangle| view.sample(side, triangle, is_probed));
@@ -335,8 +379,7 @@ pub(super) fn visible_part<'b>(
     }
 }
 
-/// Takes what `blocker` hides from `x` away from the `visible` parts. A face also hides what is behind it if it is seen from inside its body: where a part stands on a surface, its other faces hide everything from the points
-/// that it covers.
+/// Takes what `blocker` hides from `x` away from the `visible` parts. A face also hides what is behind it if it is seen from inside its body.
 fn subtract_shadow(
     blocker: &Triangle,
     x: Vector,
@@ -344,9 +387,11 @@ fn subtract_shadow(
     visible: &mut Vec<Polygon>,
     next: &mut Vec<Polygon>,
 ) {
+    // Within this distance, a face does not hide another one, but covers it or is flush with it.
+    let contact = CONTACT * tolerance;
     let mut front = blocker.front();
     let height = front.height(x);
-    if height.abs() <= tolerance {
+    if height.abs() <= contact {
         return;
     }
     // The shadow is behind the blocker and within the three planes through its edges and `x`. These expect its corners in counterclockwise order, seen from `x`.
@@ -360,7 +405,9 @@ fn subtract_shadow(
         let size = dot(normal, normal).sqrt();
         Plane::through(x, normal.map(|value| value / size))
     };
-    let planes = [front.flipped(), side(a, b), side(b, c), side(c, a)];
+    let mut behind = front.flipped();
+    behind.offset += contact;
+    let planes = [behind, side(a, b), side(b, c), side(c, a)];
     // Most blockers do not touch most parts.
     let is_outside = |part: &Polygon| {
         planes.iter().any(|plane| part.corners().iter().all(|&x| plane.height(x) <= tolerance))

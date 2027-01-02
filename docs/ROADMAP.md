@@ -157,13 +157,13 @@ matrices stay symmetric positive definite. Ties are declared, never guessed.
 
 ## 11. Radiation between surfaces
 
-Grey, diffuse surfaces in closed or open enclosures, with shadowing. View factors between faces; exchange is handled by an outer iteration, so that the
-matrix stays sparse and symmetric. Steady, transient, and response at an operating point.
+Grey, diffuse surfaces in closed or open enclosures, with shadowing. View factors between faces; the exact derivative of the exchange only acts inside GMRES, so that the
+factorized matrix stays sparse and symmetric. Steady, transient, and response at an operating point.
 
 - [x] View factors of parallel and perpendicular plates, discs and concentric spheres: closed forms within 1e-3, absolute. *4.3e-5 at most*
 - [x] The same with a blocking plate: within 1e-3 of a closed form or a separate integration, confirmed by ray casting. *4.2e-4 at most, mostly from polygons instead of circles*
 - [x] Sums of a closed enclosure within 1e-3 for every face, reciprocity within 1e-12. *6.4e-4 with the covered area, exact by construction*
-- [ ] Heat flow between concentric spheres and through a radiation shield: closed form within 0.5 %.
+- [x] Heat flow between concentric spheres and through a radiation shield: closed form within 0.5 %. *0.36 % and 0.01 %; the facets of curved faces have less area than the sphere*
 - [ ] Closed cavity against CalculiX, with a tolerance derived from its approximate view factors before comparing.
 - [x] 10 000 faces in under 30 s and 4 GB on an Apple M4 Pro. *19 s on a loaded computer, 0.4 GB for the factors (`just bench`); curved faces count as four*
 

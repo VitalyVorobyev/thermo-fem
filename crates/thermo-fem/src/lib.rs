@@ -60,7 +60,7 @@
 //! ```
 //!
 //! # Modules
-//! Most programs need only [`mesh`], [`material`], [`thermal`], [`elastic`], [`recover`] and [`surface`], and a solver from [`linsolve`]. [`enclosure`] has the view factors between surfaces. The
+//! Most programs need only [`mesh`], [`material`], [`thermal`], [`elastic`], [`recover`] and [`surface`], and a solver from [`linsolve`]. [`enclosure`] describes surfaces that radiate to each other. The
 //! modules [`assembly`] and [`element`] and the traits in [`linsolve`] are for solvers and evaluations of your own. They change more often between versions.
 
 pub mod assembly;

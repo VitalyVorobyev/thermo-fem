@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use super::{
     Before, Case, Derivative, HeatBalance, Instant, STEFAN_BOLTZMANN, SteadyTemperature, System,
-    TemperatureChange, ThermalError, ThermalLoads, face_array, integrate_surface,
+    TemperatureChange, ThermalError, ThermalLoads, face_array, integrate_facets, integrate_surface,
 };
 use crate::assembly::SymmetricMatrix;
 use crate::constraint::residual;
@@ -51,7 +51,7 @@ struct Iterate<'l> {
 struct Begin<'l> {
     case: Case<'l>,
     temperature: Vec<f64>,
-    /// For a uniform start, a second one that is used if radiation hardly holds the temperature at the first one.
+    /// For a uniform start, a second one that is used if radiation hardly holds the temperature at the first one, or no step from there reduces the residual.
     warmer: Option<Vec<f64>>,
 }
 
@@ -90,8 +90,13 @@ fn flux(emissivity: f64, surroundings: f64, temperature: f64, reference: f64) ->
     emissivity * STEFAN_BOLTZMANN * difference
 }
 
+/// `σ (|T| T³ - T_r⁴)` in W/m² with the temperature relative to the reference `T_r`.
+pub(super) fn emission(temperature: f64, reference: f64) -> f64 {
+    -flux(1.0, 0.0, temperature, reference)
+}
+
 /// Derivative of `ε σ |T| T³` in W/(m² K) at an absolute temperature.
-fn slope(emissivity: f64, temperature: f64) -> f64 {
+pub(super) fn slope(emissivity: f64, temperature: f64) -> f64 {
     4.0 * emissivity * STEFAN_BOLTZMANN * temperature.abs().powi(3)
 }
 
@@ -116,8 +121,8 @@ impl System<'_> {
         load: &mut [f64],
         flows: &mut BTreeMap<String, f64>,
     ) -> Result<(), ThermalError> {
-        for (name, value) in &case.loads.surroundings {
-            let (surface, emissivity) = self.radiators[name];
+        for (name, &(surface, emissivity)) in &self.radiators {
+            let value = &case.loads.surroundings[name];
             let mut total = 0.0;
             integrate_surface(self.mesh, surface, |point| {
                 let at = point.position;
@@ -131,7 +136,7 @@ impl System<'_> {
             })?;
             *flows.entry(name.clone()).or_default() += total;
         }
-        Ok(())
+        self.add_enclosed(case, time, temperature, load, flows)
     }
 
     /// `matrix + weight ∫ 4 ε σ |T|³ N N dA` at a temperature relative to `reference`.
@@ -143,7 +148,7 @@ impl System<'_> {
         reference: f64,
     ) -> SymmetricMatrix {
         let mut tangent = matrix.clone();
-        for &(surface, emissivity) in self.radiators.values() {
+        for (surface, emissivity) in self.radiating() {
             let factor = weight * emissivity;
             match self.mesh.elements() {
                 Elements::Tet4(_) => {
@@ -162,16 +167,15 @@ impl System<'_> {
     ///
     /// At the first one, all radiating surfaces together emit the heat supplied. It is usually close to the solution. But a small part
     /// that receives the heat beside a large cold one is much hotter. At the second one, the surface that emits least would emit
-    /// all heat alone, so no part needs to be hotter to get rid of its heat. From there the iteration takes more steps.
+    /// all heat alone, so no part needs to be hotter to get rid of its heat, unless it lies behind others that radiate to it. From there the iteration takes more steps.
     fn starts(&self, case: Case<'_>, highest: f64, heat: &HeatBalance) -> [f64; 2] {
-        if self.radiators.is_empty() {
+        if !self.radiates() {
             return [0.0; 2];
         }
         let supplied: f64 = heat.sources.values().chain(heat.fluxes.values()).map(|flow| flow.max(0.0)).sum();
         let emitting = self
-            .radiators
-            .values()
-            .map(|&(surface, emissivity)| emissivity * STEFAN_BOLTZMANN * self.mesh.area(surface));
+            .radiating()
+            .map(|(surface, emissivity)| emissivity * STEFAN_BOLTZMANN * self.mesh.area(surface));
         [emitting.clone().sum::<f64>(), emitting.fold(f64::INFINITY, f64::min)]
             .map(|emitting| (highest.powi(4) + supplied / emitting).sqrt().sqrt() - case.reference)
     }
@@ -179,7 +183,7 @@ impl System<'_> {
     /// Steps of Newton's method from any start before it gives up.
     fn max_iterations(&self) -> usize {
         // Radiation alone can need many steps, whatever the conductivity.
-        let is_simple = self.variable.is_empty() || !self.radiators.is_empty();
+        let is_simple = self.variable.is_empty() || self.radiates();
         if is_simple { MAX_ITERATIONS } else { MAX_VARIABLE_ITERATIONS }
     }
 
@@ -206,24 +210,31 @@ impl System<'_> {
                 Ok((factorization, direction))
             });
             let (factorization, direction) = match solved {
-                Err(error) if is_hardly_held(&error) && !self.radiators.is_empty() => {
+                Err(error) if is_hardly_held(&error) && self.radiates() => {
                     let Some(warmer) = warmer.take() else { return Err(error.into()) };
                     iterate = self.centred(given, warmer)?;
-                    is_uniform = true;
+                    (is_uniform, last_change) = (true, 1.0);
                     corrections.clear();
                     continue;
                 }
                 result => result?,
             };
-            let is_exact = !self.variable.is_empty() && !is_uniform;
+            let has_gradients = !is_uniform;
+            let is_exact = !self.cavities.is_empty() || !self.variable.is_empty() && has_gradients;
             is_uniform = false;
             let start = direction.values;
             let mut direction = self.elimination.expand(&start, &zero);
             let mut change = 0.0;
             if is_exact {
                 let reference = case.reference;
-                let derivative =
-                    Derivative { system: self, symmetric: &symmetric, weight: 1.0, temperature, reference };
+                let derivative = Derivative {
+                    system: self,
+                    symmetric: &symmetric,
+                    weight: 1.0,
+                    temperature,
+                    reference,
+                    has_gradients,
+                };
                 // The last step must be accurate, whatever the step before it suggested.
                 for last_change in [last_change, 0.0] {
                     let step = derivative.step(factorization.as_ref(), &start, last_change);
@@ -245,6 +256,12 @@ impl System<'_> {
                 match self.damped_length(&equations, factorization.as_ref(), temperature, steps)? {
                     Some(step) => step,
                     None => {
+                        if let Some(warmer) = warmer.take() {
+                            iterate = self.centred(given, warmer)?;
+                            (is_uniform, last_change) = (true, 1.0);
+                            corrections.clear();
+                            continue;
+                        }
                         let correction =
                             direction.iter().fold(0.0, |largest: f64, step| largest.max(step.abs()));
                         return Err(ThermalError::NoConvergence {
@@ -253,7 +270,7 @@ impl System<'_> {
                         });
                     }
                 }
-            } else if is_checked && !self.radiators.is_empty() {
+            } else if is_checked && self.radiates() {
                 let factor = self.step_length(&equations, temperature, net, &direction)?;
                 direction.iter().map(|step| factor * step).collect()
             } else {
@@ -336,7 +353,7 @@ impl System<'_> {
         let Iterate { case, load, mut temperature, net } = iterate;
         let rest = self.elimination.reduce(&net);
         // Only a complete solution checks whether rounding could change it. With radiation, the residual decides.
-        if self.radiators.is_empty() {
+        if !self.radiates() {
             // Relative to the given temperatures. From the middle of the solution, a weakly held uniform change would be invisible.
             let shift = case.reference - given.reference;
             let solution: Vec<_> = temperature.iter().map(|value| value + shift).collect();
@@ -345,12 +362,18 @@ impl System<'_> {
         }
         if let Ok(correction) = factorization.solve_correction(&rest) {
             let mut correction = correction.values;
-            if !self.variable.is_empty() {
+            if !self.is_symmetric() {
                 let frozen = self.with_conduction(&self.matrix, 1.0, &temperature, case.reference);
                 let symmetric = self.tangent(&frozen, 1.0, &temperature, case.reference);
                 let (temperature, reference) = (&temperature[..], case.reference);
-                let derivative =
-                    Derivative { system: self, symmetric: &symmetric, weight: 1.0, temperature, reference };
+                let derivative = Derivative {
+                    system: self,
+                    symmetric: &symmetric,
+                    weight: 1.0,
+                    temperature,
+                    reference,
+                    has_gradients: true,
+                };
                 correction = derivative.step(factorization.as_ref(), &correction, 0.0);
             }
             let size = correction.iter().fold(0.0, |largest: f64, step| largest.max(step.abs()));
@@ -556,14 +579,8 @@ impl System<'_> {
         time: Instant,
         temperature: &[f64],
     ) -> Result<f64, ThermalError> {
-        let mut highest = temperature.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        for (name, value) in &case.loads.surroundings {
-            integrate_surface(self.mesh, self.radiators[name].0, |point| {
-                let quantity = "temperature of the surroundings";
-                highest = highest.max(case.temperature(quantity, name, value, point.position, time)?);
-                Ok(())
-            })?;
-        }
+        let warmest = self.warmest_surroundings(case, time)?;
+        let highest = temperature.iter().copied().fold(warmest, f64::max);
         let (_, heat) = self.load(case, time)?;
         let [_, high_start] = self.starts(case, highest + case.reference, &heat);
         Ok(high_start)
@@ -634,8 +651,16 @@ impl System<'_> {
         direction: &[f64],
     ) -> Result<f64, ThermalError> {
         let mut largest = self.property_change(temperature, direction, case.reference);
-        for (name, value) in &case.loads.surroundings {
-            integrate_surface(self.mesh, self.radiators[name].0, |point| {
+        for cavity in self.cavities.values() {
+            integrate_facets(self.mesh, cavity.facets(), |point| {
+                let scale = (point.interpolate(temperature) + case.reference).abs().max(f64::MIN_POSITIVE);
+                largest = largest.max(point.interpolate(direction).abs() / scale);
+                Ok(())
+            })?;
+        }
+        for (name, &(surface, _)) in &self.radiators {
+            let value = &case.loads.surroundings[name];
+            integrate_surface(self.mesh, surface, |point| {
                 let at = point.position;
                 let surroundings =
                     case.temperature("temperature of the surroundings", name, value, at, time)?;
@@ -659,8 +684,8 @@ impl System<'_> {
         let case = Case { loads: change, reference: 0.0, is_change: true };
         let (mut load, mut heat) = self.load(case, Instant::Steady)?;
         let (values, owners) = self.prescribed_values(case, Instant::Steady)?;
-        for (name, value) in &change.surroundings {
-            let (surface, emissivity) = self.radiators[name];
+        for (name, &(surface, emissivity)) in &self.radiators {
+            let value = &change.surroundings[name];
             integrate_surface(self.mesh, surface, |point| {
                 let at = point.position;
                 let quantity = "temperature of the surroundings";
@@ -671,11 +696,12 @@ impl System<'_> {
                 Ok(())
             })?;
         }
+        self.add_changed_surroundings(loads, case, &mut load)?;
         self.check_tables(state, 0.0)?;
         let frozen = self.with_conduction(&self.matrix, 1.0, state, 0.0);
         let tangent = self.tangent(&frozen, 1.0, state, 0.0);
         let factorization = analysis.factorize(self.elimination.reduce_matrix(&tangent))?;
-        let (response, backward_error) = if self.variable.is_empty() {
+        let (response, backward_error) = if self.is_symmetric() {
             let reduced = self.elimination.reduce_load(&tangent, &load, &values);
             let solution = factorization.solve(&reduced)?;
             (self.elimination.expand(&solution.values, &values), solution.backward_error)
@@ -686,6 +712,7 @@ impl System<'_> {
                 weight: 1.0,
                 temperature: state,
                 reference: 0.0,
+                has_gradients: true,
             };
             let prescribed = self.elimination.expand(&vec![0.0; self.elimination.free().len()], &values);
             let held = derivative.apply(&prescribed);
@@ -693,13 +720,13 @@ impl System<'_> {
             let reduced: Vec<_> = reduced.iter().zip(held).map(|(load, held)| load - held).collect();
             let (solution, backward_error) = derivative.solve(factorization.as_ref(), &reduced)?;
             let response = self.elimination.expand(&solution, &values);
-            // With the change of the conductivity as a load, the symmetric matrix gives the heat flows.
+            // With the rest of the derivative as a load, the symmetric matrix gives the heat flows.
             load.iter_mut().zip(derivative.rest(&response)).for_each(|(load, rest)| *load -= rest);
             (response, backward_error)
         };
 
-        for (name, value) in &change.surroundings {
-            let (surface, emissivity) = self.radiators[name];
+        for (name, &(surface, emissivity)) in &self.radiators {
+            let value = &change.surroundings[name];
             let mut total = 0.0;
             integrate_surface(self.mesh, surface, |point| {
                 let at = point.position;
@@ -714,6 +741,7 @@ impl System<'_> {
             })?;
             heat.radiation.insert(name.clone(), total);
         }
+        self.add_changed_flows(loads, state, case, &response, &mut heat.radiation)?;
         heat.add_reactions(&owners, self, &residual(&tangent, &load, &response));
         self.add_exchange(case, Instant::Steady, &response, &mut heat)?;
         Ok(TemperatureChange { values: response, heat, backward_error })

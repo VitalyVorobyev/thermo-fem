@@ -152,6 +152,16 @@ impl Polygon {
             (false, false) => return [None, None],
             (true, true) => {}
         }
+        // If the plane nearly coincides with the polygon, corners far from the line where they meet are close to the plane as well. Only the distance from the line counts then, or the area between them would belong to both parts.
+        if heights[..self.count].iter().filter(|height| **height == 0.0).count() > 1 {
+            let tolerance = tolerance * self.sine(plane);
+            for (height, &corner) in heights.iter_mut().zip(self.corners()) {
+                *height = plane.height(corner);
+                if height.abs() <= tolerance {
+                    *height = 0.0;
+                }
+            }
+        }
         let mut parts = [Self::new(&[]), Self::new(&[])];
         for i in 0..self.count {
             let next = (i + 1) % self.count;
@@ -168,6 +178,17 @@ impl Polygon {
             }
         }
         parts.map(|part| (part.count >= 3).then_some(part))
+    }
+
+    /// Sine of the angle between the polygon and a plane, for a plane with a normal of unit length.
+    fn sine(&self, plane: &Plane) -> f64 {
+        let first = self.corners[0];
+        let twice = self.edges().fold([0.0; 3], |sum, [a, b]| {
+            let part = cross(minus(a, first), minus(b, first));
+            std::array::from_fn(|i| sum[i] + part[i])
+        });
+        let size = length(twice);
+        if size > 0.0 { length(cross(twice, plane.normal)) / size } else { 1.0 }
     }
 
     /// Share of the radiation from a small area at `x` with the unit normal `normal` that arrives here, if nothing is between: `1/(2π) Σ θ_k n · e_k`, where `θ_k` is the angle at which
@@ -312,4 +333,28 @@ fn mean_on_a_line([from, to]: [f64; 2], size: f64) -> f64 {
     // Its second derivative is ln |z|.
     let twice = |z: f64| if z == 0.0 { 0.0 } else { z * z * (0.5 * z.abs().ln() - 0.75) };
     (twice(to) - twice(from) - twice(to - size) + twice(from - size)) / ((to - from) * size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plane that nearly coincides with a polygon divides it at a line, although more corners are within the tolerance of the plane than can be on a line.
+    #[test]
+    fn cut_by_a_nearly_coincident_plane() {
+        const TOLERANCE: f64 = 1e-11;
+        // The corners at x = 0.4 and 0.6 are close to the plane for small slopes, and those at 0 and 1 are not.
+        let corners = [[0.0, 0.5], [0.4, 0.0], [0.6, 0.0], [1.0, 0.5], [0.6, 1.0], [0.4, 1.0]];
+        let hexagon = Polygon::new(&corners.map(|[x, y]| [x, y, 0.0]));
+        let area = |part: &Option<Polygon>| -> f64 {
+            part.iter().flat_map(Polygon::triangles).map(|triangle| triangle.area).sum()
+        };
+        for slope in [1.0, 1e-6, 1e-9, 8e-11, 4e-11, 2.5e-11] {
+            let plane = Plane { normal: [slope, 0.0, 1.0], offset: 0.5 * slope };
+            for part in hexagon.cut(&plane, TOLERANCE) {
+                // Half of the area, which is 0.6.
+                assert!((area(&part) - 0.3).abs() < 1e-4, "{slope:e}: {}", area(&part));
+            }
+        }
+    }
 }

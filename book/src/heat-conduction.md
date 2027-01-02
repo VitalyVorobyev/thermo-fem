@@ -136,6 +136,5 @@ Replacing radiation by the constant film coefficient $4\varepsilon\sigma T_\inft
 20 °C, is common. At 20 °C ambient, it underestimates the flux by about 5 % at 10 K above ambient, 10 % at 20 K and 22 % at 50 K. The coefficient itself is comparable to
 natural convection in air, so radiation is not negligible for painted or anodized housings.
 
-**Limit.** Surfaces that see each other at different temperatures, such as the inside of a lens barrel, exchange radiation directly. A
-solution does not contain this exchange. Only the [view factors](surface-radiation.md) for it are available, from Rust. Two close, parallel faces can be modelled as an interface with
+**Limit.** Surfaces that see each other at different temperatures, such as the inside of a lens barrel, exchange radiation directly. This is the subject of the [next chapter](surface-radiation.md). Two close, parallel faces can be modelled as an interface with
 $h_c = 4\sigma \bar T^3 / (1/\varepsilon_1 + 1/\varepsilon_2 - 1)$.
