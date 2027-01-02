@@ -10,7 +10,8 @@ use std::fmt;
 use faer::{Mat, Side};
 use rayon::prelude::*;
 
-use super::joint::Joints;
+use super::joint::{CurvedFacet, Joints};
+use super::seat;
 use super::support::{HeldNode, perpendicular, unit};
 use super::{ElasticError, add};
 use crate::element::TET4_FACES;
@@ -190,6 +191,17 @@ struct Coupling {
     rows: Vec<Vec<f64>>,
 }
 
+/// Curved faces between two parts on which these slide without friction.
+struct CurvedSeats {
+    parts: [usize; 2],
+    joints: BTreeSet<String>,
+    /// Area in m².
+    area: f64,
+    /// Sums of `row rowᵀ`, with the twelve unknowns of both parts.
+    holds: Box<[[f64; 12]; 12]>,
+    doubts: Box<[[f64; 12]; 12]>,
+}
+
 /// Reports the first part that can move although nothing deforms, neither parts nor `joints`. `ties` gives conditions between
 /// nodes: sums of their displacements along vectors that are zero.
 pub(super) fn check_supports(
@@ -199,17 +211,18 @@ pub(super) fn check_supports(
     ties: &[Vec<(usize, [f64; 3])>],
 ) -> Result<(), ElasticError> {
     let tied = ties.iter().flatten().map(|(node, _)| *node).chain(joints.nodes()).collect();
-    let (parts, parts_of) = connected_parts(mesh, &joints.owners, held, &tied);
+    let (parts, part_of, parts_of) = connected_parts(mesh, &joints.owners, held, &tied);
 
     // For unknowns `v` and `w` of every part, both in m, a node at `x` moves by `v + w × (x - centre) / radius`. A row gives its displacement in one
     // direction, which a support or another part prescribes.
-    let row = |part: usize, node: usize, direction: [f64; 3]| {
+    let row_at = |part: usize, x: [f64; 3], direction: [f64; 3]| {
         let Part { centre, radius, .. } = parts[part];
-        let from = std::array::from_fn(|i| (mesh.nodes()[node][i] - centre[i]) / radius);
+        let from = std::array::from_fn(|i| (x[i] - centre[i]) / radius);
         let [a, b, c] = direction;
         let [d, e, f] = cross(from, direction);
         [a, b, c, d, e, f]
     };
+    let row = |part: usize, node: usize, direction: [f64; 3]| row_at(part, mesh.nodes()[node], direction);
     let mut constraints = vec![Constraints::default(); parts.len()];
     let mut shared = vec![Vec::new(); parts.len()];
     for (&node, sharing) in &parts_of {
@@ -308,7 +321,47 @@ pub(super) fn check_supports(
         let rows = rows.into_iter().map(of_loose).collect();
         all.push(Coupling { parts: loose.iter().map(|&i| parts[i]).collect(), rows });
     }
+    // Curved seats are judged last and all together, by the motions that everything else leaves.
+    let mut seats: BTreeMap<[usize; 2], CurvedSeats> = BTreeMap::new();
+    for CurvedFacet { joint, facet, kinks } in joints.curved() {
+        let Some(opposite) = facet.opposite else { continue };
+        let parts = [facet.face, opposite].map(|face| part_of[face.element]);
+        if parts[0] == parts[1] || !parts.iter().any(&is_loose) {
+            continue;
+        }
+        let seat = seats.entry(parts).or_insert_with(|| CurvedSeats {
+            parts,
+            joints: BTreeSet::new(),
+            area: 0.0,
+            holds: Box::new([[0.0; 12]; 12]),
+            doubts: Box::new([[0.0; 12]; 12]),
+        });
+        if !seat.joints.contains(joint) {
+            seat.joints.insert(joint.to_owned());
+        }
+        let (holds, doubts) = seat::directions(mesh, facet, kinks);
+        seat.area += holds.iter().map(|hold| hold.weight).sum::<f64>();
+        for (directions, sum) in [(holds, &mut seat.holds), (doubts, &mut seat.doubts)] {
+            for seat::Direction { at, along, weight } in directions {
+                let [a, b] = parts.map(|part| row_at(part, at, along));
+                let row: [f64; 12] = std::array::from_fn(|i| if i < 6 { a[i] } else { -b[i - 6] });
+                for (sums, a) in sum.iter_mut().zip(row) {
+                    sums.iter_mut().zip(row).for_each(|(sum, b)| *sum += weight * a * b);
+                }
+            }
+        }
+    }
+    for CurvedSeats { parts: [a, b], .. } in seats.values() {
+        if is_loose(a) && is_loose(b) {
+            groups.join(*a, *b);
+        }
+    }
     let (group_of, count) = groups.numbered();
+    let mut seats_of = vec![Vec::new(); count];
+    for seat in seats.values() {
+        let loose = seat.parts.into_iter().find(&is_loose);
+        loose.into_iter().for_each(|part| seats_of[group_of[part]].push(seat));
+    }
     let mut members = vec![Vec::new(); count];
     (0..parts.len()).filter(is_loose).for_each(|part| members[group_of[part]].push(part));
     let mut couplings_of = vec![Vec::new(); count];
@@ -316,7 +369,7 @@ pub(super) fn check_supports(
         couplings_of[group_of[coupling.parts[0]]].push(coupling);
     }
 
-    for (members, couplings) in members.iter().zip(&couplings_of) {
+    for ((members, couplings), seats) in members.iter().zip(&couplings_of).zip(&seats_of) {
         if members.len() > MOST_PARTS {
             return Err(ElasticError::DependentParts { count: members.len(), limit: MOST_PARTS });
         }
@@ -342,31 +395,76 @@ pub(super) fn check_supports(
         }
         let (values, vectors) = eigen(&sum)?;
         let free: Vec<_> = (0..n).filter(|&j| values[j] <= NEGLIGIBLE).collect();
+        let mut free = Mat::from_fn(n, free.len(), |i, j| vectors[(i, free[j])]);
+        let mut is_doubtful = false;
+        if !seats.is_empty() {
+            let sum_of = |select: fn(&CurvedSeats) -> &[[f64; 12]; 12]| {
+                let mut sum = Mat::<f64>::zeros(n, n);
+                for seat in seats {
+                    let at = |i: usize| {
+                        let part = seat.parts[i / 6];
+                        is_loose(&part).then(|| start(part) + i % 6)
+                    };
+                    for (i, j) in (0..144).map(|k| (k / 12, k % 12)) {
+                        if let (Some(row), Some(column)) = (at(i), at(j)) {
+                            sum[(row, column)] += select(seat)[i][j] / seat.area;
+                        }
+                    }
+                }
+                free.transpose() * &sum * &free
+            };
+            let left;
+            (left, is_doubtful) = not_held(&sum_of(|seat| &seat.holds), &sum_of(|seat| &seat.doubts))?;
+            free = &free * &left;
+        }
         for &part in members {
-            let component = |j: usize| std::array::from_fn(|i| vectors[(start(part) + i, j)]);
-            let of_part: Vec<[f64; 6]> = free.iter().map(|&j| component(j)).collect();
+            let component = |j: usize| std::array::from_fn(|i| free[(start(part) + i, j)]);
+            let of_part: Vec<[f64; 6]> = (0..free.ncols()).map(component).collect();
             let motions = rigid_motions(&of_part, &parts[part])?;
             if !motions.is_empty() {
                 let name = |&region: &usize| mesh.regions()[region].name().to_owned();
                 let Part { regions, centre, .. } = &parts[part];
-                return Err(ElasticError::Free {
-                    regions: regions.iter().map(name).collect(),
-                    centre: *centre,
-                    motions,
-                });
+                let (regions, centre) = (regions.iter().map(name).collect(), *centre);
+                if !is_doubtful {
+                    return Err(ElasticError::Free { regions, centre, motions });
+                }
+                let joints: BTreeSet<_> = seats.iter().flat_map(|seat| &seat.joints).cloned().collect();
+                let joints = joints.into_iter().collect();
+                return Err(ElasticError::CurvedSeat { joints, regions, centre, motions });
             }
         }
     }
     Ok(())
 }
 
-/// Parts joined by faces, and the parts of every node that is held or `tied` or belongs to several.
+/// Orthonormal basis of the motions for which the sum of squares `holds` is not larger than `doubts`, and whether `doubts` matter for any of them.
+fn not_held(holds: &Mat<f64>, doubts: &Mat<f64>) -> Result<(Mat<f64>, bool), ElasticError> {
+    let (values, vectors) = eigen(&(holds + doubts))?;
+    let n = values.len();
+    let (free, others): (Vec<_>, Vec<_>) = (0..n).partition(|&j| values[j] <= NEGLIGIBLE);
+    // In this basis, the sum of both is the identity, so that an eigenvalue is the share of `holds` in it.
+    let basis = Mat::from_fn(n, others.len(), |i, j| vectors[(i, others[j])] / values[others[j]].sqrt());
+    let (shares, combinations) = eigen(&(basis.transpose() * holds * &basis))?;
+    let doubtful = &basis * &combinations;
+    let doubtful = (0..others.len()).filter(|&j| shares[j] <= 0.5).map(|j| {
+        let size = (0..n).map(|i| doubtful[(i, j)].powi(2)).sum::<f64>().sqrt();
+        (0..n).map(|i| doubtful[(i, j)] / size).collect::<Vec<_>>()
+    });
+    let definite = free.iter().map(|&j| (0..n).map(|i| vectors[(i, j)]).collect());
+    let all: Vec<Vec<f64>> = definite.chain(doubtful).collect();
+    let (sizes, axes) = eigen(&Mat::from_fn(n, n, |i, j| all.iter().map(|v| v[i] * v[j]).sum()))?;
+    let spanned: Vec<_> = (0..n).filter(|&j| sizes[j] > NEGLIGIBLE).collect();
+    let basis = Mat::from_fn(n, spanned.len(), |i, j| axes[(i, spanned[j])]);
+    Ok((basis, all.len() > free.len()))
+}
+
+/// Parts joined by faces, the part of every element, and the parts of every node that is held or `tied` or belongs to several.
 fn connected_parts(
     mesh: &Mesh,
     owners: &[usize],
     held: &BTreeMap<usize, HeldNode>,
     tied: &BTreeSet<usize>,
-) -> (Vec<Part>, BTreeMap<usize, Vec<usize>>) {
+) -> (Vec<Part>, Vec<usize>, BTreeMap<usize, Vec<usize>>) {
     let elements = mesh.elements();
     let faces_of = |element: usize| {
         TET4_FACES.map(|face| {
@@ -417,7 +515,7 @@ fn connected_parts(
         |all: &&[(usize, usize)]| all.len() > 1 || held.contains_key(&all[0].0) || tied.contains(&all[0].0);
     let of_node = |all: &[(usize, usize)]| (all[0].0, all.iter().map(|&(_, part)| part).collect());
     let parts_of = nodes.chunk_by(|a, b| a.0 == b.0).filter(needed).map(of_node).collect();
-    (parts, parts_of)
+    (parts, part_of, parts_of)
 }
 
 /// Independent motions that span those with the given components `v` and `w`, along the global axes where possible.

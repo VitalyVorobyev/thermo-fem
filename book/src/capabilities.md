@@ -113,6 +113,7 @@ Used from Rust or with a [problem file](usage.md#deformation), alone or after st
 - Displacement at every node, and a [smooth stress at the nodes](thermo-elasticity.md#stress-recovery) of each region, with its von Mises and principal stresses. Also the stress in the elements: its mean in result files, and the values at four points from Rust.
 - Every result reports the force on each support and the resultant of each load. Their sum is zero up to rounding, which [grows](incompressibility.md#using-it) for nearly incompressible materials.
 - Parts that share faces are bonded, also where a [joint](#joints) resists heat. A named surface between two parts can instead [give way](joints.md), with one stiffness along its normal and one across it: soft glue, or parts that slide on each other without friction. The force through each such joint is reported.
+  - A part that can slide or turn on joints without tangential stiffness is an error, also on [curved seats](joints.md#curved-seats) such as a shaft in its bearings. A coarse mesh of a curved seat that does hold its part can cause the same error.
   - The joint is linear. It pulls as well as it pushes, and neither opens nor slips. It does not expand, and its stiffness does not depend on temperature.
   - The faces of both parts must match. [Ties](#ties) cannot give way, and the tied part of a surface must stay two elements away from a joint that does.
   - Regions with the element for nearly incompressible materials cannot lie next to such a joint. A joint has no loads of its own.

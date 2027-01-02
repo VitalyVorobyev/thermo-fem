@@ -44,7 +44,10 @@ The joint has no thickness, and the parts touch. If the mesh has the parts at th
 Before solving, the library checks that [no part can move without deforming](thermo-elasticity.md#missing-supports), and a joint counts according to its stiffness. With $k_t > 0$, it holds all motions of a part. With $k_t = 0$, it holds only those that
 open or close it: a part on a single flat seat can slide in two directions and turn, which is an error before the factorization. Three seats at right angles to each other hold it.
 
-**Curved seats without tangential stiffness.** A shaft in a bore or a ball in a socket turns freely in reality. In the mesh, its seat is not exactly round, and the faces hold it weakly. The library often accepts such a part, because it cannot tell this from a real support. For $N$ elements around the shaft, much stiffer than the joint, the seat resists turning as if $k_t$ were the following part of $k_n$:
+### Curved seats
+
+A shaft in a bore or a ball in a socket turns freely if $k_t = 0$. In the mesh, its seat is not exactly round, and the facets hold it weakly. The equations then have a solution, but it depends only on the mesh. For $N$ elements around the shaft,
+much stiffer than the joint, the seat resists turning as if $k_t$ were the following part of $k_n$:
 
 | $N$ | Linear, $\tfrac{1}{3} \sin^2(\pi / N)$ | Quadratic |
 |---|---|---|
@@ -52,7 +55,17 @@ open or close it: a part on a single flat seat can slide in two directions and t
 | 24 | 6·10⁻³ | 3·10⁻⁸ |
 | 48 | 1·10⁻³ | 5·10⁻¹⁰ |
 
-With linear elements, this looks like a real support. Use quadratic elements, and hold such motions by a support or a tangential stiffness.
+So the library reports such motions as an error that names the joints. It compares two quantities for the motions that everything else leaves free: supports, ties, flat seats and joints with tangential stiffness.
+
+- **The hold** is the mean of $(\tilde{\mathbf n} \cdot \mathbf d)^2$ over the curved facets, with the displacement $\mathbf d$ of one side against the other. The normal $\tilde{\mathbf n}$ comes closer to that of the real surface than the normal $\mathbf n$ of the facet: at each corner of a facet, it is the mean over the facets around it, and it is interpolated in between.
+- **The doubt** is the mean of $\sum_i \left( (\tilde{\mathbf n}_i - \mathbf n_i) \cdot \mathbf d \right)^2$ over the same facets, with their three corners $i$. It tells how much the mesh bends between its facets in the direction of the motion.
+
+A motion counts as held if the hold is larger than the doubt with linear elements, and than twice the doubt with quadratic ones. This criterion is our own. We chose the factors with balls, shafts, cones and narrow pads in regular and irregular meshes with at least 8 elements around the axis: for free motions, the hold
+was at most 0.73 times the doubt with linear elements and 1.74 times with quadratic ones.
+
+**The check can refuse a seat that does hold its part**, if its mesh is too coarse to show it. In the tests, a cone with a half angle of 10 to 30 degrees was recognized with 48 linear elements around it, or with 12 quadratic ones whose middle nodes lie on the cone. Middle nodes on the chords make a quadratic mesh as angular as a linear one. Smaller elements help, and so does a small tangential stiffness, as real seats have friction.
+
+**Where facets meet at more than 60 degrees, the check sees an edge between separate faces**, which hold a part like any other flat seats. At the border of a seat, this applies from 40 degrees to the faces beside it. A round seat therefore needs at least 9 elements around it: a shaft with 5 looks like a prism.
 
 ## Accuracy
 
