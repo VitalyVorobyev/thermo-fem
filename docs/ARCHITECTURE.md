@@ -8,6 +8,7 @@
 | `crates/thermo-fem-io` | Gmsh `.msh` 4.1, problem manifest, VTU and nodal results; unit and ordering conversion | Contain physics |
 | `crates/thermo-fem-cli` | Thin `thermo-fem` binary over the two | Contain logic worth testing alone |
 | `crates/thermo-fem-py` (not on crates.io) | Python package: typed dataclasses in `python/thermo_fem`, and a private native module that passes arrays and descriptions | Check input that `thermo-fem-io` checks, contain physics |
+| `crates/thermo-fem-wasm` (not on crates.io) | The demo in the book: solves problem files in a browser and extracts the surface to draw. The page is in `book/src/demo` | Serve other uses |
 | `validation` (unpublished) | Reference cases, benchmarks, CalculiX harness | Be a dependency of the others |
 
 One numerical crate instead of several: elements, assembly and solvers change together, and module visibility is a

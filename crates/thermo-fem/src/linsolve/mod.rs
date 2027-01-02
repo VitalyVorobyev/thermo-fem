@@ -24,6 +24,14 @@ use rayon::prelude::*;
 
 use crate::assembly::SymmetricMatrix;
 
+/// Threads for the factorization of matrices: all that there are, but one in a browser.
+pub(crate) fn threads() -> faer::Par {
+    #[cfg(not(target_family = "wasm"))]
+    return faer::Par::rayon(0);
+    #[cfg(target_family = "wasm")]
+    return faer::Par::Seq;
+}
+
 /// Origin of an unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unknown {

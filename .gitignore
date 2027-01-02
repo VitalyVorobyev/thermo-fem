@@ -1,6 +1,8 @@
 /target
 /.tools
 /book/book
+/book/src/demo/pkg
+/book/src/demo/board.msh
 /validation/.pixi
 /validation/out
 .DS_Store
