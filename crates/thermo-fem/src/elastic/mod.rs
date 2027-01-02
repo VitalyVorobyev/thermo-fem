@@ -51,7 +51,7 @@ pub struct ElasticModel {
     pub formulations: BTreeMap<String, Formulation>,
     /// Surfaces at which the mesh is [split](Mesh::split) and whose sides can move against each other. The others are bonded, as if the mesh were not split there.
     ///
-    /// Where a joint ends inside the body, both sides share the nodes at its edge. At its nodes, supports hold both sides.
+    /// Where a joint ends inside the body, both sides share the nodes at its edge. A support on a surface of one part holds only this side of a joint that it reaches. A node set contains the nodes of both sides, and a support on the joint itself holds both.
     pub joints: BTreeMap<String, ElasticJoint>,
 }
 
@@ -193,6 +193,7 @@ pub struct ForceBalance {
     /// Through [ties](crate::mesh::Tie), on the part with the dependent surface. The opposite force acts on the other part, so these do not count in the sum.
     pub ties: BTreeMap<String, [f64; 3]>,
     /// Through [joints](ElasticModel::joints), on the side whose outward normal the surface has. The opposite force acts on the other side, so these do not count in the sum.
+    /// A joint with the same region on both sides is not listed: its faces have no common direction there.
     pub joints: BTreeMap<String, [f64; 3]>,
 }
 
@@ -423,8 +424,8 @@ pub enum ElasticError {
         "rounding could change the deformation of the body without supports: it is too slender, or a material too close to incompressible"
     )]
     Imprecise,
-    /// Too many parts touch only at edges or nodes and are not held on their own. The effort of checking them together grows as the cube of their number.
-    #[error("{count} parts hang together only at edges or nodes, but at most {limit} can be checked")]
+    /// Too many parts touch only at edges, nodes or joints and are not held on their own. The effort of checking them together grows as the cube of their number.
+    #[error("{count} parts hang together only at edges, nodes or joints, but at most {limit} can be checked")]
     DependentParts {
         /// Parts found.
         count: usize,

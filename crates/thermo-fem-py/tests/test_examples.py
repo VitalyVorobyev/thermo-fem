@@ -5,13 +5,11 @@ from __future__ import annotations
 import csv
 import runpy
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 
-if TYPE_CHECKING:
-    import thermo_fem as tf
+import thermo_fem as tf
 
 EXAMPLES = Path(__file__).parents[1] / "examples"
 REFERENCE = Path(__file__).parents[3] / "validation" / "reference" / "bonded_board"
@@ -52,3 +50,21 @@ def test_parts() -> None:
     rise = 5e3 * 0.002 / 20 + 5e3 / 5e3 + 5e6 * 0.001**2 / (2 * 150)
     assert result.surface("chip_top").mean_temperature() == pytest.approx(293.15 + rise, abs=1e-9)
     assert result.ties["glue"].covered_area == pytest.approx(4e-4)
+
+
+def test_problem_with_a_joint_that_gives_way() -> None:
+    validation = Path(__file__).parents[3] / "validation"
+    problem = tf.read_problem(validation / "cases" / "glued_carrier" / "problem.toml")
+    result = problem.solve()["operation"]
+    with (validation / "reference" / "glued_carrier" / "nodal.csv").open() as file:
+        rows = list(csv.DictReader(file))
+    # Both sides of the joint have the same position, so each row takes the closest value there.
+    nodes: dict[tuple[float, ...], list[int]] = {}
+    for index, point in enumerate(result.mesh.points):
+        nodes.setdefault(tuple(np.round(point, 9)), []).append(index)
+    largest = 1e-4 * max(float(np.hypot.reduce([float(row[c]) for c in ("ux", "uy", "uz")])) for row in rows)
+    for row in rows:
+        here = nodes[tuple(np.round([float(row[c]) for c in "xyz"], 9))]
+        expected = np.array([float(row[c]) for c in ("ux", "uy", "uz")])
+        difference = np.linalg.norm(result.displacement[here] - expected, axis=1).min()
+        assert difference <= largest

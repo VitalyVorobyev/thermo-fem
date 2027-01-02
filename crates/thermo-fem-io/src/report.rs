@@ -158,7 +158,7 @@ struct ForceReport {
     /// On the part with the dependent surface. The opposite force acts on the other one.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     ties: BTreeMap<String, [f64; 3]>,
-    /// Of joints that give way, on the part whose region comes first. The opposite force acts on the other one.
+    /// Of joints that give way, on the part whose region comes first. The opposite force acts on the other one. A joint with the same region on both sides is not listed.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     joints: BTreeMap<String, [f64; 3]>,
     /// Sum of all others except those of ties and joints.

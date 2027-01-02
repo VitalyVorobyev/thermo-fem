@@ -366,7 +366,6 @@ fn joints_have_two_stiffnesses() {
         ("2e12", "inf", "joints.glue.normal: "),
         ("5e11", "-1.0", "joints.glue.tangential: "),
         ("5e11", "nan", "joints.glue.tangential: "),
-        ("supports = { base = \"fixed\" }", "", "joints.glue: only used for deformation"),
         (
             "joints",
             "ties = { glue = { dependent = \"a\", independent = \"b\" } }\njoints",
@@ -374,11 +373,16 @@ fn joints_have_two_stiffnesses() {
         ),
     ] {
         let message = error(GLUED, from, to);
-        // Without deformation, other entries are wrong too.
-        if !to.is_empty() {
-            assert!(message.starts_with(start), "{to}: {message}");
-        }
+        assert!(message.starts_with(start), "{to}: {message}");
     }
+    // Without supports, nothing deforms.
+    let heat = GLUED
+        .replace("young = 70e9, poisson = 0.33", "conductivity = 200.0")
+        .replace("supports = { base = \"fixed\" }", "conductance = { glue = 1e4 }")
+        .replace("pressure = { top = 1e5 }", "temperature = { base = 300 }");
+    let message = parse_problem(&heat).expect_err("no deformation").to_string();
+    assert!(message.starts_with("joints.glue: only used for deformation"), "{message}");
+    read(&heat.replace("joints = { glue = { normal = 2e12, tangential = 5e11 } }", ""));
     for entry in ["normal = 2e12", "normal = 2e12, tangential = 5e11, shear = 1.0"] {
         let text = GLUED.replace("normal = 2e12, tangential = 5e11", entry);
         assert!(parse_problem(&text).is_err(), "{entry}");

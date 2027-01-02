@@ -75,7 +75,9 @@ class Forces:
     ties: Mapping[str, FloatArray]
     """On the part with the dependent surface. The opposite force acts on the other one."""
     joints: Mapping[str, FloatArray]
-    """Of joints that give way, on the part whose region comes first. The opposite force acts on the other one."""
+    """Of joints that give way, on the part whose region comes first. The opposite force acts on the other one.
+
+    A joint with the same region on both sides is not listed."""
     imbalance: FloatArray
     """Sum of all others except those of ties and joints, which is zero apart from rounding."""
 

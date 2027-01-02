@@ -1642,6 +1642,7 @@ impl Lens {
             stress_free_temperatures: all([293.0; 3]),
             formulations: named([("bond", Formulation::NearlyIncompressible)]),
             supports,
+            joints: BTreeMap::new(),
         };
         let problem = Elastostatics::new(mesh, &model, &SparseCholesky).expect("valid model");
         let cold = vec![253.0; mesh.nodes().len()];

@@ -44,18 +44,32 @@ The joint has no thickness, and the parts touch. If the mesh has the parts at th
 Before solving, the library checks that [no part can move without deforming](thermo-elasticity.md#missing-supports), and a joint counts according to its stiffness. With $k_t > 0$, it holds all motions of a part. With $k_t = 0$, it holds only those that
 open or close it: a part on a single flat seat can slide in two directions and turn, which is an error before the factorization. Three seats at right angles to each other hold it.
 
-**Curved seats without tangential stiffness.** A shaft in a bore or a ball in a socket turns freely in reality. In the mesh, its seat is not exactly round, and the faces hold it weakly, so that the library cannot report this motion. For a shaft with 12, 24 and 48 elements around it, the seat resists turning as if $k_t$ were
-$9 \cdot 10^{-3}$, $4 \cdot 10^{-3}$ and $1 \cdot 10^{-3}$ of $k_n$ with linear elements, and $10^{-6}$, $2 \cdot 10^{-8}$ and $3 \cdot 10^{-10}$ with quadratic ones. With linear elements, this looks like a real support. Use quadratic elements, and hold such motions by a support or a tangential stiffness.
+**Curved seats without tangential stiffness.** A shaft in a bore or a ball in a socket turns freely in reality. In the mesh, its seat is not exactly round, and the faces hold it weakly. The library often accepts such a part, because it cannot tell this from a real support. For $N$ elements around the shaft, much stiffer than the joint, the seat resists turning as if $k_t$ were the following part of $k_n$:
+
+| $N$ | Linear, $\tfrac{1}{3} \sin^2(\pi / N)$ | Quadratic |
+|---|---|---|
+| 12 | 2·10⁻² | 2·10⁻⁶ |
+| 24 | 6·10⁻³ | 3·10⁻⁸ |
+| 48 | 1·10⁻³ | 5·10⁻¹⁰ |
+
+With linear elements, this looks like a real support. Use quadratic elements, and hold such motions by a support or a tangential stiffness.
 
 ## Accuracy
 
-MEASURED
+With $h$ the element size and $E$ Young's modulus of the parts, $k h / E$ tells how stiff a joint is for the mesh. Uniform and linear stress across a tilted joint is exact: to 10⁻¹¹ of the largest displacement up to $k h / E$ = 10³, and to 2·10⁻¹⁰ up to 10⁶. Two further tests:
 
-The displacement converges with the [order of the elements](elements.md) for any stiffness, if the solution is smooth on both sides. On a mesh that matches at the joint, this follows from the best approximation in the energy of parts and joint: the jump of the interpolated displacement is the interpolated jump, so a stiff joint costs nothing extra.
+| Test | Result |
+|---|---|
+| Ball in a shell, the joint between them, under pressure and under torsion | Order 3.0 in the displacement with quadratic elements, and 1.9 with linear ones |
+| Joint against a layer of glue with elements of its own, 0.8, 0.4 and 0.2 mm thick, between plates of 40 mm x 20 mm | Differences of 2.4, 1.3 and 0.6 %, in proportion to the thickness as the theory says |
+
+An assembly with heat and a joint agrees with [CalculiX](benchmarks.md#carrier-on-a-joint-that-gives-way) to 5·10⁻⁷.
+
+The displacement converges with the [order of the elements](elements.md) for any stiffness, if the solution is smooth on both sides. On a mesh that matches at the joint, this follows from the best approximation in the energy of parts and joint: the jump of the interpolated displacement is the interpolated jump, so a stiff joint costs no accuracy.
 
 The force of the whole joint is accurate. Its traction at single points is less so: in very stiff joints it can oscillate from node to node where it changes steeply {{#cite schellekens1993numerical}}. This is a matter of element size at such places, and the library reports no traction at points. Integration at the nodes, the usual remedy for elements with four corners, is not possible here: the integral of the corner functions of a triangle with six nodes is zero.
 
-A very large stiffness acts like a penalty and amplifies rounding. For a perfect bond, leave the surface without an entry.
+A very large stiffness acts like a penalty and amplifies rounding, and so does a very small one that alone holds a part. Aluminium parts with elements of 10 mm lose no visible digits between 10⁷ and 10²⁰ N/m³. The [multigrid solver](linear-solvers.md) needs more iterations if a joint is stiff: for the same parts, about three times as many at 10¹⁴ N/m³ and ten times as many at 10¹⁷ as without a joint. For a perfect bond, leave the surface without an entry.
 
 ## At the edge of a joint
 
@@ -63,4 +77,4 @@ Where the joint ends inside a body, both sides share the nodes at its edge, so t
 
 The mesh can also be split at surfaces that only resist heat. They stay bonded: the displacement is the same as if the mesh had been split at the joints alone.
 
-Supports hold both sides at the nodes of a joint. Loads on a joint are an error, because it would not be clear which side they push.
+A support on a surface of one part holds only the side of this part where it reaches a joint. A node set contains the nodes of both sides, so a support at the edge of one part holds the other part too. Loads on a joint are an error, because it would not be clear which side they push.

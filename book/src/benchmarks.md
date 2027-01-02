@@ -237,6 +237,11 @@ The difference in temperature comes from the integration of films in CalculiX, w
 An aluminium bracket with a steel boss is pushed at two faces and a corner, and nothing holds it. CalculiX cannot balance loads by inertia, so a separate program calculates the acceleration and passes the forces of inertia to CalculiX as nodal loads.
 On a mesh of 2454 nodes (Tet10), the largest difference in displacement is 5.4·10⁻⁸ of 8.6 µm. The mass and the accelerations agree with their closed forms within 10⁻⁹.
 
+### Carrier on a joint that gives way
+
+A copper block heats a ceramic carrier, which is glued to an aluminium plate. The joint has $k_n$ = 10¹² N/m³, $k_t$ = 4·10¹¹ N/m³ and a conductance of 5000 W/(m² K), and the materials expand differently. In CalculiX, the [joint](joints.md) is a contact that also pulls. The sides move
+against each other by up to 3.1 µm, and the largest displacement is 14.3 µm. `thermo-fem` differs by 4.9·10⁻⁷ of the temperature range of 32 K and by 4.1·10⁻⁸ of the largest displacement, which is the precision of the output of CalculiX.
+
 ## Mechanical NAFEMS cases
 
 Both use E = 210 GPa and ν = 0.3.

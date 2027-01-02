@@ -1,0 +1,61 @@
+** Copper block on a ceramic carrier, glued with an elastic joint on an aluminium plate. The block heats, and one end of the plate is held
+** at a temperature. Everything else is insulated. The three materials expand differently, so that the assembly bends.
+@SPLIT glue, carrier
+*INCLUDE, INPUT=mesh.inp
+*MATERIAL, NAME=ALU
+*ELASTIC
+70.E9, 0.33
+*EXPANSION
+23.6E-6
+*CONDUCTIVITY
+167.
+*MATERIAL, NAME=CERAMIC
+*ELASTIC
+300.E9, 0.22
+*EXPANSION
+7.E-6
+*CONDUCTIVITY
+25.
+*MATERIAL, NAME=COPPER
+*ELASTIC
+120.E9, 0.34
+*EXPANSION
+17.E-6
+*CONDUCTIVITY
+390.
+*SOLID SECTION, ELSET=plate, MATERIAL=ALU
+*SOLID SECTION, ELSET=carrier, MATERIAL=CERAMIC
+*SOLID SECTION, ELSET=block, MATERIAL=COPPER
+** The joint: normal stiffness, tangential stiffness after an unused friction coefficient, both in N/m3, and conductance in W/(m2 K).
+** TIED acts in tension and compression and has no friction limit.
+*SURFACE, NAME=LOWER, TYPE=ELEMENT
+@FACES glue, S{n}
+*SURFACE, NAME=UPPER, TYPE=ELEMENT
+@FACES glue/carrier, S{n}
+*SURFACE INTERACTION, NAME=GLUE
+*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TIED
+1.E12
+*FRICTION
+1., 4.E11
+*GAP CONDUCTANCE
+5000., , 293.15
+*CONTACT PAIR, INTERACTION=GLUE, TYPE=SURFACE TO SURFACE
+UPPER, LOWER
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+Nall, 293.15
+*STEP
+*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE, DIRECT
+1., 1.
+*BOUNDARY
+cold, 11, 11, 293.15
+p_fixed, 1, 3, 0.
+p_guide, 2, 3, 0.
+p_rest, 3, 3, 0.
+** Source in W/m3.
+*DFLUX
+block, BF, 5.E7
+*NODE OUTPUT
+NT, U
+*ELEMENT OUTPUT
+S
+*END STEP

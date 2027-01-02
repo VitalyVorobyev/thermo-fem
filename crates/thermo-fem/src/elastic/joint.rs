@@ -4,7 +4,7 @@
 //! `-K (u₁ - u₂)`, `K = kₙ n nᵀ + kₜ (I - n nᵀ)`, and with the opposite on side 2. Its energy `½ ∫ (u₁ - u₂)·K (u₁ - u₂) dA` adds a symmetric positive
 //! semidefinite matrix to that of the parts.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 
 use super::motion::Groups;
@@ -34,6 +34,8 @@ pub(super) struct Joints<'a> {
     all: BTreeMap<String, Joint>,
     /// For every node the one whose displacement it shares.
     pub owners: Vec<usize>,
+    /// Tags of the places whose copies of a node do not all move together.
+    divided: HashSet<u64>,
 }
 
 struct Joint {
@@ -90,7 +92,13 @@ impl<'a> Joints<'a> {
             all.insert(name.clone(), Joint { stiffness, facets });
         }
         let is_joint = |facet: &Facet| joint_of.contains_key(&(facet.face.element, facet.face.local));
-        let joints = Self { mesh, owners: owners(mesh, &all, is_joint), all };
+        let owners = owners(mesh, &all, is_joint);
+        let mut first = HashMap::new();
+        let copies = mesh.node_tags().iter().zip(&owners);
+        let divided =
+            copies.filter(|&(tag, owner)| first.entry(tag).or_insert(owner) != &owner).map(|(tag, _)| *tag);
+        let divided = divided.collect();
+        let joints = Self { mesh, owners, divided, all };
         joints.check_open()?;
         joints.check_ties()?;
         Ok(joints)
@@ -112,7 +120,7 @@ impl<'a> Joints<'a> {
         Ok(())
     }
 
-    /// Checks that no tie holds a node whose copies move separately: the conditions of a tie count them as one.
+    /// Checks that no tie holds a node whose copies move separately: the conditions of a tie count them as one, with the number that the node had before the mesh was split.
     fn check_ties(&self) -> Result<(), ElasticError> {
         for tie in self.mesh.ties() {
             for name in [tie.dependent(), tie.independent()] {
@@ -127,19 +135,17 @@ impl<'a> Joints<'a> {
         Ok(())
     }
 
-    /// Name of the joint that divides the place of one of these nodes, if there is one.
+    /// Name of the joint that divides the place of one of these nodes, if there is one. The node itself may lie on none of its faces, if it belongs to a part that is bonded
+    /// to one side or touches the joint only at an edge.
     pub fn between(&self, nodes: impl IntoIterator<Item = usize>) -> Option<&str> {
-        let nodes: BTreeSet<_> = nodes.into_iter().collect();
-        self.all.iter().find_map(|(name, joint)| {
-            let divides = |sides: &Vec<usize>| {
-                let (first, second) = sides.split_at(sides.len() / 2);
-                let mut pairs = first.iter().zip(second);
-                pairs.any(|(a, b)| {
-                    self.owners[*a] != self.owners[*b] && (nodes.contains(a) || nodes.contains(b))
-                })
-            };
-            joint.facets.iter().any(|(_, sides)| divides(sides)).then_some(name.as_str())
-        })
+        let tags = self.mesh.node_tags();
+        let places: HashSet<_> =
+            nodes.into_iter().map(|node| tags[node]).filter(|tag| self.divided.contains(tag)).collect();
+        let is_there = |nodes: &[usize]| nodes.iter().any(|&node| places.contains(&tags[node]));
+        let mut joints = self.all.iter().filter(|_| !places.is_empty());
+        joints
+            .find(|(_, joint)| joint.facets.iter().any(|(_, nodes)| is_there(nodes)))
+            .map(|(name, _)| name.as_str())
     }
 
     /// Name of the joint that has a face in common with this surface, if there is one.
@@ -222,7 +228,7 @@ impl<'a> Joints<'a> {
         }
     }
 
-    /// Force in N of every joint on its side 1, by the displacement of every node in m.
+    /// Force in N of every joint on its side 1, by the displacement of every node in m. Without those that have the same region on both sides, where side 1 is another one for each facet.
     pub fn forces(&self, displacement: &[[f64; 3]]) -> BTreeMap<String, [f64; 3]> {
         let of_joint = |Joint { stiffness: ElasticJoint { normal, tangential }, facets }: &Joint| {
             let mut force = [0.0; 3];
@@ -244,7 +250,10 @@ impl<'a> Joints<'a> {
             }
             force
         };
-        self.all.iter().map(|(name, joint)| (name.clone(), of_joint(joint))).collect()
+        let has_sides =
+            |name: &str| self.mesh.surface(name).is_some_and(|s| self.mesh.area_vector(s).is_some());
+        let joints = self.all.iter().filter(|(name, _)| has_sides(name));
+        joints.map(|(name, joint)| (name.clone(), of_joint(joint))).collect()
     }
 
     fn at_points(&self, (facet, nodes): &(Facet, Vec<usize>), mut each: impl FnMut(JointPoint<'_>)) {

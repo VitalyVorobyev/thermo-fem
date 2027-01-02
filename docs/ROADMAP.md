@@ -200,11 +200,11 @@ A page in the book with the glued circuit board in 3D and sliders for loads and 
 A named internal surface where the mesh is split gets a stiffness per area, normal and tangential to the face: soft glue, or parts that slide on each other. The traction
 is proportional to the relative displacement, so the problem stays linear: a joint neither opens nor has friction. Surfaces without an entry stay bonded.
 
-- [ ] Uniform tension and shear across a tilted joint: exact jump within 1e-10 of the largest displacement for $k h/E$ from 1e-3 to 1e3, and 1e-8 up to 1e6 (h: element size).
-- [ ] Sphere in a shell with a joint between them, under pressure (normal) and under torsion (tangential): closed form, with orders 3 in u for Tet10 and 2 for Tet4.
-- [ ] All six rigid motions of the whole body give no force, also with a curved joint.
-- [ ] Without tangential stiffness, a part on one flat face is reported as free to slide and turn, before the factorization. Three perpendicular faces hold it.
-- [ ] Models without joints give bit for bit the same displacement as before.
-- [ ] Parity 1e-4 with CalculiX for a heated assembly whose joint has both stiffnesses.
-- [ ] A thin layer of soft glue with elements of its own: the joint with the stiffnesses of the layer agrees within an error that falls in proportion to the thickness.
+- [x] Uniform tension and shear across a tilted joint: exact jump within 1e-10 of the largest displacement for $k h/E$ from 1e-3 to 1e3, and 1e-8 up to 1e6 (h: element size). Measured: 7e-12 and 1.2e-10.
+- [x] Sphere in a shell with a joint between them, under pressure (normal) and under torsion (tangential): closed form, with orders 3 in u for Tet10 and 2 for Tet4. Measured: 2.97 to 3.04 and 1.92 to 1.94.
+- [x] All six rigid motions of the whole body give no force, also with a curved joint. Below 1e-10 of k A u.
+- [x] Without tangential stiffness, a part on one flat face is reported as free to slide and turn, before the factorization. Three perpendicular faces hold it.
+- [x] Models without joints give bit for bit the same displacement as before. All result files of the 10 cases without joints are identical to those of 0.4.0.
+- [x] Parity 1e-4 with CalculiX for a heated assembly whose joint has both stiffnesses. Measured: 4.9e-7 in T and 4.1e-8 in u.
+- [x] A thin layer of soft glue with elements of its own: the joint with the stiffnesses of the layer agrees within an error that falls in proportion to the thickness. Measured: 2.4, 1.3 and 0.6 % for 0.8, 0.4 and 0.2 mm, orders 0.94 and 0.96.
 - [ ] The same problem gives the same result from a problem file, Rust and Python.

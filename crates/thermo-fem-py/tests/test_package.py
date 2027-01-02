@@ -343,7 +343,6 @@ def test_joints_give_way(bar: tf.Mesh) -> None:
     assert opening == pytest.approx(1e-3, rel=1e-2)
 
 
-
 def test_results_can_be_written(model: tf.Model, tmp_path: Path) -> None:
     result = model.solve(heated())
     result.write_vtu(tmp_path / "bar.vtu")

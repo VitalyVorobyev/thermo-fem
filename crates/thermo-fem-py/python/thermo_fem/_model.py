@@ -153,9 +153,9 @@ class Tie:
 class Joint:
     """Stiffness of a surface between two regions that gives way, such as soft glue or parts that slide on each other.
 
-    Each value is the stress in Pa for each metre by which the sides move against each other. The joint pulls as well as it
-    pushes. For a thin layer of soft glue with the thickness ``t``, Poisson's ratio ``v`` and the shear modulus ``G``,
-    ``tangential`` is ``G / t`` and ``normal`` is ``2 * G * (1 - v) / (1 - 2 * v) / t``.
+    Each value is the stress in Pa for each metre by which the sides move against each other. The joint pulls as well
+    as it pushes. For a thin layer of soft glue with the thickness ``t``, Poisson's ratio ``v`` and the shear modulus
+    ``G``, ``tangential`` is ``G / t`` and ``normal`` is ``2 * G * (1 - v) / (1 - 2 * v) / t``.
 
     Example:
         >>> model = Model(  # doctest: +SKIP
@@ -293,7 +293,7 @@ class Model:
     conductance: Mapping[str, float] = field(default_factory=dict[str, float], kw_only=True)
     """Conductance in W/(m² K) of surfaces between two regions, and of ties. Without it, parts are bonded."""
     joints: Mapping[str, Joint] = field(default_factory=dict[str, Joint], kw_only=True)
-    """Surfaces between two regions whose sides move against each other. If heat is calculated, they need a `conductance` too."""
+    """Surfaces between two regions whose sides move against each other. With heat, they need a `conductance` too."""
     supports: Mapping[str, Support] | None = field(default=None, kw_only=True)
     """Surfaces and node sets that are held. With them, the model also calculates the deformation."""
     inertia_relief: bool = field(default=False, kw_only=True)

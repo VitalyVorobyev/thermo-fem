@@ -6,7 +6,7 @@ use thermo_fem::elastic::{
     Displacement, ElasticError, ElasticJoint, ElasticLoads, ElasticModel, Elastostatics, Formulation,
     RigidMotion, Support, VectorValue,
 };
-use thermo_fem::linsolve::{ConjugateGradients, SparseCholesky};
+use thermo_fem::linsolve::{ConjugateGradients, LinearSolver, Multigrid, SparseCholesky};
 use thermo_fem::material::Elasticity;
 use thermo_fem::mesh::{Elements, Mesh, MeshData, TiedSurfaces, Triangles};
 
@@ -232,19 +232,23 @@ fn a_joint_transmits_the_load() {
     }
 }
 
+/// With 3993 unknowns, too many for multigrid to solve all of it directly.
 #[test]
-fn iterative_and_direct_solver_agree() {
-    let mesh = split(grid([6, 4, 4]).data(|[i, ..]| ["left", "right"][i / 3]), &["x3"]);
+fn iterative_and_direct_solvers_agree() {
+    let mesh = split(grid([10, 10, 10]).data(|[i, ..]| PARTS[i / 5]), &["x5"]);
     for joint in [SOFT, ElasticJoint { normal: 1e15, tangential: 0.0 }] {
         let guide = along([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-        let model = model(&PARTS, [("x0", Support::fixed()), ("xn", guide)], [("x3", joint)]);
+        let model = model(&PARTS, [("x0", Support::fixed()), ("xn", guide)], [("x5", joint)]);
         let loads = pull("yn", [2e6, 1e6, 0.0]);
         let direct = solve(&mesh, &model, &loads);
-        let problem = Elastostatics::new(&mesh, &model, &ConjugateGradients::default()).expect("valid");
-        let found = problem.solve(&loads).expect("converges");
         let largest = direct.values.iter().flatten().fold(0.0, |max: f64, v| max.max(v.abs()));
-        for (node, (found, expected)) in found.values.iter().zip(&direct.values).enumerate() {
-            assert_near(*found, *expected, 1e-7 * largest, &format!("node {node}, {joint:?}"));
+        let solvers: [&dyn LinearSolver; 2] = [&ConjugateGradients::default(), &Multigrid::default()];
+        for solver in solvers {
+            let problem = Elastostatics::new(&mesh, &model, solver).expect("valid");
+            let found = problem.solve(&loads).expect("converges");
+            for (node, (found, expected)) in found.values.iter().zip(&direct.values).enumerate() {
+                assert_near(*found, *expected, 1e-7 * largest, &format!("node {node}, {joint:?}"));
+            }
         }
     }
 }
@@ -342,6 +346,139 @@ fn supports_at_a_joint() {
     assert_near(found.forces.joints["x1"], [0.0; 3], 0.0, "nothing passes");
 }
 
+/// A surface of one part that reaches the joint holds this part alone.
+#[test]
+fn a_support_can_hold_one_side() {
+    let mut data = grid([2, 1, 1]).data(|[i, ..]| PARTS[i]);
+    divide(&mut data, "y0", ["low_left", "low_right"], 0, 0.01);
+    let mesh = split(data, &["x1"]);
+    let held = model(&PARTS, [("low_left", Support::fixed())], [("x1", SOFT)]);
+    let found = solve(&mesh, &held, &pull("xn", [1e6, 0.0, 0.0]));
+    let at_edge = mesh.nodes().iter().zip(&found.values).filter(|(x, _)| x[0] == 0.01 && x[1] == 0.0);
+    let (mut fixed, mut moving) = (0, 0);
+    for (_, u) in at_edge {
+        // The joint opens by 1 MPa / 4e9 N/m³ on average.
+        if *u == [0.0; 3] {
+            fixed += 1
+        } else if u[0] > 1e-4 {
+            moving += 1
+        }
+    }
+    assert_eq!((fixed, moving), (2, 2));
+}
+
+/// Replaces a surface by its parts below and above a coordinate along an axis.
+fn divide(data: &mut MeshData, whole: &str, parts: [&str; 2], axis: usize, at: f64) {
+    let position = data.surfaces.iter().position(|(name, _)| name == whole).expect("a surface");
+    let (_, Triangles::Tri3(faces)) = data.surfaces.remove(position) else { unreachable!("linear elements") };
+    let centre = |face: &[usize; 3]| face.iter().map(|&n| data.nodes[n][axis]).sum::<f64>() / 3.0;
+    let (low, high): (Vec<_>, Vec<_>) = faces.into_iter().partition(|face| centre(face) < at);
+    for (name, faces) in parts.into_iter().zip([low, high]) {
+        data.surfaces.push((name.to_owned(), Triangles::Tri3(faces)));
+    }
+}
+
+/// Turns a point around the z axis and then around the x axis.
+fn turned(x: Vector) -> Vector {
+    let (s, c) = 0.7_f64.sin_cos();
+    let y = [x[0] * c - x[1] * s, x[0] * s + x[1] * c, x[2]];
+    let (s, c) = 0.4_f64.sin_cos();
+    [y[0], y[1] * c - y[2] * s, y[1] * s + y[2] * c]
+}
+
+fn times(matrix: [Vector; 3], x: Vector) -> Vector {
+    matrix.map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+}
+
+/// Uniform stress with all components. Oblique supports hold each side at the joint at its own exact displacement, so that both have their own turned axes there.
+#[test]
+fn oblique_supports_on_both_sides_of_a_tilted_joint() {
+    const STRESS: [Vector; 3] = [[3e6, 1e6, -2e6], [1e6, -2e6, 0.5e6], [-2e6, 0.5e6, 1e6]];
+    let (young, poisson, trace) = (70e9, 0.3, 2e6);
+    let strain: [Vector; 3] = std::array::from_fn(|i| {
+        let part = |j| (1.0 + poisson) * STRESS[i][j] - if i == j { poisson * trace } else { 0.0 };
+        std::array::from_fn(|j| part(j) / young)
+    });
+    let normal = turned([1.0, 0.0, 0.0]);
+    let traction = times(STRESS, normal);
+    let pressed: f64 = traction.iter().zip(normal).map(|(t, n)| t * n).sum();
+    let stiffness = ElasticJoint { normal: 1e12, tangential: 3e11 };
+    let jump: Vector =
+        std::array::from_fn(|i| pressed * normal[i] / 1e12 + (traction[i] - pressed * normal[i]) / 3e11);
+    let on_left = move |x: Vector| times(strain, x);
+    let on_right = move |x: Vector| std::array::from_fn(|i| times(strain, x)[i] + jump[i]);
+
+    for is_quadratic in [false, true] {
+        let mut data = grid([4, 2, 2]).data(|[i, ..]| PARTS[i / 2]);
+        divide(&mut data, "y0", ["low_left", "low_right"], 0, 0.02);
+        if is_quadratic {
+            quadratic(&mut data);
+        }
+        data.nodes.iter_mut().for_each(|x| *x = turned(*x));
+        let mesh = split(data, &["x2"]);
+        let oblique = || along([[1.0, 0.3, -0.2], [0.1, 1.0, 0.5]]);
+        let supports = [("x0", Support::fixed()), ("low_left", oblique()), ("low_right", oblique())];
+        let model = model(&PARTS, supports, [("x2", stiffness)]);
+        let down = [0.0, -1.0, 0.0];
+        let faces = [
+            ("xn", [1.0, 0.0, 0.0]),
+            ("low_left", down),
+            ("low_right", down),
+            ("yn", [0.0, 1.0, 0.0]),
+            ("z0", [0.0, 0.0, -1.0]),
+            ("zn", [0.0, 0.0, 1.0]),
+        ];
+        let loads = ElasticLoads {
+            tractions: named(faces.map(|(name, n)| (name, VectorValue::Uniform(times(STRESS, turned(n)))))),
+            displacements: named([
+                ("x0", VectorValue::Function(&on_left)),
+                ("low_left", VectorValue::Function(&on_left)),
+                ("low_right", VectorValue::Function(&on_right)),
+            ]),
+            ..Default::default()
+        };
+        let found = solve(&mesh, &model, &loads);
+        for (element, &region) in mesh.element_regions().iter().enumerate() {
+            let is_left = mesh.regions()[region].name() == "left";
+            for &node in mesh.elements().nodes(element) {
+                let x = mesh.nodes()[node];
+                let expected = if is_left { on_left(x) } else { on_right(x) };
+                // The sides move by 5 µm against each other.
+                assert_near(found.values[node], expected, 1e-10 * 5e-6, &format!("{is_left} {x:?}"));
+            }
+        }
+        // The right half pulls the left one over 20 x 20 mm².
+        assert_near(found.forces.joints["x2"], traction.map(|t| 4e-4 * t), 1e-9 * 1.6e3, "force");
+    }
+}
+
+/// So many faces that the check of free motions has to condense their conditions on the way.
+#[test]
+fn free_motions_at_a_joint_with_many_faces() {
+    let mut data = grid([2, 40, 40]).data(|[i, ..]| PARTS[i]);
+    data.nodes.iter_mut().for_each(|x| *x = turned(*x));
+    let mesh = split(data, &["x1"]);
+    let of = |tangential| {
+        let joint = ElasticJoint { normal: 1e10, tangential };
+        model(&PARTS, [("x0", Support::fixed())], [("x1", joint)])
+    };
+    let ElasticError::Free { regions, motions, .. } = refused(&mesh, &of(0.0)) else {
+        panic!("the right half is free")
+    };
+    assert_eq!((regions, motions.len()), (vec!["right".to_owned()], 3));
+    assert!(Elastostatics::new(&mesh, &of(1e9), &SparseCholesky).is_ok());
+}
+
+/// The faces of a joint inside one part have no common direction, so a sum of their forces would mean nothing.
+#[test]
+fn a_joint_inside_one_part_has_no_force() {
+    let mesh = split(grid([2, 1, 1]).data(|_| "left"), &["x1"]);
+    let model = model(&["left"], [("x0", Support::fixed())], [("x1", SOFT)]);
+    let found = solve(&mesh, &model, &pull("xn", [1e6, 0.0, 0.0]));
+    assert!(found.forces.joints.is_empty(), "{:?}", found.forces.joints);
+    assert!(found.values.iter().any(|u| u[0] > 2e-4), "it gives way");
+}
+
 #[test]
 fn unsuitable_neighbours_are_refused() {
     // A nearly incompressible region at the joint.
@@ -368,12 +505,33 @@ fn unsuitable_neighbours_are_refused() {
     let wanted = model(&["left", "right", "lid"], [("x0", Support::fixed())], [("x2", SOFT)]);
     let expected = ElasticError::JointAtTie { joint: "x2".into(), tie: "seal".into() };
     assert_eq!(refused(&mesh, &wanted), expected);
-    assert_eq!(
-        refused(&mesh, &ElasticModel { joints: named([("seal", SOFT)]), ..wanted.clone() })
-            .to_string()
-            .contains("seal"),
-        true
-    );
+    let error = refused(&mesh, &ElasticModel { joints: named([("seal", SOFT)]), ..wanted });
+    assert!(error.to_string().contains("seal"), "{error}");
+}
+
+/// Three parts meet along a line. The first two have a joint between them, and the third is bonded to the second, although the mesh is split there. The nodes of the third part on the line then lie on no face of the joint, but
+/// a tie that holds them would hold the first part, whose nodes kept their numbers.
+#[test]
+fn a_tie_that_reaches_a_joint_through_a_bonded_part_is_refused() {
+    let cell = |[i, j, _]: [usize; 3]| ["first", "second", "third"][i + j];
+    let mut parts = Grid { cells: [2, 2, 1], skip: vec![[0, 1, 0]] }.data(cell);
+    divide(&mut parts, "x1", ["joint", "side"], 1, 0.01);
+    divide(&mut parts, "y1", ["free", "contact"], 0, 0.01);
+    let mut lid = grid([1, 1, 1]).data(|_| "lid");
+    lid.nodes.iter_mut().for_each(|[x, y, z]| {
+        (*x, *y, *z) = (0.004 + 0.6 * *x, 0.012 + 0.6 * *y, 0.002 + 0.6 * *z);
+    });
+    for (name, _) in &mut lid.surfaces {
+        name.insert_str(0, "lid_");
+    }
+    let parts = MeshData::join([parts, lid]).expect("different names");
+    let tied = Mesh::with_ties(parts, &[TiedSurfaces::new("seal", "lid_xn", "side")]).expect("they fit");
+    let wanted = model(&["first", "second", "third", "lid"], [("x0", Support::fixed())], [("joint", SOFT)]);
+    for surfaces in [&["joint"][..], &["joint", "contact"]] {
+        let mesh = tied.split(surfaces).expect("inside");
+        let expected = ElasticError::JointAtTie { joint: "joint".into(), tie: "seal".into() };
+        assert_eq!(refused(&mesh, &wanted), expected, "split at {surfaces:?}");
+    }
 }
 
 /// Adds the middles of all edges.
