@@ -265,7 +265,8 @@ fn judge<'s>(
             small.extend(here);
         }
     }
-    // Small ones are judged with the largest between the same parts, or else together.
+    // Small ones get no factor of their own, because a few facets can seem to hold what the whole seat leaves free.
+    // They are judged with the largest between the same parts, or else together.
     small.retain(|&(pair, meeting)| {
         let area = |unit: &[(&[usize; 2], &Meeting)]| {
             unit.iter().filter(|(other, _)| *other == pair).map(|(_, meeting)| meeting.area).sum::<f64>()
@@ -564,6 +565,9 @@ pub(super) fn check_supports(
     Ok(())
 }
 
+/// Smallest ratio between the eigenvalues of a weighted sum at which the smallest still has at least three digits.
+const LEAST_RATIO: f64 = 1e-12;
+
 /// Of `m` motions, those that no seat touches and those that no seat is known to hold. Both are given as orthonormal combinations.
 ///
 /// This relies on one assumption, which experiments support and nothing proves: the doubt of a seat is at least its hold for every motion that it leaves free.
@@ -596,6 +600,11 @@ fn not_held(seats: &[Judgement], m: usize) -> Result<[Mat<f64>; 2], ElasticError
         }
         // In this basis, the sum of both is the identity, so that an eigenvalue is the share of the holds in it.
         let (values, vectors) = eigen(&sum)?;
+        // Large factors can hide a motion that the seats hardly touch in the rounding errors of the others.
+        let is_rounding = m > 0 && values[0] <= LEAST_RATIO * values[m - 1];
+        if best.is_some() && is_rounding {
+            break;
+        }
         let basis = Mat::from_fn(m, m, |i, j| vectors[(i, j)] / values[j].max(NEGLIGIBLE).sqrt());
         let (shares, combinations) = eigen(&(basis.transpose() * &holds * &basis))?;
         let motions = &basis * &combinations;

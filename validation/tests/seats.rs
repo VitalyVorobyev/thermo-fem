@@ -817,3 +817,74 @@ fn a_shoulder_beside_a_fillet_does_not_hold_the_turn() {
         }
     }
 }
+
+/// Cones, threads and curved bodies of revolution in regular quadratic meshes, where all facets have the same error and agree at their nodes.
+/// The middle nodes lie in the middle of the parameters or next to the middle of the chord, as mesh programs place them.
+#[test]
+fn regular_quadratic_meshes_leave_the_motion_along_the_surface_free() {
+    // Pitch, rise over the radius, bend of the profile, and width of the seat.
+    let profiles = [
+        (0.4, 0.0, 0.0, 0.3),
+        (0.3, 0.577, 0.0, 0.3),
+        (0.0, 2.75, 0.0, 0.2),
+        (0.0, 1.0, 0.0, 0.5),
+        (0.0, 0.577, 0.0, 0.5),
+        (0.0, 0.5, 1.0, 0.6),
+    ];
+    let cases: Vec<_> = (0..profiles.len() * 2 * 3 * 2 * 2).collect();
+    cases.into_par_iter().for_each(|case| {
+        let (pitch, rise, bend, width) = profiles[case / 24];
+        let (is_near, shear) = (case / 12 % 2 == 1, [-0.5, 0.0, 0.5][case / 4 % 3]);
+        let (per_turn, rows) = ([24_u32, 48][case / 2 % 2], [2_u32, 4][case % 2]);
+        let step = std::f64::consts::TAU / f64::from(per_turn);
+        let point = |[r, a, z]: Vector| -> Vector {
+            let t = r - 0.6;
+            let height = rise * t + 0.5 * bend * t * t + pitch * a / std::f64::consts::TAU;
+            [r * a.cos(), r * a.sin(), z + height]
+        };
+        let angles: Vec<_> = (0..=per_turn / 2).map(|i| f64::from(i) * step).collect();
+        let radii: Vec<_> = (0..=rows).map(|i| 0.6 + width * f64::from(i) / f64::from(rows)).collect();
+        let data = grid(Degree::Quadratic, [&radii, &angles, &[-0.1, 0.0, 0.1]]);
+        let data = divide(data, ["nut", "screw"], "seat", |x| x[2] < 0.0);
+        let row = width / f64::from(rows);
+        let mut data = moved(data, |[r, a, z]| [r, a + shear * step * (r - 0.6) / row, z]);
+        let parameters = data.nodes.clone();
+        data.nodes.iter_mut().for_each(|x| *x = point(*x));
+        let Elements::Tet10(elements) = &data.elements else { panic!("quadratic elements") };
+        for nodes in elements.iter().filter(|_| is_near) {
+            for (edge, ends) in EDGES.into_iter().enumerate() {
+                let [a, b] = ends.map(|end| nodes[end]);
+                let middle = nodes[4 + edge];
+                if parameters[a][2] != parameters[b][2] {
+                    continue;
+                }
+                let goal: Vector = std::array::from_fn(|k| f64::midpoint(data.nodes[a][k], data.nodes[b][k]));
+                // Newton's method for the nearest point, with derivatives by central differences.
+                let mut at = parameters[middle];
+                for _ in 0..6 {
+                    let [dr, da] = [0, 1].map(|i| -> Vector {
+                        let side = |distance: f64| {
+                            let mut at = at;
+                            at[i] += distance;
+                            point(at)
+                        };
+                        let (after, before) = (side(1e-6), side(-1e-6));
+                        std::array::from_fn(|k| (after[k] - before[k]) / 2e-6)
+                    });
+                    let here = point(at);
+                    let gap: Vector = std::array::from_fn(|k| goal[k] - here[k]);
+                    let (rr, ra, aa) = (dot(dr, dr), dot(dr, da), dot(da, da));
+                    let determinant = rr * aa - ra * ra;
+                    at[0] += (aa * dot(gap, dr) - ra * dot(gap, da)) / determinant;
+                    at[1] += (rr * dot(gap, da) - ra * dot(gap, dr)) / determinant;
+                }
+                data.nodes[middle] = point(at);
+            }
+        }
+        let mesh = split(&moved(data, placed), &["seat"]);
+        let motions = found(check(&mesh, &model(&mesh, [("z0", Support::fixed())], &["seat"])));
+        let (pitch, rise, bend, _) = profiles[case / 24];
+        let shown = format!("pitch {pitch}, rise {rise}, bend {bend}, near {is_near}, shear {shear}");
+        assert!(motions >= 1, "{shown}, {per_turn} per turn, {rows} rows");
+    });
+}

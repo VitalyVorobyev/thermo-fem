@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::convert::Infallible;
-use std::f64::consts::PI;
 
 use rayon::prelude::*;
 
@@ -73,8 +72,17 @@ struct Found {
     kinks: Kinks,
     /// For each corner, whether smooth facets surround it.
     is_surrounded: [bool; 3],
-    /// The same differences as in `kinks` at the middles of the edges of a quadratic facet.
-    middles: Vec<[f64; 3]>,
+    /// See [`tilts`].
+    tilts: Vec<[f64; 3]>,
+}
+
+/// An outer face at a corner.
+struct Neighbour {
+    normal: [f64; 3],
+    angle: f64,
+    /// Smallest cosine of the angle to a facet with which it forms one smooth surface.
+    limit: f64,
+    face: Face,
 }
 
 /// A direction in which a seat can hold a motion at a point, or in which its mesh leaves this in doubt.
@@ -90,9 +98,7 @@ pub(super) fn shapes(mesh: &Mesh, owners: &[usize], facets: &[Facet]) -> Vec<Sha
     let corners =
         |Face { element, local }| TET4_FACES[local].map(|i| owners[mesh.elements().nodes(element)[i]]);
     let sides = |facet: &Facet| [Some(facet.face), facet.opposite].into_iter().flatten();
-    // Corners, and for quadratic elements also the middles of the edges.
-    let points = |face: Face| mesh.face_nodes(face).map(|node| owners[node]).collect::<Vec<_>>();
-    let on_seats: BTreeSet<usize> = facets.iter().flat_map(sides).flat_map(points).collect();
+    let on_seats: BTreeSet<usize> = facets.iter().flat_map(sides).flat_map(corners).collect();
     let seats: HashSet<_> = facets.iter().flat_map(sides).map(|face| (face.element, face.local)).collect();
 
     // The outer faces of the parts show the shape of a seat also where its other side ends.
@@ -107,54 +113,51 @@ pub(super) fn shapes(mesh: &Mesh, owners: &[usize], facets: &[Facet]) -> Vec<Sha
         })
         .collect();
     faces.par_sort_unstable();
-    let mut around: BTreeMap<usize, Vec<([f64; 3], f64, f64)>> = BTreeMap::new();
+    let mut around: BTreeMap<usize, Vec<Neighbour>> = BTreeMap::new();
     for same in faces.chunk_by(|a, b| a.0 == b.0) {
         let &[(_, element, local)] = same else { continue };
         let face = Face { element, local };
         let limit = if seats.contains(&(element, local)) { SMOOTH } else { SMOOTH_BESIDE };
-        for ((point, normal), angle) in
-            points(face).into_iter().zip(normals(mesh, face)).zip(angles(mesh, face))
+        for ((corner, normal), angle) in
+            corners(face).into_iter().zip(corner_normals(mesh, face)).zip(corner_angles(mesh, face))
         {
-            if on_seats.contains(&point) {
-                around.entry(point).or_default().push((normal, angle, limit));
+            if on_seats.contains(&corner) {
+                around.entry(corner).or_default().push(Neighbour { normal, angle, limit, face });
             }
         }
     }
 
-    // At each corner or middle of a facet the nodes of both sides, with the sign that the outward normals there have for this facet.
+    // At each corner of a facet the nodes of both sides, with the sign that the outward normals there have for this facet.
     let nodes_at = |facet: &Facet, i: usize| {
-        let first = mesh.face_nodes(facet.face).nth(i).map(|node| owners[node]);
         let second = mesh.opposite_nodes(*facet).and_then(|nodes| nodes.get(i).map(|&node| owners[node]));
-        [(first, 1.0), (second, -1.0)].into_iter().filter_map(|(node, sign)| Some((node?, sign)))
+        [(Some(corners(facet.face)[i]), 1.0), (second, -1.0)]
+            .into_iter()
+            .filter_map(|(corner, sign)| Some((corner?, sign)))
     };
     let of_facet = |facet: &Facet| {
-        let normals = normals(mesh, facet.face);
-        // The difference to the mean of the smooth facets around the point, and the largest sum of their angles on one side.
-        let kink = |i: usize| {
+        let normals = corner_normals(mesh, facet.face);
+        let mut is_surrounded = [false; 3];
+        // Nodes of the smooth facets around the corners.
+        let mut beside = BTreeSet::new();
+        let kinks: Kinks = std::array::from_fn(|i| {
             let own = normals[i];
-            let (mut mean, mut largest) = ([0.0; 3], 0.0_f64);
-            for (node, sign) in nodes_at(facet, i) {
+            let mut mean = [0.0; 3];
+            for (corner, sign) in nodes_at(facet, i) {
                 let mut angles = 0.0;
-                for (normal, angle, limit) in around.get(&node).into_iter().flatten() {
+                for Neighbour { normal, angle, limit, face } in around.get(&corner).into_iter().flatten() {
                     let normal = normal.map(|n| sign * n);
                     if dot(normal, own) >= *limit {
                         add(&mut mean, normal.map(|n| angle * n));
                         angles += angle;
+                        beside.extend(mesh.face_nodes(*face).map(|node| owners[node]));
                     }
                 }
-                largest = largest.max(angles);
+                is_surrounded[i] |= angles > SURROUNDED;
             }
             let size = length(mean);
-            let kink = if size > 0.0 { difference(mean.map(|m| m / size), own) } else { [0.0; 3] };
-            (kink, largest)
-        };
-        let corners = [0, 1, 2].map(kink);
-        Found {
-            normals: [normals[0], normals[1], normals[2]],
-            kinks: corners.map(|(kink, _)| kink),
-            is_surrounded: corners.map(|(_, angles)| angles > SURROUNDED),
-            middles: (3..normals.len()).map(|i| kink(i).0).collect(),
-        }
+            if size > 0.0 { difference(mean.map(|m| m / size), own) } else { [0.0; 3] }
+        });
+        Found { normals, kinks, is_surrounded, tilts: tilts(mesh, facet.face, &beside) }
     };
     let found: Vec<_> = facets.par_iter().map(of_facet).collect();
 
@@ -216,24 +219,13 @@ pub(super) fn shapes(mesh: &Mesh, owners: &[usize], facets: &[Facet]) -> Vec<Sha
         })
     };
 
-    // Facets that are curved themselves. Without neighbours around a corner, the angle between the corners tells how far the normal may be wrong: for
-    // half an arc of the angle a, a parabola has an error of about a³ / 4 at its ends. This takes twice as much, for irregular facets.
+    // Facets that are curved themselves.
     let bent = |index: usize| {
-        let Found { normals, kinks, is_surrounded, middles } = &found[index];
+        let Found { kinks, tilts, .. } = &found[index];
         let area = area(mesh, &facets[index]);
-        let centre = [0, 1, 2].map(|k| normals.iter().map(|n| n[k]).sum::<f64>() / 3.0);
-        let at_border = |i: usize| {
-            let bend = difference(normals[i], centre);
-            bend.map(|b| 0.5 * dot(bend, bend) * b)
-        };
-        let border = (0..3).filter(|&i| !is_surrounded[i]).map(at_border);
-        // In a regular mesh, facets can agree at their corners, although their normals are wrong in between.
-        let all = kinks.iter().chain(middles).copied().chain(border).chain(missing_cubics(
-            mesh,
-            facets[index].face,
-            normals,
-        ));
-        curve(index, all.map(|doubt| (doubt, area)).collect())
+        let share = area / tilts.len().max(1) as f64;
+        let tilts = tilts.iter().map(|&tilt| (tilt, share));
+        curve(index, kinks.iter().map(|&kink| (kink, area)).chain(tilts).collect())
     };
     let mut shapes: Vec<Option<Shape>> =
         (0..facets.len()).map(|index| (!is_even(index)).then(|| bent(index))).collect();
@@ -334,16 +326,14 @@ fn corner_positions(mesh: &Mesh, face: Face) -> [[f64; 3]; 3] {
     TET4_FACES[face.local].map(|corner| mesh.nodes()[nodes[corner]])
 }
 
-/// Outward unit normals of an element face at its nodes.
-fn normals(mesh: &Mesh, face: Face) -> Vec<[f64; 3]> {
-    fn run<E: ReferenceElement<2, N>, const N: usize>(mesh: &Mesh, face: Face) -> Vec<[f64; 3]> {
+/// Outward unit normals of an element face at its corners.
+fn corner_normals(mesh: &Mesh, face: Face) -> [[f64; 3]; 3] {
+    fn run<E: ReferenceElement<2, N>, const N: usize>(mesh: &Mesh, face: Face) -> [[f64; 3]; 3] {
         let x = face_array::<N>(mesh, face).map(|node| mesh.nodes()[node]);
-        let nodes = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]];
-        let normal = |&xi: &[f64; 2]| {
+        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].map(|xi| {
             let area = map_surface::<E, N>(&x, xi).area_vector;
             area.map(|a| a / length(area))
-        };
-        nodes[..N].iter().map(normal).collect()
+        })
     }
     match mesh.elements() {
         Elements::Tet4(_) => run::<Tri3, 3>(mesh, face),
@@ -351,33 +341,87 @@ fn normals(mesh: &Mesh, face: Face) -> Vec<[f64; 3]> {
     }
 }
 
-/// By how much the normal of a quadratic facet can be wrong along each edge, because the edge has no cubic term. In a regular
-/// mesh of a helical face, all facets have the same error, so that they agree with each other.
-///
-/// Along an edge `x(u)` with `u` from -1 to 1, interpolation leaves out `x‴ (u³ - u)/6`. This tilts the normal `n` along the edge by up to
-/// `x‴·n / (3 |x′|)`. On the surface `x′·n = 0`, so that `x‴·n = -2 x″·n′ - x′·n″`. The first term is known here and gives the size.
-fn missing_cubics(mesh: &Mesh, face: Face, normals: &[[f64; 3]; 3]) -> Vec<[f64; 3]> {
-    let Elements::Tet10(_) = mesh.elements() else { return Vec::new() };
-    let x = face_array::<6>(mesh, face).map(|node| mesh.nodes()[node]);
-    let of_edge = |i: usize| {
-        let j = (i + 1) % 3;
-        let half = difference(x[j], x[i]).map(|d| 0.5 * d);
-        let second: [f64; 3] = std::array::from_fn(|k| x[i][k] + x[j][k] - 2.0 * x[3 + i][k]);
-        let turn = difference(normals[j], normals[i]).map(|d| 0.5 * d);
-        let size = 2.0 * dot(second, turn) / (3.0 * dot(half, half));
-        half.map(|h| size * h)
-    };
-    (0..3).map(of_edge).collect()
-}
-
-/// Angles of an element face at its corners, as a triangle, and at the middles of its edges.
-fn angles(mesh: &Mesh, face: Face) -> [f64; 6] {
+/// Angles of the triangle between the corners of an element face.
+fn corner_angles(mesh: &Mesh, face: Face) -> [f64; 3] {
     let x = corner_positions(mesh, face);
     std::array::from_fn(|i| {
-        if i >= 3 {
-            return PI;
-        }
-        let [a, b] = [1, 2].map(|j| difference(x[(i + j) % 3], x[i]));
+        let [a, b] = [1, 2].map(|j| std::array::from_fn(|k| x[(i + j) % 3][k] - x[i][k]));
         (dot(a, b) / (length(a) * length(b))).clamp(-1.0, 1.0).acos()
     })
+}
+
+/// By how much the normal of a quadratic facet is tilted at its nodes against a smooth surface through the nodes `beside` it.
+///
+/// In a regular mesh, all facets of a cone or a screw thread have the same error, so that they agree with each other at all nodes. But the nodes lie on the
+/// real surface. Seen from the plane of the facet, its height is fitted by a cubic polynomial, the first that a facet does not contain. The tilt is the
+/// gradient of the difference between this polynomial and its interpolation by the facet.
+fn tilts(mesh: &Mesh, face: Face, beside: &BTreeSet<usize>) -> Vec<[f64; 3]> {
+    const TERMS: usize = 10;
+    // Keeps the polynomial small where the nodes do not determine it.
+    const RIDGE: f64 = 1e-9;
+    let Elements::Tet10(_) = mesh.elements() else { return Vec::new() };
+    let x = face_array::<6>(mesh, face).map(|node| mesh.nodes()[node]);
+    let [a, b] = [1, 2].map(|i| difference(x[i], x[0]));
+    let normal = cross(a, b);
+    let normal = normal.map(|n| n / length(normal));
+    let first = a.map(|e| e / length(a));
+    let axes = [first, cross(normal, first)];
+    let places = beside.iter().map(|&node| difference(mesh.nodes()[node], x[0]));
+    let scale = places.clone().map(length).fold(length(a), f64::max);
+    let flat = |place: [f64; 3]| axes.map(|axis| dot(place, axis) / scale);
+
+    let terms =
+        |[a, b]: [f64; 2]| [1.0, a, b, a * a, a * b, b * b, a * a * a, a * a * b, a * b * b, b * b * b];
+    let mut matrix = [[0.0; TERMS]; TERMS];
+    let mut right = [0.0; TERMS];
+    for place in places {
+        let row = terms(flat(place));
+        for (i, a) in row.iter().enumerate() {
+            right[i] += a * dot(place, normal) / scale;
+            matrix[i].iter_mut().zip(row).for_each(|(sum, b)| *sum += a * b);
+        }
+    }
+    (0..TERMS).for_each(|i| matrix[i][i] += RIDGE * matrix[0][0]);
+    // Elimination without pivots, as the matrix is positive definite.
+    for i in 0..TERMS {
+        for j in i + 1..TERMS {
+            let factor = matrix[j][i] / matrix[i][i];
+            (i..TERMS).for_each(|k| matrix[j][k] -= factor * matrix[i][k]);
+            right[j] -= factor * right[i];
+        }
+    }
+    for i in (0..TERMS).rev() {
+        let known: f64 = (i + 1..TERMS).map(|k| matrix[i][k] * right[k]).sum();
+        right[i] = (right[i] - known) / matrix[i][i];
+    }
+    let fit = right;
+
+    let own = x.map(|node| flat(difference(node, x[0])));
+    let height = |place: [f64; 2]| -> f64 { terms(place).iter().zip(&fit).map(|(a, b)| a * b).sum() };
+    let slope = |[a, b]: [f64; 2]| {
+        let by_a = [0.0, 1.0, 0.0, 2.0 * a, b, 0.0, 3.0 * a * a, 2.0 * a * b, b * b, 0.0];
+        let by_b = [0.0, 0.0, 1.0, 0.0, a, 2.0 * b, 0.0, a * a, 2.0 * a * b, 3.0 * b * b];
+        [by_a, by_b].map(|terms| terms.iter().zip(&fit).map(|(a, b)| a * b).sum::<f64>())
+    };
+    let heights = own.map(height);
+    let at_node = |i: usize| {
+        let gradients =
+            <Tri6 as ReferenceElement<2, 6>>::gradients(<Tri6 as ReferenceElement<2, 6>>::NODES[i]);
+        // Derivatives of the place and of the interpolated height by the reference coordinates.
+        let mut by = [[0.0; 3]; 2];
+        for ((gradient, place), height) in gradients.iter().zip(own).zip(heights) {
+            for (by, slope) in by.iter_mut().zip(gradient) {
+                by.iter_mut()
+                    .zip([place[0], place[1], height])
+                    .for_each(|(sum, value)| *sum += slope * value);
+            }
+        }
+        let [[a, b, u], [c, d, v]] = by;
+        let determinant = a * d - b * c;
+        let interpolated = [(d * u - b * v) / determinant, (a * v - c * u) / determinant];
+        let real = slope(own[i]);
+        let tilt = [interpolated[0] - real[0], interpolated[1] - real[1]];
+        std::array::from_fn(|k| tilt[0] * axes[0][k] + tilt[1] * axes[1][k])
+    };
+    (0..6).map(at_node).collect()
 }
