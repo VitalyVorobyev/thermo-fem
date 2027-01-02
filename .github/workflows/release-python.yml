@@ -84,7 +84,7 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, on: ubuntu-latest, python: linux-x86_64-gnu }
           - { target: aarch64-unknown-linux-gnu, on: ubuntu-24.04-arm, python: linux-aarch64-gnu }
           - { target: aarch64-apple-darwin, on: macos-latest, python: macos-aarch64-none }
-          - { target: x86_64-apple-darwin, on: macos-latest, python: macos-x86_64-none }
+          - { target: x86_64-apple-darwin, on: macos-15-intel, python: macos-x86_64-none }
           - { target: x86_64-pc-windows-msvc, on: windows-latest, python: windows-x86_64-none }
         python:
           - { version: "3.11", numpy: "numpy==1.26.0" } # the oldest of both
@@ -94,6 +94,7 @@ jobs:
           - ${{ github.event_name != 'pull_request' }}
         exclude: # macOS runners are scarce
           - { release: false, platform: { on: macos-latest } }
+          - { release: false, platform: { on: macos-15-intel } }
     runs-on: ${{ matrix.platform.on }}
     permissions:
       contents: read
