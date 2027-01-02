@@ -67,6 +67,27 @@ Without `regions`, all elements belong to the region `"body"`. Elements with ten
 mesh = mesh.with_node_sets({"foot": [mesh.nearest_node([0.0, 0.0, 0.0])]})
 ```
 
+## Other packages
+
+[PyVista](https://pyvista.org) draws results, here with the displacement a thousand times larger:
+
+```python
+grid = result.to_pyvista()
+grid.warp_by_vector("u", factor=1000).plot(scalars="T")
+```
+
+The fields have the same names as in [result files](capabilities.md#result-files). PyVista is not installed with this package. The extra `pyvista` adds it: `pip install "./crates/thermo-fem-py[pyvista]"`.
+
+[meshio](https://pypi.org/project/meshio/) reads meshes in many formats besides that of Gmsh, and orders the nodes of an element in the same way:
+
+```python
+source = meshio.read("board.inp")  # in mm
+triangles, lid = source.cells_dict["triangle6"], source.cell_sets_dict["lid"]["triangle6"]
+mesh = tf.Mesh(source.points * 1e-3, source.cells_dict["tetra10"], surfaces={"lid": triangles[lid]})
+```
+
+Nodes that no tetrahedron uses are an error. Name regions, surfaces and node sets yourself, and check them, for example with `mesh.surfaces` or in a picture. There is no automatic conversion, because meshio 5.3 loses or confuses names in some files without a message, for example in Abaqus files with sets of sets or with several blocks of nodes.
+
 ## Parts with a mesh of their own
 
 `read_mesh` with several files, or `join_meshes`, puts parts into one mesh. [Ties](ties.md) connect their surfaces, whose triangles do not have to match:

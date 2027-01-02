@@ -25,8 +25,11 @@ classifiers = [
 Documentation = "https://vitalyvorobyev.github.io/thermo-fem/"
 Repository = "https://github.com/VitalyVorobyev/thermo-fem"
 
+[project.optional-dependencies]
+pyvista = ["pyvista>=0.44"]
+
 [dependency-groups]
-dev = ["maturin>=1.9,<2", "mypy>=1.18", "pyright[nodejs]>=1.1.400", "pytest>=8", "ruff>=0.13"]
+dev = ["maturin>=1.9,<2", "meshio>=5.3", "mypy>=1.18", "pyright[nodejs]>=1.1.400", "pytest>=8", "pyvista>=0.44", "ruff>=0.13"]
 
 [tool.maturin]
 module-name = "thermo_fem._native"

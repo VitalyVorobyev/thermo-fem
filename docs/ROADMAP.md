@@ -185,7 +185,7 @@ The PyPI project needs the owner.
 - [x] Same results as Rust for all CalculiX cases, within rounding: ten cases, within 1e-9 of the largest value.
 - [x] No finding from `ruff`, strict `mypy`, strict `pyright` and `stubtest`, also in a small project that uses the package: `tests/sample`, checked in CI against the installed wheel.
 - [ ] The installed wheel works on Linux, macOS and Windows with the oldest and newest supported Python.
-- [ ] At most 5 % more time than Rust with 200k unknowns.
+- [x] At most 5 % more time than Rust with 200k unknowns. Measured with 261k, from files to files: 1.9 % more time, 2.6 % more cycles and 0.4 % more instructions in one thread, no measurable difference in four.
 - [x] Three tasks solved from the documentation alone by someone who has not seen the code: an agent got all three right, and what it stumbled over was fixed.
 
 ## 14. Demo in the browser
