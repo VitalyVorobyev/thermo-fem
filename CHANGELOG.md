@@ -1,12 +1,12 @@
 # Changelog
 
-All three packages share one version. In 0.x releases, the interface and the file formats can change with the second number.
+All packages share one version, on crates.io and PyPI. In 0.x releases, the interface and the file formats can change with the second number.
 
-## Unreleased
+## 0.4.0 (2027-01-02)
 
 ### Added
 
-- A Python package with the same capabilities as the command line: `crates/thermo-fem-py`, described in the book. It converts results to PyVista.
+- A Python package with the same capabilities as the command line: `pip install thermo-fem`. It takes and returns NumPy arrays, has complete type annotations, and converts results to PyVista. Wheels exist for Linux, macOS and Windows, from Python 3.11, also free-threaded.
 - A demo in the book that calculates in the browser. The library compiles for `wasm32-unknown-unknown`, where it uses one thread.
 - `SurfaceView::closest` finds the point of a surface closest to a position, and `SurfaceView::weights` gives the nodes and weights of a value there.
 - `Problem::from_description` reads a problem from other formats than TOML, such as JSON, and `Problem::build_mesh` takes its mesh from memory instead of files.
