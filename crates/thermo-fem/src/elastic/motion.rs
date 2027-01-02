@@ -507,17 +507,27 @@ pub(super) fn check_supports(
             let component = |j: usize| std::array::from_fn(|i| motions[(start(part) + i, j)]);
             (0..motions.ncols()).map(component).collect()
         };
-        // Motions in doubt follow the facets, so that parts that are held seem to move a little too.
-        let largest = |part: usize| -> Result<f64, ElasticError> {
-            Ok(eigen(&products(&of_part(&doubtful, part)))?.0.into_iter().fold(0.0, f64::max))
+        // What the motions in doubt add for a part to those that it has in any case.
+        let added = |part: usize| -> Result<(Vec<[f64; 6]>, f64), ElasticError> {
+            let (values, axes) = eigen(&products(&of_part(&definite, part)))?;
+            let mut motions = of_part(&doubtful, part);
+            for motion in &mut motions {
+                for j in (0..6).filter(|&j| values[j] > NEGLIGIBLE) {
+                    let along: f64 = (0..6).map(|i| motion[i] * axes[(i, j)]).sum();
+                    (0..6).for_each(|i| motion[i] -= along * axes[(i, j)]);
+                }
+            }
+            let size = eigen(&products(&motions))?.0.into_iter().fold(0.0, f64::max);
+            Ok((motions, size))
         };
-        let sizes = members.iter().map(|&part| largest(part)).collect::<Result<Vec<_>, _>>()?;
-        let least = (SMALL_SHARE * sizes.iter().copied().fold(0.0, f64::max)).max(NEGLIGIBLE);
-        for (&part, size) in members.iter().zip(sizes) {
+        // Motions in doubt follow the facets, so that parts that are held seem to move a little too.
+        let added = members.iter().map(|&part| added(part)).collect::<Result<Vec<_>, _>>()?;
+        let least = (SMALL_SHARE * added.iter().map(|(_, size)| *size).fold(0.0, f64::max)).max(NEGLIGIBLE);
+        for (&part, (added, size)) in members.iter().zip(added) {
             let mut motions = of_part(&definite, part);
             let is_doubtful = size > least;
             if is_doubtful {
-                motions.extend(of_part(&doubtful, part));
+                motions.extend(added);
             }
             let motions =
                 rigid_motions(&motions, &parts[part], if is_doubtful { least } else { NEGLIGIBLE })?;

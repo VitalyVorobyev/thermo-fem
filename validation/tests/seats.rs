@@ -718,9 +718,9 @@ fn parts_hold_each_other_in_turn() {
 fn a_free_part_is_not_blamed_on_a_seat_in_it() {
     let mut data = rings(&[1.0, 2.0], &[0.0, 1.0, 2.0], 24);
     add_outer_faces(&mut data, "under", |x| x[2] == 0.0 && x[0].hypot(x[1]) > 0.97);
-    data.regions.reverse();
     let mesh = split(&moved(data, placed), &["s0"]);
     let result = check(&mesh, &model(&mesh, [("under", along(&[placed_axis()]))], &["s0"]));
     let Err(ElasticError::Free { regions, motions, .. }) = result else { panic!("{result:?}") };
-    assert_eq!((regions, motions.len()), (vec!["p1".to_owned()], 3));
+    // The shaft comes first. It moves with the plate, turns with it or alone, and slides.
+    assert_eq!((regions, motions.len()), (vec!["p0".to_owned()], 4));
 }
