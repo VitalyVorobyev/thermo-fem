@@ -146,9 +146,9 @@ pub(crate) struct Solution {
     /// A case without a solution has the output times that it reached.
     #[pyo3(get)]
     cases: Vec<(String, Vec<Py<State>>)>,
-    /// Why cases have no solution. The others do not suffer from it.
+    /// Why cases are not complete, and whether wrong input is the reason. The others do not suffer from it.
     #[pyo3(get)]
-    failures: Vec<String>,
+    failures: Vec<(String, bool)>,
 }
 
 #[pymethods]
@@ -201,15 +201,15 @@ fn check_signals() -> Result<(), Failure> {
 struct Calculated {
     report: Report,
     cases: Vec<(String, Vec<State>)>,
-    failures: Vec<String>,
+    failures: Vec<(String, bool)>,
 }
 
-/// Lets the other cases go on if one has no solution. Wrong input and Ctrl-C end the calculation.
-fn unsolved<T>(result: Result<T, Failure>, case: &str) -> Result<Result<T, String>, Failure> {
-    match result.map_err(|failure| failure.in_case(case)) {
-        Ok(value) => Ok(Ok(value)),
-        Err(Failure::Solve(message)) => Ok(Err(message)),
-        Err(other) => Err(other),
+/// Lets the other cases go on if one fails. Only others than its own errors end the calculation, such as Ctrl-C.
+fn of_case(failure: Failure, case: &str) -> Result<(String, bool), Failure> {
+    match failure.at(&format!("load case `{case}`")) {
+        Failure::Input(message) => Ok((message, true)),
+        Failure::Solve(message) => Ok((message, false)),
+        other => Err(other),
     }
 }
 
@@ -242,25 +242,23 @@ fn calculate(mesh: &Arc<Checked>, problem: &Problem, solver: &str) -> Result<Cal
         }
         for (name, case) in &problem.cases {
             check_signals()?;
-            let solve = || {
-                let state =
-                    conduction.as_ref().map(|conduction| conduction.solve(&case.loads())).transpose()?;
-                let temperature = state.as_ref().map(|state| &state.values[..]);
-                let deformed = deform(mesh, elastic, case, temperature)?;
-                Ok::<_, Failure>((state, deformed))
-            };
-            let (state, deformed) = match unsolved(solve(), name)? {
-                Ok(fields) => fields,
-                Err(message) => {
-                    report.add_steady(mesh, name, None, None, Some(message.clone()));
-                    failures.push(message);
-                    cases.push((name.clone(), Vec::new()));
-                    continue;
+            let (mut state, mut deformed) = (None, None);
+            let mut solve = || {
+                if let Some(conduction) = &conduction {
+                    state = Some(conduction.solve(&case.loads())?);
                 }
+                deformed = deform(mesh, elastic, case, state.as_ref().map(|state| &state.values[..]))?;
+                Ok::<_, Failure>(())
             };
-            report.add_steady(mesh, name, state.as_ref(), deformed.as_ref().map(|d| &d.deformation), None);
+            let failure = solve().err().map(|failure| of_case(failure, name)).transpose()?;
+            let error = failure.as_ref().map(|(message, _)| message.clone());
+            failures.extend(failure);
+            report.add_steady(mesh, name, state.as_ref(), deformed.as_ref().map(|d| &d.deformation), error);
             let temperature = state.map(|state| state.values);
-            cases.push((name.clone(), vec![State { mesh: mesh.clone(), temperature, deformed }]));
+            // The temperature also if there is no deformation to go with it.
+            let exists = temperature.is_some() || deformed.is_some();
+            let state = exists.then(|| State { mesh: mesh.clone(), temperature, deformed });
+            cases.push((name.clone(), state.into_iter().collect()));
         }
         return Ok(Calculated { report, cases, failures });
     };
@@ -274,22 +272,32 @@ fn calculate(mesh: &Arc<Checked>, problem: &Problem, solver: &str) -> Result<Cal
         let ends = loads.interval_ends(&transient.output_times);
         let (mut states, mut outputs) = (Vec::new(), Vec::new());
         let initial = Value::Uniform(transient.initial);
+        // The first one. The temperatures do not depend on the deformation, and so go on.
+        let mut not_deformed = None;
         let steps = conduction.try_solve_adaptive(initial, &loads, &ends, transient.tolerance, |state| {
             check_signals()?;
             // The ends of intervals are met exactly.
             if transient.output_times.contains(&state.time) {
-                let deformed = deform(mesh, elastic, case, Some(&state.values))?;
+                let deformed = deform(mesh, elastic, case, Some(&state.values)).unwrap_or_else(|failure| {
+                    not_deformed.get_or_insert(failure.at(&format!("deformation at {} s", state.time)));
+                    None
+                });
                 outputs.push(OutputReport::new(mesh, state, deformed.as_ref().map(|d| &d.deformation)));
                 let temperature = Some(state.values.clone());
                 states.push(State { mesh: mesh.clone(), temperature, deformed });
             }
             Ok::<_, Failure>(())
         });
-        let (steps, error) = match unsolved(steps, name)? {
+        let (steps, unsolved) = match steps {
             Ok(steps) => (Some(steps), None),
-            Err(message) => (None, Some(message)),
+            Err(failure) => (None, Some(failure)),
         };
-        failures.extend(error.clone());
+        let of_case = |failure| of_case(failure, name);
+        let found: Vec<_> =
+            not_deformed.into_iter().chain(unsolved).map(of_case).collect::<Result<_, _>>()?;
+        let messages: Vec<_> = found.iter().map(|(message, _)| &message[..]).collect();
+        let error = (!messages.is_empty()).then(|| messages.join("; "));
+        failures.extend(found);
         report.add_transient(name, outputs, steps, error);
         cases.push((name.clone(), states));
     }

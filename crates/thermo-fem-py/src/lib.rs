@@ -36,9 +36,9 @@ impl Failure {
         Self::Solve(error.to_string())
     }
 
-    /// Names the load case.
-    fn in_case(self, name: &str) -> Self {
-        let at = |message: String| format!("load case `{name}`: {message}");
+    /// Tells where it happened, such as the load case.
+    fn at(self, place: &str) -> Self {
+        let at = |message: String| format!("{place}: {message}");
         match self {
             Self::Input(message) => Self::Input(at(message)),
             Self::Solve(message) => Self::Solve(at(message)),

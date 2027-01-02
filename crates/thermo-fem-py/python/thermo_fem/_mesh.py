@@ -26,8 +26,13 @@ def read_only(array: npt.NDArray[Any]) -> npt.NDArray[Any]:
     return array
 
 
+def floats(values: npt.ArrayLike) -> FloatArray:
+    """Convert values for the native module, which reads columns of packed records at wrong places."""
+    return np.require(np.asarray(values, dtype=np.float64), requirements=["ALIGNED", "C_CONTIGUOUS"])
+
+
 def _floats(name: str, values: npt.ArrayLike, axes: int) -> FloatArray:
-    array = np.asarray(values, dtype=np.float64)
+    array = floats(values)
     if array.ndim != axes:
         raise InputError(f"{name}: expected an array with {axes} axes, not {array.ndim}")
     return array
@@ -40,7 +45,7 @@ def _indices(name: str, values: npt.ArrayLike, axes: int) -> IntArray:
         raise InputError(f"{name}: expected integer indices, not {array.dtype}")
     if array.ndim != axes:
         raise InputError(f"{name}: expected an array with {axes} axes, not {array.ndim}")
-    return array.astype(np.int64, copy=False)
+    return np.require(array.astype(np.int64, copy=False), requirements=["ALIGNED", "C_CONTIGUOUS"])
 
 
 class Mesh:

@@ -98,4 +98,6 @@ The result is a sequence with one entry for each output time, and `states.temper
 | `MissingResultError`, an `AttributeError` | The model does not calculate this result. `hasattr(result, "displacement")` tells it beforehand |
 | `OSError`, such as `FileNotFoundError` | A file cannot be read or written |
 
+If only some load cases fail, the attribute `results` of the exception has the others. It also has what exists of those that failed, such as the output times before the error, or temperatures without the deformation.
+
 The first three have the common base `thermo_fem.Error`. The package is completely annotated for `mypy` and `pyright`.

@@ -163,6 +163,58 @@ def test_other_cases_survive_one_without_solution(model: tf.Model) -> None:
     np.testing.assert_array_equal(error.value.results["load"].times, [10])
 
 
+def test_other_cases_survive_wrong_loads_of_one(bar: tf.Mesh) -> None:
+    """Both surfaces share an edge, whose temperatures are compared only when the case is solved."""
+    below = [
+        triangle
+        for nodes in bar.tetrahedra
+        for triangle in (nodes[[0, 2, 1]], nodes[[0, 1, 3]], nodes[[1, 2, 3]], nodes[[0, 3, 2]])
+        if np.all(bar.points[triangle, 2] == 0)
+    ]
+    mesh = tf.Mesh(bar.points, bar.tetrahedra, surfaces={**bar.surfaces, "below": np.array(below)})
+    model = tf.Model(mesh, regions={"body": STEEL}, unused=["right"])
+    cases = {
+        "good": tf.LoadCase(temperature={"left": 300, "below": 300}),
+        "bad": tf.LoadCase(temperature={"left": 300, "below": 310}),
+    }
+    with pytest.raises(tf.InputError, match="load case `bad`") as error:
+        model.solve_all(cases)
+    np.testing.assert_allclose(error.value.results["good"].temperature, 300)
+
+
+def test_temperatures_survive_a_failed_deformation(bar: tf.Mesh) -> None:
+    steel = dataclasses.replace(STEEL, young=tf.Table({290.0: 200e9, 320.0: 190e9}))
+    model = tf.Model(bar, regions={"body": steel}, supports={"left": tf.FIXED}, stress_free=300, unused=["right"])
+    with pytest.raises(tf.SolveError, match="load case `load`") as error:
+        model.solve(tf.LoadCase(temperature={"left": 330}))
+    result = error.value.results["load"]
+    np.testing.assert_allclose(result.temperature, 330)
+    with pytest.raises(tf.MissingResultError):
+        _ = result.displacement
+
+    # It warms up by 1 K in each second.
+    heating = tf.LoadCase(source={"body": 8000 * 500.0})
+    with pytest.raises(tf.SolveError, match="load case `load`: deformation at 30") as error:
+        model.solve_transient(heating, initial=300, output_times=[10, 30, 50], tolerance=0.1)
+    states = error.value.results["load"]
+    assert [state.temperature.max() for state in states] == pytest.approx([310, 330, 350])
+    assert states[0].displacement.shape == bar.points.shape
+    with pytest.raises(tf.MissingResultError):
+        _ = states[1].displacement
+
+
+def test_columns_of_packed_records_are_read_correctly(bar: tf.Mesh) -> None:
+    nodes = np.zeros(len(bar.points), dtype=[("id", "<i4"), ("xyz", "<f8", 3), ("value", "<f8")])
+    nodes["xyz"], nodes["value"] = bar.points, bar.points[:, 1]
+    cells = np.zeros(len(bar.tetrahedra), dtype=[("id", "<i2"), ("nodes", "<i8", 4)])
+    cells["nodes"] = bar.tetrahedra
+    mesh = tf.Mesh(nodes["xyz"], cells["nodes"], surfaces=bar.surfaces)
+    np.testing.assert_array_equal(mesh.points, bar.points)
+    np.testing.assert_array_equal(mesh.tetrahedra, bar.tetrahedra)
+    result = tf.Model(mesh, regions={"body": STEEL}).solve(heated())
+    assert result.surface("left").mean(nodes["value"]) == pytest.approx(0.5)
+
+
 def test_steps_that_become_too_small_are_no_wrong_input(model: tf.Model) -> None:
     """A rise within the smallest difference of two times is no jump, and no step resolves it."""
     model = dataclasses.replace(model, unused=["left", "right"])

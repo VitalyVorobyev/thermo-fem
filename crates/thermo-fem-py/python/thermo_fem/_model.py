@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast, overload
 import numpy as np
 
 from thermo_fem import _native
-from thermo_fem._errors import SolveError
+from thermo_fem._errors import InputError, SolveError
 from thermo_fem._mesh import unwrap
 from thermo_fem._result import Result, TransientResult, results
 
@@ -202,6 +202,13 @@ class Transient:
     """Largest estimated error in K of one time step."""
 
 
+def _raise_failures(solution: _native.Solution, found: Mapping[str, Result | TransientResult]) -> None:
+    if solution.failures:
+        message = "; ".join(message for message, _ in solution.failures)
+        is_wrong_input = any(is_input for _, is_input in solution.failures)
+        raise (InputError if is_wrong_input else SolveError)(message, found)
+
+
 def _entry(value: object) -> object:
     """Turn a value into the numbers, texts, lists and dictionaries of a problem file."""
     entry = value
@@ -288,13 +295,14 @@ class Model:
 
         Raises:
             InputError: The model and the mesh or a load do not fit together. The message names the entry.
-            SolveError: A case has no solution, or it cannot be found. Its attribute ``results`` has the other cases.
+            SolveError: A case has no solution, or it cannot be found.
+
+        If only some cases fail, the attribute ``results`` of the exception has the others.
 
         """
         solution = _native.solve(unwrap(self.mesh), self._description(cases, None), solver)
         found = {name: states[0] for name, states in results(solution).items() if states}
-        if solution.failures:
-            raise SolveError("; ".join(solution.failures), found)
+        _raise_failures(solution, found)
         return found
 
     def solve_transient(
@@ -330,14 +338,15 @@ class Model:
 
         Raises:
             InputError: The model and the mesh or a load do not fit together. The message names the entry.
-            SolveError: A case has no solution, or it cannot be found. Its attribute ``results`` has the other cases,
-                and the output times that this one reached.
+            SolveError: A case has no solution, or it cannot be found.
+
+        If only some cases fail, the attribute ``results`` of the exception has the others, and the output times that
+        these ones reached.
 
         """
         solution = _native.solve(unwrap(self.mesh), self._description(cases, transient), solver)
         found = {name: TransientResult(states) for name, states in results(solution).items() if states}
-        if solution.failures:
-            raise SolveError("; ".join(solution.failures), found)
+        _raise_failures(solution, found)
         return found
 
     def _description(self, cases: Mapping[str, LoadCase], transient: Transient | None) -> dict[str, object]:

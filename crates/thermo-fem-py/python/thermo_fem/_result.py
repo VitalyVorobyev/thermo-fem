@@ -13,7 +13,7 @@ import numpy as np
 
 from thermo_fem import _native
 from thermo_fem._errors import InputError, MissingResultError
-from thermo_fem._mesh import FloatArray, IntArray, Mesh, read_only, wrap
+from thermo_fem._mesh import FloatArray, IntArray, Mesh, floats, read_only, wrap
 
 if TYPE_CHECKING:
     import os
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 def von_mises(stress: npt.ArrayLike) -> FloatArray:
     """Equivalent stress in Pa of rows with the components xx, yy, zz, yz, xz and xy."""
-    rows = np.asarray(stress, dtype=np.float64)
+    rows = floats(stress)
     return _native.von_mises(rows.reshape(-1, rows.shape[-1])).reshape(rows.shape[:-1])
 
 
@@ -156,7 +156,7 @@ class SurfaceResult:
 
     def mean(self, values: npt.ArrayLike) -> float:
         """Mean over the area of values at all nodes of the mesh."""
-        array = np.asarray(values, dtype=np.float64)
+        array = floats(values)
         if array.ndim != 1:
             raise InputError(f"values: expected one number for each node, not the shape {array.shape}")
         return self._state.surface_mean(self.name, self._opposite, array)
