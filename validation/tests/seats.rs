@@ -724,3 +724,96 @@ fn a_free_part_is_not_blamed_on_a_seat_in_it() {
     // The shaft comes first. It moves with the plate, turns with it or alone, and slides.
     assert_eq!((regions, motions.len()), (vec!["p0".to_owned()], 4));
 }
+
+/// Number of free motions that the check finds, certain or in doubt.
+fn found(result: Result<(), ElasticError>) -> usize {
+    match result {
+        Ok(()) => 0,
+        Err(ElasticError::CurvedSeat { motions, .. } | ElasticError::Free { motions, .. }) => motions.len(),
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// A nut on a helical face keeps the screw motion. In a regular mesh, quadratic facets agree at all nodes and are wrong in between.
+#[test]
+fn a_nut_turns_on_its_screw() {
+    for (degree, rows) in DEGREES.into_iter().flat_map(|degree| [1, 2, 4].map(|rows| (degree, rows))) {
+        for (per_turn, pitch) in [(12, 0.1), (24, 0.4), (32, 0.1)] {
+            let angles: Vec<_> = (0..=per_turn / 2)
+                .map(|i| std::f64::consts::TAU * f64::from(i) / f64::from(per_turn))
+                .collect();
+            let radii: Vec<_> = (0..=rows).map(|i| 0.7 + 0.3 * f64::from(i) / f64::from(rows)).collect();
+            let data = grid(degree, [&radii, &angles, &[-0.2, 0.0, 0.2]]);
+            let data = divide(data, ["nut", "screw"], "seat", |x| x[2] < 0.0);
+            let rise = pitch / std::f64::consts::TAU;
+            let data = moved(data, |[r, a, z]| placed([r * a.cos(), r * a.sin(), z + rise * a]));
+            let mesh = split(&data, &["seat"]);
+            let motions = found(check(&mesh, &model(&mesh, [("z0", Support::fixed())], &["seat"])));
+            assert!(motions >= 1, "{degree:?}, {per_turn} per turn, {rows} rows, pitch {pitch}");
+        }
+    }
+}
+
+/// A journal of radius 1 ends in a fillet that touches nothing, and then in a shoulder that sits flat on the bearing.
+/// The mesh of the fillet must not make the shoulder hold the turn.
+#[test]
+fn a_shoulder_beside_a_fillet_does_not_hold_the_turn() {
+    for (degree, sectors) in DEGREES.into_iter().flat_map(|degree| [16_u32, 48].map(|n| (degree, n))) {
+        let width = std::f64::consts::TAU / f64::from(sectors);
+        let stretch = (width / width.sin()).sqrt();
+        // Radius of the ring through a point, on the chords too.
+        let ring = |x: Vector| {
+            let off = (x[1].atan2(x[0]).rem_euclid(width) - 0.5 * width).cos() / (0.5 * width).cos();
+            x[0].hypot(x[1]) * off / stretch
+        };
+        let (radii, heights) = ([0.5, 1.0, 1.15, 1.3, 1.9, 2.5], [0.0, 1.0, 2.0, 2.15, 2.3, 3.3]);
+        for has_journal in [true, false] {
+            let data = cylinder(degree, &radii, &heights, sectors as usize);
+            let data = validation::ties::without(&data, |x| {
+                x[2] < 2.3 && ring(x) > 1.0 && ring(x) < 1.3 && (x[2] > 2.0 || !has_journal)
+            });
+            let mut data = divide(data, ["shaft", "bearing"], "seat", |x| ring(x) > 1.0 && x[2] < 2.3);
+            add_outer_faces(&mut data, "rim", |x| x[2] == 0.0 && ring(x) > 0.9);
+            data.surfaces.retain(|(name, _)| name == "seat" || name == "rim");
+            // The steps of the fillet lie on an arc around the radius 1.3 and the height 2.
+            let data = moved(data, |x| {
+                let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+                let r = x[0].hypot(x[1]) / stretch;
+                let angle = match () {
+                    () if near(r, 1.0) && near(x[2], 2.15) => 22.5_f64,
+                    () if near(r, 1.0) && near(x[2], 2.3) => 45.0,
+                    () if near(r, 1.15) && near(x[2], 2.3) => 67.5,
+                    () => return x,
+                };
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let grown = (1.3 - 0.3 * cos) / r;
+                [grown * x[0], grown * x[1], 2.0 + 0.3 * sin]
+            });
+            let mut data = data;
+            if let Elements::Tet10(elements) = &data.elements {
+                for nodes in elements {
+                    for (edge, ends) in EDGES.into_iter().enumerate() {
+                        let [a, b] = ends.map(|end| data.nodes[nodes[end]]);
+                        data.nodes[nodes[4 + edge]] = std::array::from_fn(|k| f64::midpoint(a[k], b[k]));
+                    }
+                }
+            }
+            let tip = data.nodes.iter().position(|x| x[0].hypot(x[1]) < 1e-9 && x[2] == 3.3);
+            let mut data = moved(data, placed);
+            data.node_sets = vec![("tip".into(), vec![tip.expect("on the axis")])];
+            let mesh = split(&data, &["seat"]);
+            let case = format!("{degree:?}, {sectors} sectors, journal {has_journal}");
+            let motions = found(check(&mesh, &model(&mesh, [("rim", Support::fixed())], &["seat"])));
+            assert_eq!(motions, if has_journal { 1 } else { 3 }, "{case}");
+            // Held across the axis at one node, only the turn is left.
+            let origin = placed([0.0; 3]);
+            let across = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].map(|x| {
+                let end = placed(x);
+                let axis: Vector = std::array::from_fn(|k| end[k] - origin[k]);
+                axis.map(|a| a / length(axis))
+            });
+            let supports = [("rim", Support::fixed()), ("tip", along(&across))];
+            assert_eq!(found(check(&mesh, &model(&mesh, supports, &["seat"]))), 1, "{case}, tip held");
+        }
+    }
+}

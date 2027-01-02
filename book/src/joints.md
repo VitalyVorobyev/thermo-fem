@@ -59,19 +59,19 @@ So the library reports such motions as an error that names the joints. It looks 
 
 - **The hold** is the mean of $(\tilde{\mathbf n} \cdot \mathbf d)^2$ over the face, with the displacement $\mathbf d$ of one side against the other. The normal $\tilde{\mathbf n}$ comes closer to that of the real surface than the normal $\mathbf n$ of the facet: at each corner, it is the mean over the facets around it, weighted with their angles there, and it is interpolated in between.
 - **The doubt** is the mean of $\sum_i \left( (\tilde{\mathbf n}_i - \mathbf n_i) \cdot \mathbf d \right)^2$ over the same face, with the corners $i$ of each facet. It tells how much the mesh bends between its facets in the direction of the motion. Facets in one plane count as one, so that dividing them does not make the seat seem flat. Where the mesh does not show a curvature, at the border of a face
-  and across a single row of facets, it is estimated from the curvature beside it.
+  and across a single row of facets, it is estimated from the curvature beside it. For quadratic elements, the middles of the edges count like the corners. So does a tilt along each edge, because an edge with three nodes has no cubic term: in a regular mesh of a screw thread, all facets have the same error, and it is the only trace.
 
 A seat holds a motion if the hold is larger than 1.5 times the doubt with linear elements, and than 3 times with quadratic ones. With several seats, each difference may be multiplied by any positive factor before they are added, because a motion that is really free fails at every seat. The library looks for factors with which
 the sum is positive for all motions. It judges faces of fewer than 8 facets only together. Parts that are held in this way then hold others. Parts that only hold each other are judged together, and if they have more than 100 free motions, without these factors.
 
-This criterion is our own, and its factors come from experiments. In about 38 600 random cases, irregular shafts and balls on up to four pads, with 10 to 40 elements around the axis, it accepted a free motion of a ball in 5 and of a shaft in none. All 5 had a pad that is a single element wide. In a quarter of the cases, it also had doubts about a motion that the seat does hold.
+This criterion is our own, and its factors come from experiments. In about 38 600 random cases, irregular shafts and balls on up to four pads, with 10 to 40 elements around the axis, it accepted a free motion of a ball in 3 and of a shaft in none. All 3 had a pad that is a single element wide. In a fifth of the cases, it also had doubts about a motion that the seat does hold. The tests also contain nuts on a screw thread and journals with a fillet and a shoulder, in regular meshes only.
 
 **The check can refuse a seat that does hold its part**, if its mesh is too coarse to show it. In the tests, a cone with a half angle of 10 to 30 degrees was recognized with 48 linear elements around it, or with 12 quadratic ones whose middle nodes lie on the cone. Middle nodes on the chords make a quadratic mesh as angular as a linear one.
 Smaller elements help if their nodes lie on the real surface; dividing the elements of a coarse mesh does not. A small tangential stiffness helps too, as real seats have friction. An oval or conical section that continues smoothly into a long round one belongs to the same face and can be too small a part of it.
 
 **Two flat faces at less than 55 degrees to each other look like a coarse round seat**, such as the flanks of a shallow groove. The check then has doubts about the motion across them. At larger angles, it sees an edge between separate flat faces, which hold a part as described above. For faces beside a seat, this limit is 40 degrees. So a round seat needs at least 9 elements around it: a shaft with 6 is a hexagon.
 
-**It cannot recognize a round seat of which the mesh shows only separate flat faces:** linear elements on narrow pads that are a single element wide, if the shaft has no surface beside them either.
+**It cannot recognize every round seat on narrow pads.** If they are a single element wide, linear or with its middle nodes on the chords, and the shaft has no surface beside them, the mesh does not show how the seat bends across them. Flat pads then count as flat faces. For pads that are curved along their length, such as on an oval body, a motion that is free can pass as held too. Two elements across each pad are enough to show it.
 
 ## Accuracy
 

@@ -254,17 +254,27 @@ fn judge<'s>(
             _ => judged.push(Judgement { holds, doubts }),
         }
     };
+    let mut large = Vec::new();
     for seat in seats {
         let here = seat.iter().filter(|(pair, _)| pair.iter().any(|&part| start(part).is_some()));
         let here: Vec<_> = here.collect();
         let is_surrounded = here.iter().any(|(_, meeting)| meeting.is_surrounded);
         if is_surrounded && here.iter().map(|(_, meeting)| meeting.facets).sum::<usize>() >= seat::MANY {
-            add_unit(&here);
+            large.push(here);
         } else {
             small.extend(here);
         }
     }
-    // Small ones are judged together.
+    // Small ones are judged with the largest between the same parts, or else together.
+    small.retain(|&(pair, meeting)| {
+        let area = |unit: &[(&[usize; 2], &Meeting)]| {
+            unit.iter().filter(|(other, _)| *other == pair).map(|(_, meeting)| meeting.area).sum::<f64>()
+        };
+        let largest = large.iter_mut().max_by(|a, b| area(a).total_cmp(&area(b)));
+        let largest = largest.filter(|unit| area(unit) > 0.0);
+        largest.map(|unit| unit.push((pair, meeting))).is_none()
+    });
+    large.iter().for_each(|unit| add_unit(unit));
     if !small.is_empty() {
         add_unit(&small);
     }
@@ -556,7 +566,8 @@ pub(super) fn check_supports(
 
 /// Of `m` motions, those that no seat touches and those that no seat is known to hold. Both are given as orthonormal combinations.
 ///
-/// The doubt of a seat is at least its hold for every motion that it leaves free. So is the sum over all seats for a motion that all of them leave free, with any positive factor for each.
+/// This relies on one assumption, which experiments support and nothing proves: the doubt of a seat is at least its hold for every motion that it leaves free.
+/// Then so is the sum over all seats for a motion that all of them leave free, with any positive factor for each.
 /// Motions are held if there are factors with which the sum of the holds is larger for all of them. This looks for such factors: it raises those of
 /// the seats that hold a motion in question, because others without a bearing on it may cause the doubt.
 fn not_held(seats: &[Judgement], m: usize) -> Result<[Mat<f64>; 2], ElasticError> {
