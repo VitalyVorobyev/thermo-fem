@@ -829,7 +829,7 @@ fn regular_quadratic_meshes_leave_the_motion_along_the_surface_free() {
         (0.0, 2.75, 0.0, 0.2),
         (0.0, 1.0, 0.0, 0.5),
         (0.0, 0.577, 0.0, 0.5),
-        (0.0, 0.5, 1.0, 0.6),
+        (0.0, 0.5, 1.0, 0.4),
     ];
     let cases: Vec<_> = (0..profiles.len() * 2 * 3 * 2 * 2).collect();
     cases.into_par_iter().for_each(|case| {
@@ -885,6 +885,12 @@ fn regular_quadratic_meshes_leave_the_motion_along_the_surface_free() {
         let motions = found(check(&mesh, &model(&mesh, [("z0", Support::fixed())], &["seat"])));
         let (pitch, rise, bend, _) = profiles[case / 24];
         let shown = format!("pitch {pitch}, rise {rise}, bend {bend}, near {is_near}, shear {shear}");
-        assert!(motions >= 1, "{shown}, {per_turn} per turn, {rows} rows");
+        let case = format!("{shown}, {per_turn} per turn, {rows} rows");
+        // The narrow steep cone and a coarse bowl leave tilts in doubt too.
+        if rise < 2.0 && (bend == 0.0 || per_turn == 48) {
+            assert_eq!(motions, 1, "{case}");
+        } else {
+            assert!(motions >= 1, "{case}");
+        }
     });
 }

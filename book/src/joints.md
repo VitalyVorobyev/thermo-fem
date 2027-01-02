@@ -71,7 +71,7 @@ Smaller elements help if their nodes lie on the real surface; dividing the eleme
 
 **Two flat faces at less than 55 degrees to each other look like a coarse round seat**, such as the flanks of a shallow groove. The check then has doubts about the motion across them. At larger angles, it sees an edge between separate flat faces, which hold a part as described above. For faces beside a seat, this limit is 40 degrees. So a round seat needs at least 9 elements around it: a shaft with 6 is a hexagon.
 
-**It cannot recognize every round seat on narrow pads.** If they are a single element wide, linear or with its middle nodes on the chords, and the shaft has no surface beside them, the mesh does not show how the seat bends across them. Flat pads then count as flat faces. For pads that are curved along their length, such as on an oval body, a motion that is free can pass as held too. Two elements across each pad are enough to show it.
+**It cannot recognize every round seat on narrow pads.** If they are a single element wide, linear or with middle nodes that are not on the real surface, and the shaft has no surface beside them, the mesh does not show how the seat bends across them. Flat pads then count as flat faces. For pads that are curved along their length, such as on an oval body, a motion that is free can pass as held too. Two elements across each pad are enough to show it.
 
 ## Accuracy
 
