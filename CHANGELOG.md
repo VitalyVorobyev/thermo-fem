@@ -2,7 +2,7 @@
 
 All three packages share one version. In 0.x releases, the interface and the file formats can change with the second number.
 
-## Unreleased
+## 0.3.0 (2027-01-02)
 
 ### Added
 
@@ -10,6 +10,10 @@ All three packages share one version. In 0.x releases, the interface and the fil
 - `enclosure::ViewFactors` calculates how much radiation goes from one surface to another, past everything between them.
 - `Elastostatics::unsupported` and `inertia_relief = true` in problem files calculate bodies without supports, whose inertia balances the loads. `Displacement::acceleration` and the report have their acceleration.
 - `Problem::elastostatics` prepares the deformation of a problem file.
+
+### Changed
+
+- `ConductionModel` has the further field `enclosures`. A literal that lists all fields needs it, or ends with `..Default::default()`.
 
 ## 0.2.0 (2027-01-01)
 
