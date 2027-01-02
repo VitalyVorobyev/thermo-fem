@@ -18,3 +18,7 @@ workspace = true
 faer.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
+
+# Its threads do not compile for browsers.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+faer = { workspace = true, features = ["rayon"] }

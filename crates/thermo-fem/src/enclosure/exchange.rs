@@ -6,7 +6,7 @@ use faer::{Mat, Par};
 use rayon::prelude::*;
 
 use super::ViewFactors;
-use crate::linsolve::SolveError;
+use crate::linsolve::{SolveError, threads};
 
 /// Share of a face that is not covered by other parts or sees others, below which it is taken as rounding.
 const SMALLEST_UNCOVERED: f64 = 1e-9;
@@ -73,7 +73,7 @@ impl Exchange {
             }
         };
         let mut matrix = Mat::from_fn(size, size, entry);
-        let par = Par::rayon(0);
+        let par = threads();
         let mut memory =
             MemBuffer::new(llt::factor::cholesky_in_place_scratch::<f64>(size, par, Default::default()));
         let stack = MemStack::new(&mut memory);

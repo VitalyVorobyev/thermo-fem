@@ -83,6 +83,8 @@ In transient problems, the callback receives every accepted step, and the calcul
 Assembly and factorization use the threads of [Rayon](https://docs.rs/rayon)'s global pool. To limit them, call the library inside a pool of your own with
 `ThreadPool::install`.
 
+The library also compiles for `wasm32-unknown-unknown` and then uses one thread. The [demo](demo.md) solves its problem that way, beside the page in a web worker.
+
 ## Errors
 
 The library reports invalid input as an error and not by a panic. Each error names the region, surface or node it belongs to, and its message can be shown to users. Accuracy is checked too:

@@ -69,7 +69,7 @@ python-full: (python "-m ''")
 
 # Build the packages as they would be published, without publishing them
 package:
-    cargo package --workspace --exclude validation --exclude thermo-fem-py
+    cargo package --workspace --exclude validation --exclude thermo-fem-py --exclude thermo-fem-wasm
 
 # Time of a large elastic problem and speed-up of the assembly by threads; needs 4 GB of memory and a quiet computer
 bench *args:
@@ -80,12 +80,12 @@ doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 # Build the book and check that math and citations rendered
-book:
+book: demo
     mdbook build book
     python3 scripts/check_book.py
 
 # Serve the book locally
-book-serve:
+book-serve: demo
     mdbook serve book --open
 
 # Read VTU output back with meshio
@@ -101,7 +101,11 @@ parity *cases: vtu
 parity-update +cases:
     cd validation && pixi run -q python run_reference.py {{cases}} --update
 
+# Build the demo of the book and compare it with the command line
+demo:
+    scripts/build_demo.sh --test
+
 # Install pinned tools: mdBook with plugins into .tools, CalculiX and Gmsh through pixi
 tools:
-    cargo install --locked --root .tools mdbook@0.5.4 mdbook-katex@0.10.0 mdbook-bib@0.5.3
+    cargo install --locked --root .tools mdbook@0.5.4 mdbook-katex@0.10.0 mdbook-bib@0.5.3 wasm-bindgen-cli@0.2.132
     cd validation && pixi install
