@@ -1,6 +1,6 @@
 //! Elasticity, supports and mechanical loads in problem files.
 
-use thermo_fem::elastic::{Formulation, Support};
+use thermo_fem::elastic::{ElasticJoint, Formulation, Support};
 use thermo_fem::material::{Elasticity, EngineeringConstants, Expansion, Orientation};
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
 use thermo_fem_io::{Problem, parse_problem};
@@ -340,4 +340,85 @@ fn mechanical_names_are_those_of_the_mesh() {
     assert_eq!(check("body = {", "bod = {", "tip"), "regions: the mesh has no region `bod`");
     let message = error(COLD, "format = 1", "format = 1\nunused = ['base']");
     assert_eq!(message, "unused: `base` is used in supports");
+}
+
+/// Two blocks with the surface `glue` between them.
+const GLUED: &str = r#"
+format = 1
+materials = { metal = { young = 70e9, poisson = 0.33 } }
+regions = { lower = { material = "metal" }, upper = { material = "metal" } }
+joints = { glue = { normal = 2e12, tangential = 5e11 } }
+supports = { base = "fixed" }
+cases = { pushed = { pressure = { top = 1e5 } } }
+mesh = "glued.msh"
+"#;
+
+#[test]
+fn joints_have_two_stiffnesses() {
+    let stiffness = |problem: Problem| problem.elastic.expect("supports").joints["glue"];
+    let expected = ElasticJoint { normal: 2e12, tangential: 5e11 };
+    assert_eq!(stiffness(read(GLUED)), expected);
+    let slides = read(&GLUED.replace("5e11", "0"));
+    assert_eq!(stiffness(slides), ElasticJoint { tangential: 0.0, ..expected });
+    for (from, to, start) in [
+        ("2e12", "0.0", "joints.glue.normal: "),
+        ("2e12", "nan", "joints.glue.normal: "),
+        ("2e12", "inf", "joints.glue.normal: "),
+        ("5e11", "-1.0", "joints.glue.tangential: "),
+        ("5e11", "nan", "joints.glue.tangential: "),
+        ("supports = { base = \"fixed\" }", "", "joints.glue: only used for deformation"),
+        (
+            "joints",
+            "ties = { glue = { dependent = \"a\", independent = \"b\" } }\njoints",
+            "joints.glue: not possible for a tie",
+        ),
+    ] {
+        let message = error(GLUED, from, to);
+        // Without deformation, other entries are wrong too.
+        if !to.is_empty() {
+            assert!(message.starts_with(start), "{to}: {message}");
+        }
+    }
+    for entry in ["normal = 2e12", "normal = 2e12, tangential = 5e11, shear = 1.0"] {
+        let text = GLUED.replace("normal = 2e12, tangential = 5e11", entry);
+        assert!(parse_problem(&text).is_err(), "{entry}");
+    }
+    // With heat, the sides have different temperatures.
+    let warm = GLUED
+        .replace("young", "conductivity = 200.0, expansion = 2e-5, young")
+        .replace("format = 1", "format = 1\nstress_free = 300")
+        .replace("pressure", "temperature = { base = 300 }, pressure");
+    let message = parse_problem(&warm).expect_err("no conductance").to_string();
+    assert!(message.starts_with("conductance.glue: missing"), "{message}");
+    read(&warm.replace("joints", "conductance = { glue = 1e4 }\njoints"));
+}
+
+#[test]
+fn the_mesh_is_split_at_joints() {
+    use thermo_fem::mesh::{Elements, MeshData, Triangles};
+    let surface = |name: &str, nodes| (name.to_owned(), Triangles::Tri3(vec![nodes]));
+    let mesh = |regions: [&str; 2]| {
+        let mut all = vec![(regions[0].to_owned(), vec![0])];
+        if regions[0] == regions[1] {
+            all[0].1.push(1)
+        } else {
+            all.push((regions[1].to_owned(), vec![1]))
+        }
+        Mesh::new(MeshData {
+            nodes: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0; 3]],
+            node_tags: vec![1, 2, 3, 4, 5],
+            elements: Elements::Tet4(vec![[0, 1, 2, 3], [1, 2, 3, 4]]),
+            element_tags: vec![1, 2],
+            regions: all,
+            surfaces: vec![surface("base", [0, 2, 1]), surface("glue", [3, 1, 2]), surface("top", [4, 1, 3])],
+            node_sets: vec![],
+        })
+        .expect("valid mesh")
+    };
+    let problem = read(GLUED);
+    let whole = mesh(["lower", "upper"]);
+    assert_eq!(problem.prepare_mesh(whole.clone()).expect("fits"), whole.split(&["glue"]).expect("inside"));
+    let only = GLUED.replace(", upper = { material = \"metal\" }", "");
+    let message = read(&only).prepare_mesh(mesh(["lower", "lower"])).expect_err("a cut").to_string();
+    assert_eq!(message, "joints.glue: the surface does not lie between two regions everywhere");
 }

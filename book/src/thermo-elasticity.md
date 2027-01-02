@@ -89,7 +89,7 @@ about it in all directions. Each part $p$ with centre $\mathbf c_p$ and radius $
 
 $$ \mathbf u(\mathbf x) = \mathbf v_p + \mathbf w_p \times \frac{\mathbf x - \mathbf c_p}{r_p} . $$
 
-It must vanish along every direction held at a node, and parts must agree at common nodes. The motions that fulfil all these conditions are free. They are
+It must vanish along every direction held at a node, parts must agree at common nodes, and a [joint](joints.md) must not deform: without tangential stiffness, its sides may slide. The motions that fulfil all these conditions are free. They are
 reported for the first part that has any, as translations, rotations about an axis, or screws.
 
 Of all conditions, the library first selects the few that decide, at most six for each part: always the one that the motions still possible violate most. Motions whose largest displacement along any direction held is below $10^{-5}$ of their size count as free. The result therefore does not depend on the number of nodes. In very slender bodies, two short

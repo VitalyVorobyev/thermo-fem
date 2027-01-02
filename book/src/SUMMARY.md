@@ -16,6 +16,7 @@
 - [Time integration](time-integration.md)
 - [Thermo-elasticity](thermo-elasticity.md)
 - [Nearly incompressible materials](incompressibility.md)
+- [Joints that give way](joints.md)
 - [Ties between meshes that do not match](ties.md)
 - [Linear solvers](linear-solvers.md)
 

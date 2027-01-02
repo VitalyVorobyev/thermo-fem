@@ -149,6 +149,31 @@ class Tie:
     """Largest distance in m between faces that belong together."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class Joint:
+    """Stiffness of a surface between two regions that gives way, such as soft glue or parts that slide on each other.
+
+    Each value is the stress in Pa for each metre by which the sides move against each other. The joint pulls as well as it
+    pushes. For a thin layer of soft glue with the thickness ``t``, Poisson's ratio ``v`` and the shear modulus ``G``,
+    ``tangential`` is ``G / t`` and ``normal`` is ``2 * G * (1 - v) / (1 - 2 * v) / t``.
+
+    Example:
+        >>> model = Model(  # doctest: +SKIP
+        ...     mesh,
+        ...     regions={"board": laminate, "chip": ceramic},
+        ...     joints={"glue": Joint(normal=2e12, tangential=5e11)},
+        ...     conductance={"glue": 5000.0},
+        ...     supports={"base": FIXED},
+        ... )
+
+    """
+
+    normal: float
+    """Resistance to opening and closing in N/m³, above zero."""
+    tangential: float
+    """Resistance to sliding in N/m³. With zero, the sides slide without friction."""
+
+
 @dataclass(frozen=True)
 class Enclosure:
     """Surfaces that exchange radiation with each other."""
@@ -267,6 +292,8 @@ class Model:
     """Groups of surfaces that radiate to each other."""
     conductance: Mapping[str, float] = field(default_factory=dict[str, float], kw_only=True)
     """Conductance in W/(m² K) of surfaces between two regions, and of ties. Without it, parts are bonded."""
+    joints: Mapping[str, Joint] = field(default_factory=dict[str, Joint], kw_only=True)
+    """Surfaces between two regions whose sides move against each other. If heat is calculated, they need a `conductance` too."""
     supports: Mapping[str, Support] | None = field(default=None, kw_only=True)
     """Surfaces and node sets that are held. With them, the model also calculates the deformation."""
     inertia_relief: bool = field(default=False, kw_only=True)
@@ -363,6 +390,7 @@ class Model:
                 for name, region in regions.items()
             },
             "enclosures": {n: _entries(e) for n, e in self.enclosures.items()},
+            "joints": {n: _entries(joint) for n, joint in self.joints.items()},
             "cases": {name: _entries(case) for name, case in cases.items()},
             **_entries(self, "convection", "radiation", "conductance", "supports", "inertia_relief", "stress_free"),
         }

@@ -314,6 +314,36 @@ def test_parts_can_be_tied(bar: tf.Mesh) -> None:
     assert joint.ties["glue"].largest_gap == pytest.approx(0, abs=1e-12)
 
 
+def test_joints_give_way(bar: tf.Mesh) -> None:
+    left = bar.points[bar.tetrahedra].mean(axis=1)[:, 0] < 1.0
+    faces = np.sort(bar.tetrahedra[:, [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]]].reshape(-1, 3), axis=1)
+    between = np.unique(faces[np.all(np.isclose(bar.points[faces][:, :, 0], 1.0), axis=1)], axis=0)
+    mesh = tf.Mesh(
+        bar.points,
+        bar.tetrahedra,
+        regions={"first": np.flatnonzero(left), "second": np.flatnonzero(~left)},
+        surfaces={**bar.surfaces, "glue": between},
+    )
+    guided = tf.Model(
+        mesh,
+        regions={"first": STEEL, "second": STEEL},
+        supports={"left": tf.FIXED, "right": [(0, 1, 0), (0, 0, 1)]},
+        conductance={"glue": 1e3},
+        stress_free=300,
+    )
+    case = tf.LoadCase(temperature={"left": 300}, traction={"right": (1e6, 0, 0)})
+    stiff, soft = (
+        dataclasses.replace(guided, joints=joints).solve(case)
+        for joints in ({}, {"glue": tf.Joint(normal=1e9, tangential=0.0)})
+    )
+    assert stiff.forces.joints == {}
+    # The face of 1 m² opens by 1e6 Pa / 1e9 N/m³.
+    assert soft.forces.joints["glue"][0] == pytest.approx(1e6)
+    opening = soft.displacement[:, 0].max() - stiff.displacement[:, 0].max()
+    assert opening == pytest.approx(1e-3, rel=1e-2)
+
+
+
 def test_results_can_be_written(model: tf.Model, tmp_path: Path) -> None:
     result = model.solve(heated())
     result.write_vtu(tmp_path / "bar.vtu")
