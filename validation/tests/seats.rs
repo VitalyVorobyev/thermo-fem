@@ -334,3 +334,148 @@ fn a_shaft_can_be_held() {
         check(&mesh, &of).expect("glued at one end");
     }
 }
+
+/// A bushing with a stop in a housing, and a shaft in the bushing: only the shaft is free, and the bushing may not be blamed.
+#[test]
+fn the_part_that_is_free_is_named() {
+    for shape in SHAPES {
+        let heights = [0.0, 0.7, 1.4, 2.1];
+        let data = round(shape, &[0.5, 1.0, 1.5, 2.5], &heights, 24);
+        let radius = |x: Vector| x[0].hypot(x[1]);
+        let mut data = divide(data, ["inside", "housing"], "outer", |x| radius(x) > 1.54);
+        let (region, nodes) = (&data.regions, &data.nodes);
+        let inside = region.iter().position(|(name, _)| name == "inside").expect("divided");
+        let centre = |element: usize| -> Vector {
+            let of: Vec<usize> = match &data.elements {
+                Elements::Tet4(all) => all[element].to_vec(),
+                Elements::Tet10(all) => all[element][..4].to_vec(),
+            };
+            std::array::from_fn(|i| of.iter().map(|&n| nodes[n][i]).sum::<f64>() / 4.0)
+        };
+        let (bushing, shaft): (Vec<_>, Vec<_>) =
+            data.regions[inside].1.iter().partition(|&&element| radius(centre(element)) > 1.03);
+        data.regions.remove(inside);
+        // The bushing comes first in the mesh.
+        data.regions.insert(0, ("bushing".into(), bushing));
+        data.regions.push(("shaft".into(), shaft));
+        add_faces(&mut data, "inner", |x| (radius(x) - 1.0).abs() < 0.04);
+        add_outer_faces(&mut data, "rim", |x| x[2] == 0.0 && radius(x) > 1.4);
+        add_outer_faces(&mut data, "collar", |x| x[2] == 0.0 && radius(x) > 0.9 && radius(x) < 1.54);
+        let mesh = split(&moved(moved(data, twisted(0.05)), placed), &["inner", "outer"]);
+        // With a stop, the bushing turns in the housing, and the shaft in the bushing. Glued at its end, it holds still.
+        let mut of = model(
+            &mesh,
+            [("rim", Support::fixed()), ("collar", along(&[placed_axis()]))],
+            &["inner", "outer"],
+        );
+        let Err(ElasticError::CurvedSeat { .. }) = check(&mesh, &of) else { panic!("{shape:?}: both turn") };
+        of.supports.insert("collar".into(), Support::fixed());
+        let found = motions(check(&mesh, &of), "shaft", &format!("{shape:?}"));
+        assert_eq!(found.len(), 2, "{shape:?}: {found:?}");
+    }
+}
+
+#[test]
+fn a_loose_shaft_in_a_free_body_is_separate() {
+    let mesh = split(&moved(shaft(Shape::Linear, 16, &[0.0, 1.0, 2.0], 0.05), placed), &["seat"]);
+    let mut model = model(&mesh, [], &["seat"]);
+    model.densities = named([("peg", 7800.0), ("hole", 7800.0)]);
+    let error = Elastostatics::unsupported(&mesh, &model, &SparseCholesky).expect_err("the peg turns");
+    assert!(matches!(error, ElasticError::Separate { .. }), "{error}");
+}
+
+/// Every facet of a large sphere looks flat next to its neighbours.
+#[test]
+fn a_lens_turns_on_a_gently_curved_seat() {
+    let radius = 1000.0;
+    let across: Vec<_> = (-8..=8).map(|i| f64::from(i) / 8.0).collect();
+    for degree in DEGREES {
+        let data = grid(degree, [&across, &across, &[-0.5, 0.0, 0.5]]);
+        let data = divide(data, ["lens", "cell"], "seat", |x| x[2] < 0.0);
+        let sag = |[x, y, z]: Vector| {
+            let [x, y] = [
+                x + 0.03 * (3.0 * y).sin() * (1.0 - x * x),
+                y + 0.03 * (2.0 * x + 1.0).sin() * (1.0 - y * y),
+            ];
+            [x, y, z + (x * x + y * y) / (radius + (radius * radius - x * x - y * y).sqrt())]
+        };
+        let mesh = split(&moved(moved(data, sag), placed), &["seat"]);
+        let result = check(&mesh, &model(&mesh, [("z0", Support::fixed())], &["seat"]));
+        // Quadratic facets are so close to the sphere that there is no doubt.
+        let Err(ElasticError::CurvedSeat { motions, .. } | ElasticError::Free { motions, .. }) = result
+        else {
+            panic!("{degree:?}: accepted")
+        };
+        assert_eq!(motions.len(), 3, "{degree:?}: {motions:?}");
+    }
+}
+
+/// A hexagonal key holds the turn, in any position and with a single element on each side.
+#[test]
+fn a_hexagon_does_not_turn() {
+    for (shape, step) in
+        [Shape::Linear, Shape::Straight].into_iter().flat_map(|s| (0..12).map(move |i| (s, i)))
+    {
+        let data = shaft(shape, 6, &[0.0, 1.0, 2.0], 0.0);
+        let (sin, cos) = (0.37 * f64::from(step)).sin_cos();
+        let data = moved(data, |[x, y, z]| placed([cos * x - sin * y, sin * x + cos * y, z]));
+        let mesh = split(&data, &["seat"]);
+        let found = check(&mesh, &model(&mesh, [("rim", Support::fixed())], &["seat"]));
+        let Err(ElasticError::Free { motions, .. }) = found else { panic!("{shape:?}, {step}: {found:?}") };
+        assert!(
+            matches!(motions[..], [RigidMotion::Translation { .. }]),
+            "{shape:?}, {step}: only the slide is free, {motions:?}"
+        );
+    }
+}
+
+/// Within one region, the side that a facet names first is arbitrary.
+#[test]
+fn a_shaft_of_the_same_region_as_its_hole() {
+    for shape in SHAPES {
+        let mut data = shaft(shape, 16, &[0.0, 1.0, 2.0], 0.05);
+        let elements = data.regions.drain(..).flat_map(|(_, elements)| elements).collect();
+        data.regions = vec![("steel".into(), elements)];
+        // Half of the facets, in no order, have their normals the other way round.
+        let (_, seat) = data.surfaces.iter_mut().find(|(name, _)| name == "seat").expect("divided");
+        match seat {
+            Triangles::Tri3(all) => all.iter_mut().step_by(2).for_each(|t| t.swap(1, 2)),
+            Triangles::Tri6(all) => all.iter_mut().step_by(2).for_each(|t| {
+                t.swap(1, 2);
+                t.swap(3, 5);
+            }),
+        }
+        let mesh = split(&moved(data, placed), &["seat"]);
+        let result = check(&mesh, &model(&mesh, [("rim", Support::fixed())], &["seat"]));
+        assert_eq!(motions(result, "steel", &format!("{shape:?}")).len(), 2, "{shape:?}");
+    }
+}
+
+/// An oval end holds the turn of a shaft. A coarse round bearing at the other end cannot take this away.
+#[test]
+fn a_further_seat_does_not_loosen_a_part() {
+    let heights = [0.0, 1.0, 2.0, 3.0];
+    let data = round(Shape::Round, &[0.5, 1.0, 2.0], &heights, 16);
+    let radius = |x: Vector| x[0].hypot(x[1]);
+    let data = validation::ties::without(&data, |x| x[2] > 1.0 && x[2] < 2.0 && radius(x) > 1.03);
+    let mut data = divide(data, ["peg", "hole"], "seat", |x| radius(x) > 1.03);
+    add_outer_faces(&mut data, "outside", |x| radius(x) > 1.8);
+    add_outer_faces(&mut data, "end", |x| x[2] == 0.0 && radius(x) < 1.03);
+    add_part(&mut data, "seat", "oval", |x| x[2] < 1.0);
+    add_part(&mut data, "seat", "round", |x| x[2] > 2.0);
+    // Middle nodes at the round end go back to the chords, which makes it as angular as linear elements.
+    if let Elements::Tet10(all) = &data.elements {
+        for nodes in all {
+            for (edge, [a, b]) in EDGES.into_iter().enumerate() {
+                let [a, b] = [a, b].map(|corner| data.nodes[nodes[corner]]);
+                if a[2].min(b[2]) >= 2.0 {
+                    data.nodes[nodes[4 + edge]] = std::array::from_fn(|i| f64::midpoint(a[i], b[i]));
+                }
+            }
+        }
+    }
+    let oval = |[x, y, z]: Vector| placed([x * (1.0 + 0.2 * (2.0 - z).clamp(0.0, 1.0)), y, z]);
+    let mesh = split(&moved(data, oval), &["oval", "round"]);
+    let supports = [("outside", Support::fixed()), ("end", along(&[placed_axis()]))];
+    check(&mesh, &model(&mesh, supports, &["oval", "round"])).expect("held by the oval end");
+}

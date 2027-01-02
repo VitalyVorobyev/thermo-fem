@@ -413,7 +413,7 @@ pub enum ElasticError {
     /// of the mesh resist a little.
     #[error("without tangential stiffness, the curved faces of `{}` do not clearly hold the part of `{}` with its centre at ({:.6}, {:.6}, {:.6}) m: {}. Give a joint tangential stiffness or the part a support; for a seat that does hold it, use smaller or quadratic elements", joints.join("`, `"), regions.join("`, `"), centre[0], centre[1], centre[2], list(motions))]
     CurvedSeat {
-        /// Names of the joints, also of those that hold parts next to this one.
+        /// Names of the joints at the part, or of all that hold it together with others.
         joints: Vec<String>,
         /// Regions of the part.
         regions: Vec<String>,
@@ -422,7 +422,7 @@ pub enum ElasticError {
         /// Independent motions that are free or in doubt. They follow the facets of the mesh, so that an axis can be slightly tilted.
         motions: Vec<RigidMotion>,
     },
-    /// A body without supports consists of parts that can move against each other.
+    /// A body without supports consists of parts that can move against each other, or that only a curved seat without tangential stiffness seems to hold.
     #[error("without supports, all parts must move as one body, but the part of `{}` with its centre at ({:.6}, {:.6}, {:.6}) m can move against others", regions.join("`, `"), centre[0], centre[1], centre[2])]
     Separate {
         /// Regions of the part.
@@ -537,7 +537,9 @@ impl<'a> Elastostatics<'a> {
             return Err(ElasticError::Supported(name.clone()));
         }
         Self::build(mesh, model, solver, true).map_err(|error| match error {
-            ElasticError::Free { regions, centre, .. } => ElasticError::Separate { regions, centre },
+            ElasticError::Free { regions, centre, .. } | ElasticError::CurvedSeat { regions, centre, .. } => {
+                ElasticError::Separate { regions, centre }
+            }
             other => without_supports(other),
         })
     }
