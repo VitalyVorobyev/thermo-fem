@@ -1,6 +1,6 @@
 # thermo-fem
 
-Finite elements for heat conduction and thermo-elasticity of precision mechanical and optical assemblies, with the solver in Rust.
+Finite elements for heat conduction and thermo-elasticity of precision mechanical and optical assemblies, with the solver in Rust. `pip install thermo-fem` needs Python 3.11 or newer.
 
 ```python
 import thermo_fem as tf

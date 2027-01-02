@@ -1,11 +1,12 @@
 # Using Python
 
-The Python package `thermo-fem` has the same capabilities as the command line, with NumPy arrays for meshes and results. It needs Python 3.11 or newer.
-From a copy of the repository, this command installs it. It compiles the library, which takes [Rust](https://rustup.rs) and a few minutes:
+The Python package `thermo-fem` has the same capabilities as the command line, with NumPy arrays for meshes and results. It needs Python 3.11 or newer:
 
 ```sh
-pip install ./crates/thermo-fem-py
+pip install thermo-fem
 ```
+
+There are ready packages for Linux, macOS and Windows. On other systems, such as Windows on ARM or Alpine Linux, the command compiles the library, which takes [Rust](https://rustup.rs) and a few minutes.
 
 The examples below are tested with every change, and the first one is compared with CalculiX.
 
@@ -76,7 +77,7 @@ grid = result.to_pyvista()
 grid.warp_by_vector("u", factor=1000).plot(scalars="T")
 ```
 
-The fields have the same names as in [result files](capabilities.md#result-files). PyVista is not installed with this package. The extra `pyvista` adds it: `pip install "./crates/thermo-fem-py[pyvista]"`.
+The fields have the same names as in [result files](capabilities.md#result-files). PyVista is not installed with this package. The extra `pyvista` adds it: `pip install "thermo-fem[pyvista]"`.
 
 [meshio](https://pypi.org/project/meshio/) reads meshes in many formats besides that of Gmsh, and orders the nodes of an element in the same way:
 
