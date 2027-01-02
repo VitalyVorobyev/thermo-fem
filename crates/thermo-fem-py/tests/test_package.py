@@ -314,6 +314,34 @@ def test_parts_can_be_tied(bar: tf.Mesh) -> None:
     assert joint.ties["glue"].largest_gap == pytest.approx(0, abs=1e-12)
 
 
+def test_a_joint_gives_way(bar: tf.Mesh) -> None:
+    is_left = bar.points[bar.tetrahedra].mean(axis=1)[:, 0] < 1.0
+    faces = np.concatenate([bar.tetrahedra[is_left][:, f] for f in ([0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2])])
+    middle = faces[(bar.points[faces][:, :, 0] == 1.0).all(axis=1)]
+    parts = tf.Mesh(
+        bar.points,
+        bar.tetrahedra,
+        regions={"a": np.flatnonzero(is_left), "b": np.flatnonzero(~is_left)},
+        surfaces={**bar.surfaces, "glue": middle},
+    )
+    metal = tf.Material(young=200e9, poisson=0.0)
+    model = tf.Model(
+        parts,
+        regions={"a": metal, "b": metal},
+        supports={"left": tf.FIXED},
+        stiffness={"glue": tf.Stiffness(normal=1e10, tangential=0.5e10)},
+    )
+    result = model.solve(tf.LoadCase(traction={"right": [1e6, 0, 0]}))
+    # Strain of 1e6 / 200e9 over 2 m, and a gap of 1e6 / 1e10 m.
+    motion = result.surface("right").rigid_motion()
+    np.testing.assert_allclose(motion.translation, [10e-6 + 100e-6, 0, 0], atol=1e-14)
+    np.testing.assert_allclose(result.forces.joints["glue"], [1e6, 0, 0], atol=1e-4)
+    np.testing.assert_allclose(result.forces.imbalance, 0, atol=1e-4)
+    loose = dataclasses.replace(model, stiffness={"glue": tf.Stiffness(normal=1e10, tangential=0)})
+    with pytest.raises(tf.InputError, match="free to move"):
+        loose.solve(tf.LoadCase(traction={"right": [1e6, 0, 0]}))
+
+
 def test_results_can_be_written(model: tf.Model, tmp_path: Path) -> None:
     result = model.solve(heated())
     result.write_vtu(tmp_path / "bar.vtu")

@@ -146,7 +146,7 @@ impl Mesh {
         Ok(Self { data: MeshData::join(parts)? })
     }
 
-    /// The mesh that a problem was solved on. Joints with a conductance have their own nodes on each side.
+    /// The mesh that a problem was solved on. Joints with a conductance or a stiffness have their own nodes on each side.
     pub(crate) fn of(mesh: &Checked) -> Self {
         let triangles = |surface: &thermo_fem::mesh::Surface| {
             let faces = surface.facets().iter().map(|facet| mesh.face_nodes(facet.face));

@@ -18,6 +18,7 @@ from thermo_fem._model import (
     Model,
     Region,
     SolverName,
+    Stiffness,
     Table,
     Tie,
     Transient,
@@ -91,7 +92,8 @@ def read_problem(path: str | os.PathLike[str]) -> Problem:
     }
     ties = {name: Tie(**tie) for name, tie in entries.pop("ties", {}).items()}
     enclosures = {name: Enclosure(**values) for name, values in entries.pop("enclosures", {}).items()}
+    stiffness = {name: Stiffness(**values) for name, values in entries.pop("stiffness", {}).items()}
     cases = {name: LoadCase(**loads) for name, loads in entries.pop("cases").items()}
     transient = entries.pop("transient", None)
-    model = Model(mesh, regions=regions, ties=ties, enclosures=enclosures, **entries)
+    model = Model(mesh, regions=regions, ties=ties, enclosures=enclosures, stiffness=stiffness, **entries)
     return Problem(model, cases, None if transient is None else Transient(**transient))

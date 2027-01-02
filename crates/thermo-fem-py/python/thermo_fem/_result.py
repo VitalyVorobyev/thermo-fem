@@ -74,8 +74,11 @@ class Forces:
     """Of every region, only without supports."""
     ties: Mapping[str, FloatArray]
     """On the part with the dependent surface. The opposite force acts on the other one."""
+    joints: Mapping[str, FloatArray]
+    """Through joints with a stiffness, on the region that comes first in the mesh. The opposite force acts on the other
+    one."""
     imbalance: FloatArray
-    """Sum of all others except those of ties, which is zero apart from rounding."""
+    """Sum of all others except those of ties and joints, which is zero apart from rounding."""
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -253,8 +256,8 @@ class Result:
     def __init__(self, state: _native.State, mesh: Mesh, report: Mapping[str, Any], common: Mapping[str, Any]) -> None:
         self._state = state
         self.mesh = mesh
-        """Mesh that the results belong to. Joints with a conductance have their own nodes on each side, which makes
-        it differ from the mesh of the model."""
+        """Mesh that the results belong to. Joints with a conductance or a stiffness have their own nodes on each side,
+        which makes it differ from the mesh of the model."""
         self.report: Mapping[str, Any] = MappingProxyType(dict(report))
         """Summary of this case with the entries of ``report.json`` of the command line, which also has the accuracy of
         the solution and the differences between both sides of ties."""
@@ -317,7 +320,7 @@ class Result:
         """Forces of supports and loads."""
         forces = dict(self._report_of_deformation()["force"])
         imbalance = _vector(forces.pop("imbalance"))
-        named = {"inertia": None, "ties": None, **forces}
+        named = {"inertia": None, "ties": None, "joints": None, **forces}
         return Forces(**{name: _vectors(values) for name, values in named.items()}, imbalance=imbalance)
 
     @cached_property

@@ -149,6 +149,19 @@ class Tie:
     """Largest distance in m between faces that belong together."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class Stiffness:
+    """Stiffness per area of a joint between two parts, such as a layer of glue or a clamped contact.
+
+    It is the stress in Pa for each metre by which the two sides move against each other.
+    """
+
+    normal: float
+    """In N/m³ along the normal, for tension and pressure alike."""
+    tangential: float
+    """In N/m³ along the surface. With zero, the parts slide without friction."""
+
+
 @dataclass(frozen=True)
 class Enclosure:
     """Surfaces that exchange radiation with each other."""
@@ -266,7 +279,10 @@ class Model:
     enclosures: Mapping[str, Enclosure] = field(default_factory=dict[str, Enclosure], kw_only=True)
     """Groups of surfaces that radiate to each other."""
     conductance: Mapping[str, float] = field(default_factory=dict[str, float], kw_only=True)
-    """Conductance in W/(m² K) of surfaces between two regions, and of ties. Without it, parts are bonded."""
+    """Conductance in W/(m² K) of surfaces between two regions, and of ties. Without it, heat passes freely."""
+    stiffness: Mapping[str, Stiffness] = field(default_factory=dict[str, Stiffness], kw_only=True)
+    """Stiffness of surfaces between two regions. Without it, parts are bonded. If there is a temperature, the surface
+    also needs a `conductance`."""
     supports: Mapping[str, Support] | None = field(default=None, kw_only=True)
     """Surfaces and node sets that are held. With them, the model also calculates the deformation."""
     inertia_relief: bool = field(default=False, kw_only=True)
@@ -363,6 +379,7 @@ class Model:
                 for name, region in regions.items()
             },
             "enclosures": {n: _entries(e) for n, e in self.enclosures.items()},
+            "stiffness": {n: _entries(s) for n, s in self.stiffness.items()},
             "cases": {name: _entries(case) for name, case in cases.items()},
             **_entries(self, "convection", "radiation", "conductance", "supports", "inertia_relief", "stress_free"),
         }
