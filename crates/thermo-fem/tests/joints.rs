@@ -196,19 +196,7 @@ fn bonded_surfaces_do_not_open() {
     let loads = pull("xn", [1e6, -2e6, 3e6]);
     let expected = solve(&only_joints, &model, &loads);
     let found = solve(&all, &model, &loads);
-    // The mean displacement of every element identifies the sides.
-    let means = |mesh: &Mesh, values: &[Vector]| -> Vec<Vector> {
-        let mean = |element| {
-            let nodes = mesh.elements().nodes(element);
-            std::array::from_fn(|i| nodes.iter().map(|&n| values[n][i]).sum::<f64>() / 4.0)
-        };
-        (0..mesh.elements().len()).map(mean).collect()
-    };
-    let largest = expected.values.iter().flatten().fold(0.0, |max: f64, v| max.max(v.abs()));
-    let pairs = means(&all, &found.values).into_iter().zip(means(&only_joints, &expected.values));
-    for (element, (found, expected)) in pairs.enumerate() {
-        assert_near(found, expected, 1e-10 * largest, &format!("element {element}"));
-    }
+    let largest = assert_same([&all, &only_joints], [&found, &expected]);
     for (name, force) in &expected.forces.joints {
         assert_near(found.forces.joints[name], *force, 1e-8 * 1e3, name);
     }
@@ -216,6 +204,92 @@ fn bonded_surfaces_do_not_open() {
     let bonded = solve(&all, &ElasticModel { joints: BTreeMap::new(), ..model }, &loads);
     let change = bonded.values.iter().flatten().zip(found.values.iter().flatten());
     assert!(change.map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) > 0.1 * largest);
+}
+
+/// Compares displacements on two meshes with the same elements but different nodes, and returns the largest one.
+fn assert_same(meshes: [&Mesh; 2], found: [&Displacement; 2]) -> f64 {
+    let largest = found[1].values.iter().flatten().fold(0.0, |max: f64, v| max.max(v.abs()));
+    for element in 0..meshes[0].elements().len() {
+        let [first, second] = meshes.map(|mesh| mesh.elements().nodes(element));
+        for (a, b) in first.iter().zip(second) {
+            let case = format!("element {element}");
+            assert_near(found[0].values[*a], found[1].values[*b], 1e-10 * largest, &case);
+        }
+    }
+    largest
+}
+
+/// Two parts hang together only at an edge, and a bonded surface at which the mesh is split ends there, so that the mesh gives them nodes of their own. They must stay together, because the joint is elsewhere.
+#[test]
+fn parts_stay_together_at_an_edge_away_from_the_joint() {
+    let cells = [[0, 0, 0], [0, 0, 1], [1, 1, 0], [2, 1, 0]];
+    let all = (0..12).map(|c| [c % 3, c / 3 % 2, c / 6]);
+    let skip = all.filter(|cell| !cells.contains(cell)).collect();
+    let region = |[i, _, k]: [usize; 3]| [["low", "high"][k], "middle", "end"][i];
+    let mut data = Grid { cells: [3, 2, 2], skip }.data(region);
+    divide(&mut data, "z1", ["contact", "free"], 0, 0.01);
+    let whole = Mesh::new(data).expect("valid");
+    let expected_mesh = whole.split(&["x2"]).expect("inside");
+    let mesh = whole.split(&["contact", "x2"]).expect("inside");
+    // Four nodes of the contact, and one more for the part that touches it at the edge.
+    assert_eq!(mesh.nodes().len() - expected_mesh.nodes().len(), 5);
+    // The edge is a hinge, so the parts behind it need a support of their own.
+    let supports = [("x0", Support::fixed()), ("yn", along([[0.0, 1.0, 0.0]]))];
+    let wanted = model(&["low", "high", "middle", "end"], supports, [("x2", SOFT)]);
+    let loads = pull("xn", [1e6, 0.0, 2e5]);
+    let (found, expected) = (solve(&mesh, &wanted, &loads), solve(&expected_mesh, &wanted, &loads));
+    assert_same([&mesh, &expected_mesh], [&found, &expected]);
+}
+
+/// The two faces of a joint meet at 45 degrees. Both parts move as blocks, so that each face gives `K` times the displacement and its area, with its own normal also at the nodes of the fold.
+#[test]
+fn a_folded_joint_has_the_normal_of_each_face() {
+    for is_quadratic in [false, true] {
+        let mut data = grid([2, 2, 1]).data(|[i, j, _]| PARTS[i * j]);
+        // The faces of the last cell towards its neighbours.
+        divide(&mut data, "x1", ["inside_x", "upright"], 1, 0.01);
+        divide(&mut data, "y1", ["inside_y", "slanted"], 0, 0.01);
+        let (mut fold, mut others) = (Vec::new(), Vec::new());
+        for (name, triangles) in data.surfaces {
+            match triangles {
+                Triangles::Tri3(faces) if ["upright", "slanted"].contains(&name.as_str()) => {
+                    fold.extend(faces);
+                }
+                triangles => others.push((name, triangles)),
+            }
+        }
+        data.surfaces = others;
+        data.surfaces.push(("fold".into(), Triangles::Tri3(fold)));
+        for (whole, parts, axis) in [("xn", ["left_x", "right_x"], 1), ("yn", ["left_y", "right_y"], 0)] {
+            divide(&mut data, whole, parts, axis, 0.01);
+        }
+        if is_quadratic {
+            quadratic(&mut data);
+        }
+        // Planes of constant y become slanted by 45 degrees, and those of constant x stay.
+        data.nodes.iter_mut().for_each(|x| x[1] += x[0]);
+        let mesh = split(data, &["fold"]);
+        // So soft that the parts hardly deform.
+        let (normal, tangential) = (4e-3, 1e-3);
+        let held = ["x0", "y0", "left_x", "left_y", "right_x", "right_y"];
+        let joints = [("fold", ElasticJoint { normal, tangential })];
+        let model = model(&PARTS, held.map(|name| (name, Support::fixed())), joints);
+        let moved = [1e-4, 2e-4, -3e-4];
+        let loads = ElasticLoads {
+            displacements: named(["right_x", "right_y"].map(|name| (name, VectorValue::Uniform(moved)))),
+            ..Default::default()
+        };
+        let found = solve(&mesh, &model, &loads);
+        let half = 0.5_f64.sqrt();
+        let mut expected = [0.0; 3];
+        for (area, n) in [(1e-4, [1.0, 0.0, 0.0]), (1e-4 / half, [-half, half, 0.0])] {
+            let across: f64 = moved.iter().zip(n).map(|(u, n)| u * n).sum();
+            for i in 0..3 {
+                expected[i] += area * (tangential * moved[i] + (normal - tangential) * across * n[i]);
+            }
+        }
+        assert_near(found.forces.joints["fold"], expected, 1e-9 * 1e-10, &format!("{is_quadratic}"));
+    }
 }
 
 /// What a joint transmits is the whole load of a bar, along and across the axis.
