@@ -278,6 +278,21 @@ def test_meshes_are_checked(bar: tf.Mesh) -> None:
         tf.read_mesh("none.msh")
 
 
+def test_values_between_nodes(model: tf.Model) -> None:
+    result = model.solve(heated())
+    points = result.surface("right").at([[2.3, 0.3, 0.41], [2.0, 0.77, 0.9]])
+    np.testing.assert_allclose(points.positions, [[2, 0.3, 0.41], [2, 0.77, 0.9]], atol=1e-14)
+    np.testing.assert_allclose(points.distances, [0.3, 0], atol=1e-14)
+    np.testing.assert_allclose(points.temperature, 333.15)
+    np.testing.assert_allclose(points.values(model.mesh.points), points.positions, atol=1e-14)
+    with pytest.raises(tf.InputError, match="rows of three"):
+        result.surface("right").at([2.0, 0.5, 0.5])
+    with pytest.raises(tf.InputError, match="no finite distance"):
+        result.surface("right").at([[np.nan, 0.5, 0.5]])
+    with pytest.raises(tf.InputError, match="one row for each node"):
+        points.values([1.0, 2.0])
+
+
 def test_parts_can_be_tied(bar: tf.Mesh) -> None:
     names = {"left": "start", "right": "end"}
     moved = tf.Mesh(
