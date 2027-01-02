@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, overload
 
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
     import os
 
     import numpy.typing as npt
+    import pyvista as pv
 
 
 def von_mises(stress: npt.ArrayLike) -> FloatArray:
@@ -348,6 +351,24 @@ class Result:
 
         """
         self._state.write_vtu(path)
+
+    def to_pyvista(self) -> pv.UnstructuredGrid:
+        """Convert to a mesh of `PyVista <https://pyvista.org>`_ with all fields, named as in a file.
+
+        For example, ``T`` is the temperature and ``u`` the displacement.
+        This needs PyVista: ``pip install "thermo-fem[pyvista]"``.
+
+        Example:
+            >>> grid = result.to_pyvista()  # doctest: +SKIP
+            >>> grid.warp_by_vector("u", factor=1000).plot(scalars="T")  # doctest: +SKIP
+
+        """
+        import pyvista  # noqa: PLC0415 # optional
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "result.vtu"
+            self.write_vtu(path)
+            return pyvista.UnstructuredGrid(path)
 
     def _report_of_deformation(self) -> Mapping[str, Any]:
         if "deformation" not in self.report:
