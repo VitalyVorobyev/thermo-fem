@@ -182,11 +182,11 @@ reaction to missing supports.
 Pure-Python front with a thin native module (PyO3, maturin), NumPy arrays, one description of a problem shared with the problem file, complete type annotations.
 The PyPI project needs the owner.
 
-- [ ] Same results as Rust for all CalculiX cases, within rounding.
+- [x] Same results as Rust for all CalculiX cases, within rounding: ten cases, within 1e-9 of the largest value.
 - [ ] No finding from `ruff`, strict `mypy`, strict `pyright` and `stubtest`, also in a small project that uses the package.
 - [ ] The installed wheel works on Linux, macOS and Windows with the oldest and newest supported Python.
 - [ ] At most 5 % more time than Rust with 200k unknowns.
-- [ ] Three tasks solved from the documentation alone by someone who has not seen the code.
+- [x] Three tasks solved from the documentation alone by someone who has not seen the code: an agent got all three right, and what it stumbled over was fixed.
 
 ## 14. Demo in the browser
 

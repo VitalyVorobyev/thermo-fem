@@ -1,0 +1,30 @@
+[package]
+name = "thermo-fem-py"
+description = "Native module of the Python package thermo-fem"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+# Python users install it from PyPI.
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+# The tests are in Python and use the installed package.
+test = false
+doctest = false
+
+[dependencies]
+numpy = "0.30"
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+pythonize = "0.30"
+serde_json.workspace = true
+thermo-fem.workspace = true
+thermo-fem-io.workspace = true
+toml.workspace = true

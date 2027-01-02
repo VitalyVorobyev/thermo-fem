@@ -7,6 +7,7 @@
 | `crates/thermo-fem` | Library: mesh, elements, materials, assembly, physics, solvers | Read or write files, print |
 | `crates/thermo-fem-io` | Gmsh `.msh` 4.1, problem manifest, VTU and nodal results; unit and ordering conversion | Contain physics |
 | `crates/thermo-fem-cli` | Thin `thermo-fem` binary over the two | Contain logic worth testing alone |
+| `crates/thermo-fem-py` (not on crates.io) | Python package: typed dataclasses in `python/thermo_fem`, and a private native module that passes arrays and descriptions | Check input that `thermo-fem-io` checks, contain physics |
 | `validation` (unpublished) | Reference cases, benchmarks, CalculiX harness | Be a dependency of the others |
 
 One numerical crate instead of several: elements, assembly and solvers change together, and module visibility is a
@@ -148,8 +149,18 @@ Pure Rust and permissive licences, enforced by `deny.toml` for everything compil
 (without default features, with `std`, `rayon` and `sparse-linalg`: the default `npy` feature pulls in a C compiler), `rayon` for parallelism, `serde`
 with `toml` for manifests and `serde_json` for reports, `thiserror` for error types. Gmsh and CalculiX (both GPL) are separate programs used only to produce reference data.
 
+The Python package adds `pyo3`, `numpy` and `pythonize`, which its macros and conversions need; they compile under `unsafe_code = "forbid"`.
+
 The `.msh` reader is our own: `mshio` ignores physical group names, which are the only link between mesh and problem, and gives
 no line numbers.
+
+## Python package
+
+- **One description.** The dataclasses become a dictionary with the entries of a problem file, which `Problem::from_description` reads. Names, units and checks therefore cannot differ from those of files.
+  `thermo-fem-io` reads it through `toml::Value`, whose errors name the entry; those of most other formats only give a position.
+- **Scalar results come from `Report`**, arrays from the native module. A new entry in the report reaches `Result.report` without any change.
+- **No object keeps a factorization between calls**: the solvers borrow the mesh, and holding both in one Python object would take `unsafe` or a further dependency. `solve_all` shares it between load cases.
+- Tests use the installed wheel, not the source folder. `just python-check` runs the linters and type checkers in strict mode.
 
 ## Releases
 
