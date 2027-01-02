@@ -510,6 +510,52 @@ fn a_joint_with_a_conductance_is_solved_and_written() {
     assert!(heat["imbalance"].as_f64().is_some_and(|value| value.abs() < 1e-7), "{heat}");
 }
 
+/// The force on one of two parts passes through the joint between them, whose sides then have different displacements. Without stiffness along the joint, nothing holds the part.
+#[test]
+fn a_joint_with_a_stiffness_is_solved_and_written() {
+    let output = directory("stiffness");
+    std::fs::create_dir_all(&output).expect("own directory");
+    let problem = output.join("problem.toml");
+    let text = format!(
+        r#"
+format = 1
+mesh = '{VALIDATION}/reference/pressed_module/mesh.msh'
+materials = {{ metal = {{ young = 100e9, poisson = 0.3 }} }}
+regions = {{ base = {{ material = "metal" }}, layer = {{ material = "metal" }}, module = {{ material = "metal" }} }}
+stiffness = {{ seat = {{ normal = 1e12, tangential = 3e11 }} }}
+supports = {{ cold = "fixed" }}
+cases = {{ pushed = {{ pressure = {{ lit = 1e5 }} }} }}
+"#
+    );
+    std::fs::write(&problem, &text).expect("own file");
+    let [file, results] = [problem.clone(), output.join("results")].map(|path| path.display().to_string());
+    let result = run(&["solve", &file, "--output", &results, "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let report = std::fs::read_to_string(Path::new(&results).join("report.json")).expect("a report");
+    let report: serde_json::Value = serde_json::from_str(&report).expect("valid JSON");
+    let force = &report["cases"]["pushed"]["deformation"]["force"];
+    // 1e5 Pa on 16 x 10 mm² push against x, here on the base as the first region.
+    for (i, expected) in [-16.0, 0.0, 0.0].into_iter().enumerate() {
+        let through = force["joints"]["seat"][i].as_f64().expect("a number");
+        assert!((through - expected).abs() < 1e-7, "{force}");
+        assert!(force["imbalance"][i].as_f64().is_some_and(|value| value.abs() < 1e-7), "{force}");
+    }
+    let found = thermo_fem_io::read_nodal(Path::new(&results).join("nodal.csv")).expect("nodal values");
+    let mut sides: HashMap<u64, Vec<f64>> = HashMap::new();
+    for row in found.iter().filter(|row| row.region.is_some()) {
+        sides.entry(row.node).or_default().push(row.displacement.expect("a displacement")[0]);
+    }
+    // On average, the sides slide by F / (k_t A) = 0.185 µm.
+    let slips: Vec<f64> = sides.values().map(|u| (u[0] - u[1]).abs()).collect();
+    assert!(!slips.is_empty() && slips.iter().all(|slip| *slip > 1e-8 && *slip < 1e-6), "{slips:?}");
+
+    std::fs::write(&problem, text.replace("3e11", "0.0")).expect("own file");
+    let result = run(&["solve", &file, "--output", &results]);
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{message}");
+    assert!(message.contains("free to move") && message.contains("rotation about z"), "{message}");
+}
+
 /// Four elements around a line, in the regions a, b, a and b, with joints between them. Both copies of `a` at the line look the same in
 /// `nodal.csv`, but not in the other files.
 #[test]

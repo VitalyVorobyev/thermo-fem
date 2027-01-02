@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use thermo_fem::elastic::{ElasticLoads, ElasticModel, Formulation, Support, VectorValue};
+use thermo_fem::elastic::{ElasticJoint, ElasticLoads, ElasticModel, Formulation, Support, VectorValue};
 use thermo_fem::material::{Elasticity, EngineeringConstants, Expansion, MaterialError, Orientation};
 use thermo_fem::thermal::Value;
 
-use crate::problem::{Case, File, Material, PrincipalValues, ProblemError, invalid, orientation};
+use crate::problem::{
+    Case, File, Material, PrincipalValues, ProblemError, StiffnessEntry, invalid, orientation,
+};
 use crate::property::{ExpansionEntry, Form, Property};
 
 /// Mechanical loads and prescribed displacements of one case. They do not depend on time. Keys are names in the mesh.
@@ -107,7 +109,9 @@ pub(crate) fn elastic_model(
             };
             Some(format!("regions.{name}.{key}"))
         });
-        let at = own.or_else(|| file.stress_free.as_ref().map(|_| "stress_free".to_owned()));
+        let at = own
+            .or_else(|| file.stress_free.as_ref().map(|_| "stress_free".to_owned()))
+            .or_else(|| file.stiffness.keys().next().map(|name| format!("stiffness.{name}")));
         return match at {
             Some(at) => Err(invalid(at, ONLY_DEFORMATION)),
             None => Ok(None),
@@ -122,6 +126,9 @@ pub(crate) fn elastic_model(
     let mut model = ElasticModel::default();
     for (name, entry) in file.supports.iter().flatten() {
         model.supports.insert(name.clone(), support(&format!("supports.{name}"), entry)?);
+    }
+    for (name, entry) in &file.stiffness {
+        model.joints.insert(name.clone(), stiffness(name, entry, file, has_temperature)?);
     }
     let common = file.stress_free.as_ref().map(|entry| entry.kelvin().map_err(|e| invalid("stress_free", e)));
     let common = common.transpose()?;
@@ -183,6 +190,30 @@ pub(crate) fn elastic_model(
         }
     }
     Ok(Some(model))
+}
+
+/// Stiffness of a joint between parts.
+fn stiffness(
+    name: &str,
+    &StiffnessEntry { normal, tangential }: &StiffnessEntry,
+    file: &File,
+    has_temperature: bool,
+) -> Result<ElasticJoint, ProblemError> {
+    let error = |key: &str, problem: String| Err(invalid(format!("stiffness.{name}{key}"), problem));
+    if !(normal > 0.0 && normal.is_finite()) {
+        return error(".normal", format!("must be positive and finite, not {normal}"));
+    }
+    if !(tangential >= 0.0 && tangential.is_finite()) {
+        return error(".tangential", format!("must be zero or positive and finite, not {tangential}"));
+    }
+    if file.ties.contains_key(name) {
+        return error("", "only for a surface between two regions of one mesh; tied parts are bonded".into());
+    }
+    if has_temperature && !file.conductance.contains_key(name) {
+        let problem = "the joint also needs an entry in `conductance`, because its sides can have different temperatures";
+        return error("", problem.into());
+    }
+    Ok(ElasticJoint { normal, tangential })
 }
 
 /// Formulation of a region, or `None` if it is not given and not needed.

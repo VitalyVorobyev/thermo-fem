@@ -33,7 +33,7 @@ pub struct Problem {
     /// Conductivities, film coefficients, emissivities, enclosures, conductances and prescribed names. Empty if the problem is purely
     /// [mechanical](Self::has_temperature).
     pub model: ConductionModel,
-    /// Elasticities, expansions, stress-free temperatures, densities and supports, None for a purely thermal problem. See [`elastostatics`](Self::elastostatics).
+    /// Elasticities, expansions, stress-free temperatures, densities, supports and joints that give way, None for a purely thermal problem. See [`elastostatics`](Self::elastostatics).
     pub elastic: Option<ElasticModel>,
     /// Whether inertia balances the loads, because the body has [no supports](Elastostatics::unsupported).
     pub inertia_relief: bool,
@@ -133,7 +133,7 @@ pub enum ProblemError {
     #[error("the mesh of all parts: {0}")]
     Mesh(MeshError),
     /// The mesh cannot be split at the joints.
-    #[error("conductance: {0}")]
+    #[error("the joints between parts: {0}")]
     Split(MeshError),
     /// The file has another format version.
     #[error("format {0} is not supported, only format 1")]
@@ -201,7 +201,7 @@ pub(crate) struct File {
     #[serde(default)]
     unused: Vec<String>,
     #[serde(default)]
-    ties: BTreeMap<String, TieEntry>,
+    pub ties: BTreeMap<String, TieEntry>,
     pub stress_free: Option<Temperature>,
     pub materials: BTreeMap<String, Material>,
     pub regions: BTreeMap<String, RegionEntry>,
@@ -216,7 +216,9 @@ pub(crate) struct File {
     #[serde(default)]
     enclosures: BTreeMap<String, EnclosureEntry>,
     #[serde(default)]
-    conductance: BTreeMap<String, f64>,
+    pub conductance: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub stiffness: BTreeMap<String, StiffnessEntry>,
     transient: Option<TransientEntry>,
     cases: BTreeMap<String, Case>,
 }
@@ -236,10 +238,17 @@ enum MeshFiles {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TieEntry {
+pub(crate) struct TieEntry {
     dependent: String,
     independent: String,
     max_gap: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StiffnessEntry {
+    pub normal: f64,
+    pub tangential: f64,
 }
 
 #[derive(Deserialize)]
@@ -463,6 +472,13 @@ enum NumberCourse {
 /// force = { tip = [0.0, 0.0, -1.0] } # N on every node of a node set
 /// body_force = { board = [0.0, 0.0, -1e3] } # N/m³
 /// gravity = [0.0, 0.0, -9.81]     # m/s²
+/// ```
+///
+/// Parts of one mesh are bonded, except at surfaces with a stiffness. If there is a temperature, they need a conductance too:
+///
+/// ```toml
+/// [stiffness]                     # of joints between parts in N/m³, the same for all cases
+/// joint = { normal = 1e13, tangential = 4e12 } # without tangential stiffness, they slide
 /// ```
 ///
 /// A body without supports, such as one in free flight, has `inertia_relief = true` before the first section and no section `[supports]`. Then the loads accelerate it, and inertia balances them.
@@ -820,22 +836,26 @@ impl Problem {
         ProblemError::Mesh(error)
     }
 
-    /// Checks that the mesh belongs to the problem, and [splits](Mesh::split) it at the joints with a conductance. Solve with the mesh returned. It must already have the [`ties`](Self::ties), as after [`read_mesh`](Self::read_mesh) or [`Mesh::with_ties`].
+    /// Checks that the mesh belongs to the problem, and [splits](Mesh::split) it at the joints with a conductance or a stiffness. Solve with the mesh returned. It must already have the [`ties`](Self::ties), as after [`read_mesh`](Self::read_mesh) or [`Mesh::with_ties`].
     ///
     /// # Errors
     /// If a name occurs only in the problem or only in the mesh, except for those in [`unused`](Self::unused), or if a joint does not lie between two regions.
     pub fn prepare_mesh(&self, mesh: Mesh) -> Result<Mesh, ProblemError> {
         self.check_names(&mesh)?;
-        let joints: Vec<_> = self.joints().map(String::as_str).collect();
+        let joints: BTreeSet<_> = self.joints().map(|(_, name)| name.as_str()).collect();
+        let joints: Vec<_> = joints.into_iter().collect();
         if joints.is_empty() {
             return Ok(mesh);
         }
         mesh.split(&joints).map_err(ProblemError::Split)
     }
 
-    /// Surfaces with a conductance at which the mesh is split. The others are ties.
-    fn joints(&self) -> impl Iterator<Item = &String> {
-        self.model.conductances.keys().filter(|name| !self.ties.iter().any(|tie| tie.name == **name))
+    /// Surfaces at which the mesh is split, with the section that names them. They can have a conductance, a stiffness or both. Other conductances are those of ties.
+    fn joints(&self) -> impl Iterator<Item = (&'static str, &String)> {
+        let is_tie = |name: &String| self.ties.iter().any(|tie| tie.name == *name);
+        let conductances = self.model.conductances.keys().filter(move |name| !is_tie(name));
+        let stiffnesses = self.elastic.iter().flat_map(|model| model.joints.keys());
+        conductances.map(|name| ("conductance", name)).chain(stiffnesses.map(|name| ("stiffness", name)))
     }
 
     fn check_names(&self, mesh: &Mesh) -> Result<(), ProblemError> {
@@ -879,14 +899,14 @@ impl Problem {
             }
         }
         let regions = mesh.element_regions();
-        for name in self.joints() {
-            // Otherwise neither the results nor the direction of the heat would tell the two sides apart.
+        for (section, name) in self.joints() {
+            // Otherwise neither the results nor the direction of the heat or force would tell the two sides apart.
             let is_between = |facet: &Facet| {
                 facet.opposite.is_some_and(|other| regions[other.element] != regions[facet.face.element])
             };
             if mesh.surface(name).is_some_and(|surface| !surface.facets().iter().all(is_between)) {
                 let problem = "the surface does not lie between two regions everywhere";
-                return Err(invalid(format!("conductance.{name}"), problem));
+                return Err(invalid(format!("{section}.{name}"), problem));
             }
         }
         let is_free = |name: &str| {
@@ -911,7 +931,11 @@ impl Problem {
                 uses.push(Use { name, at: format!("ties.{tie}.{side}"), kind: Kind::Surface });
             }
         }
-        uses.extend(self.joints().map(|name| Use { name, at: "conductance".into(), kind: Kind::Surface }));
+        uses.extend(self.joints().map(|(section, name)| Use {
+            name,
+            at: section.into(),
+            kind: Kind::Surface,
+        }));
         add(&mut uses, "radiation", Kind::Surface, &self.model.emissivities);
         for (name, enclosure) in &self.model.enclosures {
             let at = format!("enclosures.{name}.emissivities");

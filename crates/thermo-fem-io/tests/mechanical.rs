@@ -1,9 +1,9 @@
 //! Elasticity, supports and mechanical loads in problem files.
 
-use thermo_fem::elastic::{Formulation, Support};
+use thermo_fem::elastic::{ElasticJoint, Formulation, Support};
 use thermo_fem::material::{Elasticity, EngineeringConstants, Expansion, Orientation};
 use thermo_fem::mesh::{Elements, Mesh, MeshData, Triangles};
-use thermo_fem_io::{Problem, parse_problem};
+use thermo_fem_io::{Problem, ProblemError, parse_problem};
 
 const VALID: &str = r#"
 format = 1
@@ -148,6 +148,73 @@ fn nearly_incompressible_regions_are_read() {
 }
 
 #[test]
+fn joints_have_a_stiffness() {
+    let with = |text: &str, entry: &str| {
+        let conductance = if text == VALID { "[conductance]\nglue = 5000.0\n\n" } else { "" };
+        let (before, after) = text.split_once("[regions]").unwrap_or((text, ""));
+        let (before, after) = match after {
+            "" => (before.to_owned(), format!("[stiffness]\n{entry}\n")),
+            _ => (before.to_owned(), format!("{conductance}[stiffness]\n{entry}\n\n[regions]{after}")),
+        };
+        parse_problem(&(before + &after))
+    };
+    let glue = "glue = { normal = 1e13, tangential = 4e12 }";
+    for text in [VALID, COLD] {
+        let joints = with(text, glue).expect("valid").elastic.expect("supports").joints;
+        assert_eq!(joints["glue"], ElasticJoint { normal: 1e13, tangential: 4e12 });
+        assert!(with(text, "glue = { normal = 1, tangential = 0 }").is_ok(), "sliding");
+        for (entry, start) in [
+            ("glue = { normal = 0.0, tangential = 1.0 }", "stiffness.glue.normal: "),
+            ("glue = { normal = inf, tangential = 1.0 }", "stiffness.glue.normal: "),
+            ("glue = { normal = 1.0, tangential = -1.0 }", "stiffness.glue.tangential: "),
+            ("glue = { normal = 1.0, tangential = nan }", "stiffness.glue.tangential: "),
+        ] {
+            let message = with(text, entry).expect_err(entry).to_string();
+            assert!(message.starts_with(start), "{entry}: {message}");
+        }
+        for entry in ["glue = { normal = 1.0 }", "glue = 1.0"] {
+            assert!(matches!(with(text, entry), Err(ProblemError::Syntax(_))), "{entry}");
+        }
+    }
+    // Its sides can have different temperatures, so a problem with temperatures has to tell how heat passes.
+    let message = with(VALID, &glue.replace("glue", "seat")).expect_err("no conductance").to_string();
+    assert!(message.starts_with("stiffness.seat: ") && message.contains("`conductance`"), "{message}");
+    let tied = COLD.replace("mesh =", "ties = { glue = { dependent = \"a\", independent = \"b\" } }\nmesh =");
+    let message = with(&tied, glue).expect_err("a tie").to_string();
+    assert!(message.starts_with("stiffness.glue: ") && message.contains("tied"), "{message}");
+}
+
+/// The mesh is split where the parts give way, and only between regions.
+#[test]
+fn meshes_are_split_at_joints_with_a_stiffness() {
+    let text = COLD.replace("pressure = { side = 1e5 }", "")
+        + "[stiffness]\nglue = { normal = 1.0, tangential = 1.0 }";
+    for (regions, is_possible) in [(vec![vec![0], vec![1]], true), (vec![vec![0, 1]], false)] {
+        let names: Vec<_> = ["body", "other"].into_iter().take(regions.len()).collect();
+        let entries: String =
+            names.iter().map(|name| format!("{name} = {{ material = \"metal\" }}, ")).collect();
+        let problem = read(&text.replace("body = { material = \"metal\" }", entries.trim_end_matches(", ")));
+        let mesh = Mesh::new(MeshData {
+            nodes: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0; 3]],
+            node_tags: vec![1, 2, 3, 4, 5],
+            elements: Elements::Tet4(vec![[0, 1, 2, 3], [1, 2, 3, 4]]),
+            element_tags: vec![1, 2],
+            regions: names.iter().map(|name| (*name).into()).zip(regions).collect(),
+            surfaces: vec![("glue".into(), Triangles::Tri3(vec![[3, 1, 2]]))],
+            node_sets: vec![("base".into(), vec![0])],
+        })
+        .expect("valid mesh");
+        let found = problem.prepare_mesh(mesh.clone());
+        if is_possible {
+            assert_eq!(found.expect("a joint"), mesh.split(&["glue"]).expect("a joint"));
+        } else {
+            let message = found.expect_err("within a region").to_string();
+            assert!(message.starts_with("stiffness.glue: "), "{message}");
+        }
+    }
+}
+
+#[test]
 fn a_problem_without_conductivities_is_purely_mechanical() {
     let problem = read(COLD);
     assert!(!problem.has_temperature());
@@ -189,6 +256,11 @@ fn a_problem_without_supports_is_purely_thermal() {
         (
             thermal.replace("\"board\", axes", "\"board\", formulation = \"standard\", axes"),
             "regions.board.formulation: ",
+        ),
+        (
+            thermal
+                .replace("[regions]", "[stiffness]\nglue = { normal = 1.0, tangential = 1.0 }\n\n[regions]"),
+            "stiffness.glue: ",
         ),
         (format!("{thermal}\ngravity = [0.0, 0.0, 1.0]"), "cases.loaded.gravity: "),
         (format!("{thermal}\npressure = {{ top = 1.0 }}"), "cases.loaded.pressure: "),
