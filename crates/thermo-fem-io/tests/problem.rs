@@ -132,6 +132,85 @@ fn syntax_errors_give_the_line() {
     assert_eq!(error("format = 1", "format = 2\nnew = 3"), "format 2 is not supported, only format 1");
 }
 
+/// The entries of a problem file as JSON.
+fn json(text: &str) -> serde_json::Value {
+    let entries: toml::Table = toml::from_str(text).expect("valid TOML");
+    serde_json::to_value(entries).expect("no dates")
+}
+
+#[test]
+fn a_description_in_another_format_is_the_same_problem() {
+    for text in [VALID.to_owned(), TRANSIENT.to_owned(), parts(PARTS, GLUE)] {
+        let problem = Problem::from_description(json(&text)).expect("valid");
+        assert_eq!(format!("{problem:?}"), format!("{:?}", parse_problem(&text).expect("valid")));
+    }
+}
+
+/// There are no lines, so the message has the keys.
+#[test]
+fn errors_in_a_description_name_the_entry() {
+    for (pointer, value, expected) in [
+        ("/materials/metal/conductivity", "\"x\"", "a number or a list of three numbers"),
+        ("/materials/metal/conductivity", "\"x\"", "materials.metal.conductivity"),
+        ("/materials/metal/conductivity", "-1.0", "materials.metal.conductivity"),
+        ("/convection/sink", "true", "convection.sink"),
+        ("/regions/cover", "{}", "regions.cover"),
+        ("/regions/cover", "{}", "missing field `material`"),
+        ("/regions/cover", "{ \"material\": \"metal\", \"axis\": 1 }", "unknown field `axis`"),
+        ("/cases/warm/flux/top", "[1.0]", "cases.warm.flux.top"),
+        ("/regions/cover/material", "null", "regions.cover.material: has no value"),
+        ("/cases/warm/source", "{ \"board\": null }", "cases.warm.source.board: has no value"),
+        ("/materials/board/conductivity", "[20.0, null, 0.4]", "materials.board.conductivity: has no value"),
+        ("/format", "2", "format 2 is not supported, only format 1"),
+    ] {
+        let mut description = json(VALID);
+        *description.pointer_mut(pointer).expect(pointer) = serde_json::from_str(value).expect("JSON");
+        let message = Problem::from_description(description).expect_err(expected).to_string();
+        assert!(message.contains(expected), "{message}\ndoes not contain {expected}");
+    }
+}
+
+#[test]
+fn a_description_without_entries_is_an_error() {
+    let message = Problem::from_description(serde_json::json!(null)).expect_err("nothing").to_string();
+    assert_eq!(message, "the description has no value");
+}
+
+/// Integers stand for physical values as well, also beyond those of TOML.
+#[test]
+fn large_integers_are_numbers() {
+    let mut description = json(VALID);
+    description["convection"]["sink"] = u64::MAX.into();
+    let problem = Problem::from_description(description).expect("valid");
+    assert_eq!(problem.model.film_coefficients["sink"], 2.0_f64.powi(64));
+}
+
+#[test]
+fn a_mesh_can_come_from_memory() {
+    let text = parts(PARTS, GLUE);
+    let from_files = parse_problem(&text).expect("valid");
+    let data = from_files.meshes.iter().map(|path| thermo_fem_io::read_msh_data(path).expect("a mesh"));
+    let data = MeshData::join(data).expect("two parts");
+    let mut description = json(&text);
+    description.as_object_mut().expect("entries").remove("mesh").expect("files");
+    let problem = Problem::from_description(description).expect("valid");
+    assert!(problem.meshes.is_empty());
+    let mesh = problem.build_mesh(data.clone()).expect("the same mesh");
+    let expected = from_files.read_mesh().expect("the mesh");
+    assert_eq!((mesh.nodes(), mesh.node_tags()), (expected.nodes(), expected.node_tags()));
+    assert_eq!(
+        mesh.tie("glue").map(|tie| tie.covered_area()),
+        expected.tie("glue").map(|t| t.covered_area())
+    );
+
+    let message = problem.read_mesh().expect_err("no files").to_string();
+    assert_eq!(message, "mesh: missing, so there is no file to read");
+    let mut renamed = data;
+    renamed.surfaces.retain(|(name, _)| name != "chip_bottom");
+    let message = problem.build_mesh(renamed).expect_err("no such surface").to_string();
+    assert_eq!(message, "ties.glue.dependent: the mesh has no surface `chip_bottom`");
+}
+
 #[test]
 fn values_that_cannot_be_used_are_located() {
     for (from, to, start) in [
