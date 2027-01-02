@@ -71,6 +71,8 @@ jobs:
       - run: uv run --no-sync maturin build --release --out dist
       - run: uv pip install --no-deps dist/*.whl
       - run: uv run --no-sync python -m mypy.stubtest thermo_fem._native
+      - run: uv run --no-sync mypy --config-file tests/sample/pyproject.toml tests/sample
+      - run: uv run --no-sync pyright --project tests/sample
       - run: uv run --no-sync pytest
         env:
           THERMO_FEM_PROGRAM: ${{ github.workspace }}/target/release/thermo-fem

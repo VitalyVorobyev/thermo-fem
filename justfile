@@ -50,6 +50,8 @@ python *args: python-tools
     cd {{python}} && rm -rf dist && uv run --no-sync maturin build --release --quiet --out dist
     cd {{python}} && uv pip install --quiet --reinstall --no-deps dist/*.whl
     cd {{python}} && uv run --no-sync python -m mypy.stubtest thermo_fem._native
+    cd {{python}} && uv run --no-sync mypy --config-file tests/sample/pyproject.toml tests/sample
+    cd {{python}} && uv run --no-sync pyright --project tests/sample
     cd {{python}} && THERMO_FEM_PROGRAM="${CARGO_TARGET_DIR:-{{justfile_directory()}}/target}/release/thermo-fem" uv run --no-sync pytest --quiet {{ if args == "" { "-m 'not slow'" } else { args } }}
 
 [private]

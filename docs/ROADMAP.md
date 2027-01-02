@@ -183,7 +183,7 @@ Pure-Python front with a thin native module (PyO3, maturin), NumPy arrays, one d
 The PyPI project needs the owner.
 
 - [x] Same results as Rust for all CalculiX cases, within rounding: ten cases, within 1e-9 of the largest value.
-- [ ] No finding from `ruff`, strict `mypy`, strict `pyright` and `stubtest`, also in a small project that uses the package.
+- [x] No finding from `ruff`, strict `mypy`, strict `pyright` and `stubtest`, also in a small project that uses the package: `tests/sample`, checked in CI against the installed wheel.
 - [ ] The installed wheel works on Linux, macOS and Windows with the oldest and newest supported Python.
 - [ ] At most 5 % more time than Rust with 200k unknowns.
 - [x] Three tasks solved from the documentation alone by someone who has not seen the code: an agent got all three right, and what it stumbled over was fixed.
@@ -193,5 +193,5 @@ The PyPI project needs the owner.
 A page in the book with the glued circuit board in 3D and sliders for loads and materials. Everything is calculated in the browser.
 
 - [x] Same temperature and displacement as the native library, within 1e-9. Measured in Node for three settings: 6e-15 of the temperature range and 1.1e-12 of the largest displacement.
-- [x] New result within 1 s after a slider moves; download below 3 MB. Measured in Chromium with software rendering: 0.3 to 0.9 s from the movement to the new picture; 1.13 MB with gzip.
+- [x] New result within 1 s after a slider moves; download below 3 MB. Measured in Chromium with software rendering: 0.3 to 0.9 s from the movement to the new picture; the published page loads 1.4 MB.
 - [x] Usable on a phone, with the keyboard, and in light and dark mode. Checked in Chromium at 375 and 1280 pixels; the arrow keys move the picture and sliders, not the pages of the book.
