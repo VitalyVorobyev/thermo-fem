@@ -61,7 +61,7 @@ pub(super) fn split(mesh: &Mesh, names: &[&str]) -> Result<Mesh, MeshError> {
     }
     for &name in names {
         if let Some(surface) = mesh.surface(name)
-            && !every_patch_opens(&mesh, surface)
+            && !is_in_every_patch(&mesh, surface, |facet| mesh.is_open(surface.facets[facet]))
         {
             return Err(MeshError::CannotOpen(name.into()));
         }
@@ -73,8 +73,8 @@ pub(super) fn split(mesh: &Mesh, names: &[&str]) -> Result<Mesh, MeshError> {
     Ok(mesh)
 }
 
-/// Whether every patch of a surface has a facet whose sides have different nodes. Facets with a common edge belong to one patch.
-fn every_patch_opens(mesh: &Mesh, surface: &Surface) -> bool {
+/// Whether every patch of a surface has a facet, given by its position, with a property. Facets with a common edge belong to one patch.
+pub(super) fn is_in_every_patch(mesh: &Mesh, surface: &Surface, has: impl Fn(usize) -> bool) -> bool {
     let mut facets_at: HashMap<[u64; 2], usize> = HashMap::new();
     let mut pairs = Vec::new();
     for (position, facet) in surface.facets.iter().enumerate() {
@@ -89,10 +89,9 @@ fn every_patch_opens(mesh: &Mesh, surface: &Surface) -> bool {
         }
     }
     let patches = components(surface.facets.len(), pairs.into_iter());
-    let facets = patches.iter().zip(&surface.facets);
-    let open: HashSet<_> =
-        facets.filter(|(_, facet)| mesh.is_open(**facet)).map(|(patch, _)| patch).collect();
-    patches.iter().all(|patch| open.contains(patch))
+    let found: HashSet<_> =
+        (0..patches.len()).filter(|&facet| has(facet)).map(|facet| patches[facet]).collect();
+    patches.iter().all(|patch| found.contains(patch))
 }
 
 /// Divides the elements at a node into the parts that get a node of their own. The first one keeps the old node.

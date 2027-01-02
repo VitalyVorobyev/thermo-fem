@@ -13,6 +13,7 @@ from thermo_fem._model import (
     AxisPairs,
     Enclosure,
     ExpansionTable,
+    Joint,
     LoadCase,
     Material,
     Model,
@@ -91,7 +92,8 @@ def read_problem(path: str | os.PathLike[str]) -> Problem:
     }
     ties = {name: Tie(**tie) for name, tie in entries.pop("ties", {}).items()}
     enclosures = {name: Enclosure(**values) for name, values in entries.pop("enclosures", {}).items()}
+    joints = {name: Joint(**stiffness) for name, stiffness in entries.pop("joints", {}).items()}
     cases = {name: LoadCase(**loads) for name, loads in entries.pop("cases").items()}
     transient = entries.pop("transient", None)
-    model = Model(mesh, regions=regions, ties=ties, enclosures=enclosures, **entries)
+    model = Model(mesh, regions=regions, ties=ties, enclosures=enclosures, joints=joints, **entries)
     return Problem(model, cases, None if transient is None else Transient(**transient))

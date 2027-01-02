@@ -228,9 +228,23 @@ Mechanical loads do not depend on time. Axes of a region apply to all properties
 
 If no material has a conductivity, the problem has no temperature, and the deformation comes from mechanical loads alone.
 
+#### Joints that give way
+
+Parts that share faces are bonded, unless the surface between them has a stiffness under `joints`, such as soft glue or a seat on which a part slides:
+
+```toml
+[joints]
+glue = { normal = 2e12, tangential = 5e11 } # N/m³
+
+[conductance]                   # needed too if heat is calculated
+glue = 5000.0
+```
+
+`normal` resists opening and closing, and `tangential`, which may be zero, resists sliding. The chapter on [joints](joints.md) explains which values to use, and that a joint can also pull. All cases share them.
+
 #### Bodies without supports
 
-A body in free flight has `inertia_relief = true` before the first section, and no section `[supports]`. The loads then accelerate it, and its [inertia](thermo-elasticity.md#inertia-relief) balances them. All regions need a `density`, and the parts must be joined, by common faces or ties, so that they cannot move against each other.
+A body in free flight has `inertia_relief = true` before the first section, and no section `[supports]`. The loads then accelerate it, and its [inertia](thermo-elasticity.md#inertia-relief) balances them. All regions need a `density`, and the parts must be joined, by common faces, ties or joints, so that they cannot move against each other.
 
 ```toml
 inertia_relief = true
@@ -272,6 +286,7 @@ Support faces of such regions by surfaces. A set of nodes, from a curve or point
 
 Heat through a joint, under `conductance`, is positive if it leaves the part whose region comes first in the mesh file. It stays in the body and does not count in the balance.
 For each tie, `ties` has the tied area in m² and the largest gap in m, `heat` has under `ties` the heat from the dependent to the independent side, and `force` the force on the part with the dependent surface.
+For each joint that [gives way](joints.md), `force` has under `joints` the force on the part whose region comes first in the mesh file. A joint with the same region on both sides is not listed: give each of the surfaces between three parts in a row its own name.
 `tie_difference` is the root mean square of the difference between both sides, in K for the temperature and in m for the deformation. Without a conductance it should be small: above a few percent, [the elements at the tie are too large](ties.md#edges-of-the-tie). The program prints a message if temperatures differ by more than 5 % of their range.
 
 Heat is in W for a steady problem. For a transient one it is the heat in J since time 0, and `stored` is the part that remained in the body.

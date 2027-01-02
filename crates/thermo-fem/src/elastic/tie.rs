@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::ElasticError;
 use super::bubble::{self, BubbleMap};
+use super::joint::Joints;
 use super::motion;
 use super::support::{HeldNode, PARALLEL, perpendicular};
 use crate::constraint::{Change, Condition, Conditions};
@@ -106,9 +107,13 @@ impl<'a> ElasticTies<'a> {
     /// Checks that no part can move without deforming, see [`motion::check_supports`].
     ///
     /// Conditions of edges prevent motions too, but not stiffly: under shear, a chip on a single vertex moved twice as far as it should. So the vertices alone have to hold all parts.
-    pub fn check_supports(&self, held: &BTreeMap<usize, HeldNode>) -> Result<(), ElasticError> {
+    pub fn check_supports(
+        &self,
+        joints: &Joints<'_>,
+        held: &BTreeMap<usize, HeldNode>,
+    ) -> Result<(), ElasticError> {
         let check = |is_reduced: &dyn Fn(usize) -> bool| {
-            motion::check_supports(self.mesh, self.owners, held, &self.of_rigid_parts(held, is_reduced))
+            motion::check_supports(self.mesh, joints, held, &self.of_rigid_parts(held, is_reduced))
         };
         check(&|_| false)?;
         let has_edges =

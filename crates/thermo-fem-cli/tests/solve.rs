@@ -421,6 +421,42 @@ fn a_body_without_supports_is_solved_and_reported() {
     assert!(length(vector(&deformation["force"]["imbalance"])) < 1e-9, "{deformation}");
 }
 
+/// Parts glued with a joint that conducts heat and gives way, against CalculiX. Limits as in the parity test in `validation`.
+#[test]
+fn a_joint_that_gives_way_is_solved_and_reported() {
+    type Values = HashMap<(u64, Option<String>), (f64, [f64; 3])>;
+    let output = directory("glued");
+    let case = format!("{VALIDATION}/cases/glued_carrier/problem.toml");
+    let result = run(&["solve", &case, "--output", output.to_str().expect("UTF-8"), "--csv"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // A node of the joint has one record for each side, which the region tells apart.
+    let values = |path: &Path| -> Values {
+        let records = thermo_fem_io::read_nodal(path).expect("nodal values");
+        let value = |r: &thermo_fem_io::NodalRecord| {
+            (r.temperature.expect("a temperature"), r.displacement.expect("a displacement"))
+        };
+        records.iter().map(|r| ((r.node, r.region.clone()), value(r))).collect()
+    };
+    let expected = values(&Path::new(VALIDATION).join("reference/glued_carrier/nodal.csv"));
+    let found = values(&output.join("nodal.csv"));
+    let length = |v: [f64; 3]| v.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let largest = expected.values().map(|(_, u)| length(*u)).fold(0.0, f64::max);
+    let hottest = expected.values().map(|(t, _)| t - 293.15).fold(0.0, f64::max);
+    assert_eq!(found.len(), expected.len());
+    for (node, (t, u)) in &found {
+        let (reference_t, reference_u) = expected[node];
+        assert!((t - reference_t).abs() <= 1e-4 * hottest, "node {node:?}: {t} K");
+        let difference = length([0, 1, 2].map(|i| u[i] - reference_u[i]));
+        assert!(difference <= 1e-4 * largest, "node {node:?}: {difference} m");
+    }
+    // Nothing else holds or loads the glued parts.
+    let report = self::report(&output);
+    let force = &report["cases"]["operation"]["deformation"]["force"]["joints"]["glue"];
+    for i in 0..3 {
+        assert!(force[i].as_f64().expect("a number").abs() < 1e-6, "{force}");
+    }
+}
+
 /// A radiating assembly that passes from sun to shadow, against CalculiX. Limits as in the parity test with many steps in `validation`.
 #[test]
 fn a_transient_problem_with_radiation_is_solved_and_written() {

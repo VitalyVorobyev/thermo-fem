@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-use thermo_fem::elastic::{ElasticLoads, ElasticModel, Elastostatics, Support, VectorValue};
+use thermo_fem::elastic::{ElasticJoint, ElasticLoads, ElasticModel, Elastostatics, Support, VectorValue};
 use thermo_fem::enclosure::Enclosure;
 use thermo_fem::linsolve::SparseCholesky;
 use thermo_fem::material::{
@@ -735,4 +735,103 @@ fn free_bracket() {
     let deviation = difference / largest;
     println!("deviation {deviation:.2e} of {:.3} µm", 1e6 * largest);
     assert!(deviation <= 1e-4, "{deviation:e}");
+}
+
+/// A copper block on a ceramic carrier, which is glued on an aluminium plate with an elastic joint. The block heats, one end of the plate is cold, and the three materials expand differently, so that the assembly bends.
+/// The joint passes the heat through a conductance. It opens by up to 1.1 µm and closes by up to 1.6 µm, and its sides slide by up to 3.1 µm, where the largest displacement is 14.3 µm.
+///
+/// In CalculiX the joint is a contact of type `TIED` between faces, whose stick stiffness is the tangential one. Both are linear in both directions, without a limit of friction. CalculiX integrates
+/// the product of the tractions and the test functions by a rule that is exact for quadratic functions on flat triangles, and the faces of both sides match. So the discrete equations are the same as here,
+/// and what remains is rounding: the output has single precision, which resolves 3e-5 K, or 1e-6 of the temperature range, and 6e-8 of the displacement. A separate program without common code agrees with the reference to 5e-7 in T and 4e-8 in u.
+///
+/// The limit of 1e-4 finds small errors of the joint: 1 % in the normal stiffness changes the displacement by 7.4e-4, in the tangential one by 1.6e-3, and in the conductance by 1.1e-3.
+#[test]
+fn glued_carrier() {
+    const CASE: &str = "glued_carrier";
+    const COLD: f64 = 293.15;
+    let mesh = read_msh(reference_path(CASE, "mesh.msh")).expect("mesh");
+    let mesh = mesh.split(&["glue"]).expect("internal surface");
+
+    let conduction = ConductionModel {
+        conductivities: [("plate", 167.0), ("carrier", 25.0), ("block", 390.0)]
+            .map(|(name, k)| (name.into(), Conductivity::isotropic(k).expect("positive")))
+            .into(),
+        conductances: [("glue".into(), 5000.0)].into(),
+        prescribed: ["cold".to_owned()].into(),
+        ..Default::default()
+    };
+    let loads = ThermalLoads {
+        temperatures: [("cold".into(), Value::Uniform(COLD))].into(),
+        sources: [("block".into(), Value::Uniform(5e7))].into(),
+        ..Default::default()
+    };
+    let conduction = SteadyConduction::new(&mesh, &conduction, &SparseCholesky).expect("valid model");
+    let heat = conduction.solve(&loads).expect("solvable");
+    // The block fills 10 x 8 x 3 mm³, and all of its 12 W pass through the glue.
+    let through = heat.heat.interfaces["glue"];
+    assert!((through.abs() / 12.0 - 1.0).abs() <= 1e-9, "{through} W");
+
+    let along = |directions: &[[f64; 3]]| Support::along(directions).expect("independent directions");
+    let materials =
+        [("plate", 70e9, 0.33, 23.6e-6), ("carrier", 300e9, 0.22, 7e-6), ("block", 120e9, 0.34, 17e-6)];
+    let model = ElasticModel {
+        elasticities: materials
+            .map(|(name, young, poisson, _)| {
+                (name.into(), Elasticity::isotropic(young, poisson).expect("stable"))
+            })
+            .into(),
+        expansions: materials
+            .map(|(name, _, _, expansion)| (name.into(), Expansion::isotropic(expansion).expect("finite")))
+            .into(),
+        stress_free_temperatures: materials.map(|(name, ..)| (name.into(), COLD)).into(),
+        supports: [
+            ("p_fixed".into(), Support::fixed()),
+            ("p_guide".into(), along(&[[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])),
+            ("p_rest".into(), along(&[[0.0, 0.0, 1.0]])),
+        ]
+        .into(),
+        joints: [("glue".into(), ElasticJoint { normal: 1e12, tangential: 4e11 })].into(),
+        ..Default::default()
+    };
+    let problem = Elastostatics::new(&mesh, &model, &SparseCholesky).expect("valid model");
+    let found = problem
+        .solve(&ElasticLoads { temperature: Some(&heat.values), ..Default::default() })
+        .expect("solvable");
+
+    // A node of the joint has one record for each side, with the name of its region.
+    let records = read_nodal(CASE).expect("reference");
+    assert_eq!(records.len(), mesh.nodes().len());
+    let reference: HashMap<_, _> =
+        records.iter().map(|record| ((record.node, record.region.as_deref()), record)).collect();
+    assert_eq!(reference.len(), records.len(), "every record has its own node");
+    let of_node = |n: usize, region: &str| {
+        let tag = mesh.node_tags()[n];
+        *reference.get(&(tag, None)).unwrap_or_else(|| &reference[&(tag, Some(region))])
+    };
+    let norm = |v: [f64; 3]| v.iter().map(|c| c * c).sum::<f64>().sqrt();
+    let mut expected_t = Vec::new();
+    let (mut difference_t, mut difference_u, mut largest) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (e, &region) in mesh.element_regions().iter().enumerate() {
+        for &n in mesh.elements().nodes(e) {
+            let record = of_node(n, mesh.regions()[region].name());
+            let t = record.temperature.expect("a temperature");
+            let v = record.displacement.expect("a displacement");
+            expected_t.push(t);
+            difference_t = difference_t.max((heat.values[n] - t).abs());
+            difference_u = difference_u.max(norm([0, 1, 2].map(|i| found.values[n][i] - v[i])));
+            largest = largest.max(norm(v));
+        }
+    }
+    let (deviation_t, deviation_u) = (difference_t / range(&expected_t), difference_u / largest);
+    println!(
+        "deviations {deviation_t:.2e} of {:.1} K and {deviation_u:.2e} of {:.1} µm",
+        range(&expected_t),
+        1e6 * largest
+    );
+    assert!(deviation_t <= 1e-4, "T {deviation_t:e}");
+    assert!(deviation_u <= 1e-4, "u {deviation_u:e}");
+
+    // Nothing but the glue holds the carrier and the block, and nothing loads them, so that the forces of the glue are in equilibrium. Their scale is that of the traction k u on 28 x 20 mm².
+    let rest = norm(found.forces.joints["glue"]);
+    assert!(rest <= 1e-10 * 1e12 * largest * 5.6e-4, "{rest} N");
 }

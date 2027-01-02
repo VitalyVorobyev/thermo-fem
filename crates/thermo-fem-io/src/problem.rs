@@ -201,7 +201,7 @@ pub(crate) struct File {
     #[serde(default)]
     unused: Vec<String>,
     #[serde(default)]
-    ties: BTreeMap<String, TieEntry>,
+    pub ties: BTreeMap<String, TieEntry>,
     pub stress_free: Option<Temperature>,
     pub materials: BTreeMap<String, Material>,
     pub regions: BTreeMap<String, RegionEntry>,
@@ -216,7 +216,10 @@ pub(crate) struct File {
     #[serde(default)]
     enclosures: BTreeMap<String, EnclosureEntry>,
     #[serde(default)]
-    conductance: BTreeMap<String, f64>,
+    pub conductance: BTreeMap<String, f64>,
+    /// Surfaces that give way.
+    #[serde(default)]
+    pub joints: BTreeMap<String, JointEntry>,
     transient: Option<TransientEntry>,
     cases: BTreeMap<String, Case>,
 }
@@ -236,10 +239,18 @@ enum MeshFiles {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TieEntry {
+pub(crate) struct TieEntry {
     dependent: String,
     independent: String,
     max_gap: Option<f64>,
+}
+
+/// Stiffnesses in N/m³.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JointEntry {
+    pub normal: f64,
+    pub tangential: f64,
 }
 
 #[derive(Deserialize)]
@@ -390,6 +401,17 @@ enum NumberCourse {
 ///
 /// [conductance]
 /// glue = 5000.0                   # W/(m² K)
+/// ```
+///
+/// Parts that share faces are bonded, unless the surface between them has a stiffness in `joints`, see [`ElasticJoint`](thermo_fem::elastic::ElasticJoint). If heat is calculated, such a surface needs a
+/// conductance, too:
+///
+/// ```toml
+/// [joints]
+/// glue = { normal = 2e12, tangential = 5e11 } # N/m³
+///
+/// [conductance]
+/// glue = 5000.0
 /// ```
 ///
 /// Surfaces that see each other exchange radiation in an [`Enclosure`]. One with an opening needs the temperature of what it sees there:
@@ -820,22 +842,26 @@ impl Problem {
         ProblemError::Mesh(error)
     }
 
-    /// Checks that the mesh belongs to the problem, and [splits](Mesh::split) it at the joints with a conductance. Solve with the mesh returned. It must already have the [`ties`](Self::ties), as after [`read_mesh`](Self::read_mesh) or [`Mesh::with_ties`].
+    /// Checks that the mesh belongs to the problem, and [splits](Mesh::split) it at the joints with a conductance or a stiffness. Solve with the mesh returned. It must already have the [`ties`](Self::ties), as after [`read_mesh`](Self::read_mesh) or [`Mesh::with_ties`].
     ///
     /// # Errors
     /// If a name occurs only in the problem or only in the mesh, except for those in [`unused`](Self::unused), or if a joint does not lie between two regions.
     pub fn prepare_mesh(&self, mesh: Mesh) -> Result<Mesh, ProblemError> {
         self.check_names(&mesh)?;
-        let joints: Vec<_> = self.joints().map(String::as_str).collect();
+        let joints: Vec<_> = self.joints().map(|(name, _)| name.as_str()).collect();
         if joints.is_empty() {
             return Ok(mesh);
         }
         mesh.split(&joints).map_err(ProblemError::Split)
     }
 
-    /// Surfaces with a conductance at which the mesh is split. The others are ties.
-    fn joints(&self) -> impl Iterator<Item = &String> {
-        self.model.conductances.keys().filter(|name| !self.ties.iter().any(|tie| tie.name == **name))
+    /// Surfaces at which the mesh is split, and the section that says so.
+    fn joints(&self) -> impl Iterator<Item = (&String, &'static str)> {
+        // The others with a conductance are ties.
+        let is_tie = |name: &String| self.ties.iter().any(|tie| tie.name == *name);
+        let conducting = self.model.conductances.keys().filter(move |name| !is_tie(name));
+        let elastic = self.elastic.iter().flat_map(|model| model.joints.keys());
+        conducting.map(|name| (name, "conductance")).chain(elastic.map(|name| (name, "joints")))
     }
 
     fn check_names(&self, mesh: &Mesh) -> Result<(), ProblemError> {
@@ -879,14 +905,14 @@ impl Problem {
             }
         }
         let regions = mesh.element_regions();
-        for name in self.joints() {
-            // Otherwise neither the results nor the direction of the heat would tell the two sides apart.
+        for (name, section) in self.joints() {
+            // Otherwise neither the results nor the direction of heat and force would tell the two sides apart.
             let is_between = |facet: &Facet| {
                 facet.opposite.is_some_and(|other| regions[other.element] != regions[facet.face.element])
             };
             if mesh.surface(name).is_some_and(|surface| !surface.facets().iter().all(is_between)) {
                 let problem = "the surface does not lie between two regions everywhere";
-                return Err(invalid(format!("conductance.{name}"), problem));
+                return Err(invalid(format!("{section}.{name}"), problem));
             }
         }
         let is_free = |name: &str| {
@@ -911,7 +937,7 @@ impl Problem {
                 uses.push(Use { name, at: format!("ties.{tie}.{side}"), kind: Kind::Surface });
             }
         }
-        uses.extend(self.joints().map(|name| Use { name, at: "conductance".into(), kind: Kind::Surface }));
+        uses.extend(self.joints().map(|(name, at)| Use { name, at: at.into(), kind: Kind::Surface }));
         add(&mut uses, "radiation", Kind::Surface, &self.model.emissivities);
         for (name, enclosure) in &self.model.enclosures {
             let at = format!("enclosures.{name}.emissivities");

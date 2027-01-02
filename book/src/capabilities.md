@@ -64,6 +64,7 @@ have two values at each of its nodes. Several joints can meet or cross, but not 
 - In a problem file, a joint must lie between two regions. From Rust, a cut inside one region is possible too, but the heat reported for it has no meaning.
 - Conductance does not depend on temperature, pressure or time. The faces of both parts must match, as everywhere in the mesh.
 - A joint cannot have a heat flux, convection or radiation of its own. A prescribed temperature applies to both sides.
+- For the deformation, parts are bonded at a joint, unless it has a [stiffness](#elasticity) too.
 - Temperatures given as functions of position are the same on both sides, so they cannot describe an initial temperature that jumps at a joint. Initial temperatures by node can.
 
 ### Ties
@@ -111,7 +112,10 @@ Used from Rust or with a [problem file](usage.md#deformation), alone or after st
   its displacement, both [report an error](linear-solvers.md).
 - Displacement at every node, and a [smooth stress at the nodes](thermo-elasticity.md#stress-recovery) of each region, with its von Mises and principal stresses. Also the stress in the elements: its mean in result files, and the values at four points from Rust.
 - Every result reports the force on each support and the resultant of each load. Their sum is zero up to rounding, which [grows](incompressibility.md#using-it) for nearly incompressible materials.
-- Parts that share faces are bonded, also where a [joint](#joints) resists heat.
+- Parts that share faces are bonded, also where a [joint](#joints) resists heat. A named surface between two parts can instead [give way](joints.md), with one stiffness along its normal and one across it: soft glue, or parts that slide on each other without friction. The force through each such joint is reported.
+  - The joint is linear. It pulls as well as it pushes, and neither opens nor slips. It does not expand, and its stiffness does not depend on temperature.
+  - The faces of both parts must match. [Ties](#ties) cannot give way, and the tied part of a surface must stay two elements away from a joint that does.
+  - Regions with the element for nearly incompressible materials cannot lie next to such a joint. A joint has no loads of its own.
 - Supports that leave a part free to move are an error that [names the part and its free motions](thermo-elasticity.md#missing-supports).
 
 Displacement and strain are small.

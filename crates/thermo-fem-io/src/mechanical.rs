@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use thermo_fem::elastic::{ElasticLoads, ElasticModel, Formulation, Support, VectorValue};
+use thermo_fem::elastic::{ElasticJoint, ElasticLoads, ElasticModel, Formulation, Support, VectorValue};
 use thermo_fem::material::{Elasticity, EngineeringConstants, Expansion, MaterialError, Orientation};
 use thermo_fem::thermal::Value;
 
-use crate::problem::{Case, File, Material, PrincipalValues, ProblemError, invalid, orientation};
+use crate::problem::{Case, File, JointEntry, Material, PrincipalValues, ProblemError, invalid, orientation};
 use crate::property::{ExpansionEntry, Form, Property};
 
 /// Mechanical loads and prescribed displacements of one case. They do not depend on time. Keys are names in the mesh.
@@ -107,7 +107,8 @@ pub(crate) fn elastic_model(
             };
             Some(format!("regions.{name}.{key}"))
         });
-        let at = own.or_else(|| file.stress_free.as_ref().map(|_| "stress_free".to_owned()));
+        let joints = file.joints.keys().next().map(|name| format!("joints.{name}"));
+        let at = own.or(joints).or_else(|| file.stress_free.as_ref().map(|_| "stress_free".to_owned()));
         return match at {
             Some(at) => Err(invalid(at, ONLY_DEFORMATION)),
             None => Ok(None),
@@ -123,6 +124,7 @@ pub(crate) fn elastic_model(
     for (name, entry) in file.supports.iter().flatten() {
         model.supports.insert(name.clone(), support(&format!("supports.{name}"), entry)?);
     }
+    joints(file, has_temperature, &mut model)?;
     let common = file.stress_free.as_ref().map(|entry| entry.kelvin().map_err(|e| invalid("stress_free", e)));
     let common = common.transpose()?;
     for (name, region) in &file.regions {
@@ -183,6 +185,31 @@ pub(crate) fn elastic_model(
         }
     }
     Ok(Some(model))
+}
+
+/// Reads the joints that give way.
+fn joints(file: &File, has_temperature: bool, model: &mut ElasticModel) -> Result<(), ProblemError> {
+    for (name, &JointEntry { normal, tangential }) in &file.joints {
+        let at = format!("joints.{name}");
+        if file.ties.contains_key(name) {
+            return Err(invalid(at, "not possible for a tie, whose sides always move together"));
+        }
+        for (key, value, is_valid, range) in [
+            ("normal", normal, normal > 0.0, "positive"),
+            ("tangential", tangential, tangential >= 0.0, "zero or positive"),
+        ] {
+            if !(is_valid && value.is_finite()) {
+                let problem = format!("a stiffness in N/m³ must be {range} and finite, not {value}");
+                return Err(invalid(format!("{at}.{key}"), problem));
+            }
+        }
+        if has_temperature && !file.conductance.contains_key(name) {
+            let problem = "missing: the sides of a joint that gives way have their own temperatures";
+            return Err(invalid(format!("conductance.{name}"), problem));
+        }
+        model.joints.insert(name.clone(), ElasticJoint { normal, tangential });
+    }
+    Ok(())
 }
 
 /// Formulation of a region, or `None` if it is not given and not needed.

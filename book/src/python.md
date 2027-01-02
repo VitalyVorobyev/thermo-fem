@@ -99,6 +99,23 @@ Nodes that no tetrahedron uses are an error. Name regions, surfaces and node set
 
 Without an entry in `conductance`, the parts are bonded perfectly. Compare the covered area with what you expect, because faces that are too far apart stay open.
 
+## Joints that give way
+
+A surface between two regions of one mesh is bonded, unless it has an entry in `joints`, with a [stiffness](joints.md) along its normal and one across it:
+
+```python
+model = tf.Model(
+    mesh,
+    regions={"board": laminate, "chip": ceramic},
+    joints={"glue": tf.Joint(normal=2e12, tangential=5e11)},  # N/m³
+    conductance={"glue": 5000.0},
+    supports={"base": tf.FIXED},
+    stress_free="20 °C",
+)
+```
+
+`result.forces.joints["glue"]` is the force of the glue on the part whose region comes first in the mesh.
+
 ## Courses in time
 
 Heat loads can be lists of pairs of time and value, linear in between. Properties can be tables over temperature.

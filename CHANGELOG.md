@@ -2,6 +2,16 @@
 
 All packages share one version, on crates.io and PyPI. In 0.x releases, the interface and the file formats can change with the second number.
 
+## Unreleased
+
+### Added
+
+- Joints that give way: `ElasticModel::joints`, `[joints]` in problem files and `Model.joints` in Python give a surface between two parts a stiffness along its normal and across it, for soft glue or parts that slide on each other. `ForceBalance::joints` and the report have the force through each.
+
+### Changed
+
+- `ElasticModel` has the further field `joints`. A literal that lists all fields needs it, or ends with `..Default::default()`.
+
 ## 0.4.0 (2027-01-02)
 
 ### Added

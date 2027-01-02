@@ -1,0 +1,45 @@
+# The problem of job.inp. The mesh has one set of nodes at the surface `glue`, and is split there.
+format = 1
+mesh = "../../reference/glued_carrier/mesh.msh"
+stress_free = "20 °C"
+
+[materials.aluminium]
+conductivity = 167.0
+young = 70e9
+poisson = 0.33
+expansion = 23.6e-6
+
+[materials.ceramic]
+conductivity = 25.0
+young = 300e9
+poisson = 0.22
+expansion = 7e-6
+
+[materials.copper]
+conductivity = 390.0
+young = 120e9
+poisson = 0.34
+expansion = 17e-6
+
+[regions]
+plate = { material = "aluminium" }
+carrier = { material = "ceramic" }
+block = { material = "copper" }
+
+# In W/(m² K).
+[conductance]
+glue = 5000.0
+
+# In N/m³.
+[joints]
+glue = { normal = 1e12, tangential = 4e11 }
+
+# Six conditions that prevent all rigid-body motions and nothing else.
+[supports]
+p_fixed = "fixed"
+p_guide = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+p_rest = [[0.0, 0.0, 1.0]]
+
+[cases.operation]
+temperature = { cold = "20 °C" }
+source = { block = 5e7 }

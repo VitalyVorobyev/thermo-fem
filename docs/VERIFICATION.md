@@ -42,7 +42,7 @@ Pointwise relative error is never used: it is meaningless near zero.
 
 `validation/cases/<name>` holds inputs and `validation/reference/<name>` the committed mesh and nodal values, so
 tests need no external tools. `nodal.csv` has the columns `time, node, x, y, z, T, ux, uy, uz`; fields not computed
-stay empty. Gmsh meshes differ between platforms, so both programs always use the committed mesh. Tool versions are pinned by `validation/pixi.lock`; after changing them, regenerate all
+stay empty. With `@SPLIT` in `job.inp`, `case` (empty) and `region` follow, and a node of the joint has one row for each side. Gmsh meshes differ between platforms, so both programs always use the committed mesh. Tool versions are pinned by `validation/pixi.lock`; after changing them, regenerate all
 references and explain any difference above the reproducibility tolerance.
 
 CalculiX facts that affect comparisons:
@@ -97,6 +97,9 @@ CalculiX facts that affect comparisons:
 - Tables over temperature are linear between their entries. Temperatures and displacements of a transient problem need a run for each output time, as in `cold_start_assembly`: `*HEAT TRANSFER` up to shortly before, then
   a short `*STATIC` step, which takes the temperatures from there. `*UNCOUPLED TEMPERATURE-DISPLACEMENT` would add inertia. The first step must request output, with `FREQUENCY=0` if none is wanted, or the mesh is written as text.
 - In `cold_start_assembly`, temperatures agree to 4.1e-5 and displacements to 3.0e-5, and to 2.2e-5 and 1.0e-5 with a tenth of the tolerance per step. An orthotropic elasticity must be interpolated by the components of its matrix for this.
+- An elastic joint is a contact pair between faces (`TYPE=SURFACE TO SURFACE`) with `PRESSURE-OVERCLOSURE=TIED`. Its pressure is linear in tension and compression, and the stick slope of `*FRICTION` is the
+  tangential stiffness, without a limit of friction. The integration over matching flat faces is exact. `*GAP CONDUCTANCE` passes heat through the same pair. A separate program agrees with
+  `glued_carrier` to 4.9e-7 in T and 4.1e-8 in u, and 1 % in any property of the joint changes T or u by more than 7e-4.
 - CalculiX has no locking-free quadratic tetrahedron, so it is not a reference for nearly incompressible materials. Use exact solutions.
 - CalculiX cannot balance loads by inertia. For `free_bracket`, `validation/inertia.py` calculates the accelerations and consistent nodal forces of inertia (`@INERTIA` in `job.inp`), and removes the mean
   motion of the mass from the result. The 3-2-1 supports then carry nothing. A separate program without any supports agrees with this reference to 5.4e-8, the rounding of the output. The limit of 1e-4 notices each

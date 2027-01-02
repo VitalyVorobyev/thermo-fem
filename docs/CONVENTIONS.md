@@ -12,6 +12,7 @@ state °C explicitly; `thermo-fem-io` converts.
 | Conductivity | k | W/(m K) |
 | Density, specific heat | ρ, c_p | kg/m³, J/(kg K) |
 | Film coefficient, interface conductance | h, h_c | W/(m² K) |
+| Stiffness of a joint along its normal and across it | k_n, k_t | N/m³ |
 | Young's / shear modulus | E, G | Pa |
 | Expansion coefficient (secant, from the reference temperature) | α | 1/K |
 

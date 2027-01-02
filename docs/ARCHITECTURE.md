@@ -41,7 +41,7 @@ External tools must be able to swap CalculiX and `thermo-fem` without changing d
 - material per region: k (isotropic or orthotropic), ρ, c_p (needed for transient analysis), elasticity (isotropic E with ν or bulk modulus, or orthotropic), α (same), each constant or a table over temperature except ρ,
   optional orientation, optional stress-free temperature (default: one global value), element formulation (standard or nearly incompressible);
 - thermal (constant or tabulated in time): prescribed T, flux, volumetric source, convection, radiation to ambient and between surfaces, interface conductance;
-- mechanical: prescribed components of u, pressure, traction, nodal force, gravity, 3-2-1 supports;
+- mechanical: prescribed components of u, pressure, traction, nodal force, gravity, 3-2-1 supports, stiffness of joints between parts;
 - analysis: thermal, elastic, or both. Thermal is steady or transient (initial temperature, end time, output times). Elastic
   takes the computed temperature at every output time, a given nodal temperature field, or none;
 - load cases: any number of named cases that differ only in loads and prescribed values, not in which unknowns are prescribed or
@@ -71,7 +71,7 @@ manifest lists surfaces and node sets that are deliberately unused.
    element type (all Tet4 or all Tet10), and every element has exactly one region. A surface triangle is stored as
    the element face it lies on, two for an internal surface; normals come from the element, never from the file.
    Regions share nodes, so perfect bonding needs nothing. An interface with finite conductance is made by
-   duplicating nodes along a named internal surface; by default displacement stays continuous. Coincident nodes
+   duplicating nodes along a named internal surface. Displacement stays continuous there unless the surface is a joint with a stiffness: `elastic::joint` then numbers the displacements as if the mesh had been split at these joints only. Coincident nodes
    that are not shared are an error, because an unmerged assembly would act as an insulating crack. Parts that
    touch or overlap without coincident nodes are not recognized. Surfaces whose triangles do not match are tied by name (`Mesh::with_ties`), never by proximity alone. If a distance can be a gap or the sagitta of a coarse chord, `max_gap` must decide: every rule that guessed from angles or neighbours failed on some shape;
    a tie moves the dependent nodes once to close gaps, so the mesh holds the final coordinates and physics sees only weights.

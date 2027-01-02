@@ -970,6 +970,7 @@ fn joints_do_not_change_the_displacement() {
         stress_free_temperatures: named([("soft", 290.0), ("hard", 310.0)]),
         formulations: named([("soft", NearlyIncompressible)]),
         supports: named([("x0", Support::fixed()), ("through", along(&[[1.0, 2.0, -1.0]]))]),
+        joints: named([]),
     };
     let held = |x: Vector| [1e-5 * (40.0 * x[1]).sin(), 2e-5 * x[2] / 0.06, 0.0];
     let traction = |x: Vector| [1e4 * (30.0 * x[1]).cos(), 2e4, -1e4 * (50.0 * x[2]).sin()];

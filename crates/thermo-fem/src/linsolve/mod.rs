@@ -195,7 +195,7 @@ pub enum SolveError {
     /// must also be excluded before solving.
     #[error(
         "the matrix is not positive definite: a temperature or position is not held, or so weakly that rounding \
-         decides the solution"
+         decides the solution, or a joint is far stiffer than the parts"
     )]
     NotPositiveDefinite {
         /// Unknown whose elimination failed. The cause may lie elsewhere in the same connected part.

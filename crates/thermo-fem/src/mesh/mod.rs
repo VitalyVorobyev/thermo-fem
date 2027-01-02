@@ -208,6 +208,11 @@ impl Surface {
     pub fn facets(&self) -> &[Facet] {
         &self.facets
     }
+
+    /// Whether every patch has a facet, given by its position, with a property. Facets with a common edge belong to one patch.
+    pub(crate) fn has_in_every_patch(&self, mesh: &Mesh, has: impl Fn(usize) -> bool) -> bool {
+        split::is_in_every_patch(mesh, self, has)
+    }
 }
 
 /// Individually named nodes, for example support points.

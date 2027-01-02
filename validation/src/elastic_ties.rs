@@ -1,4 +1,4 @@
-//! Exact solutions of elasticity in bodies whose parts are tied, and comparisons with them.
+//! Exact solutions of elasticity in bodies whose parts are tied or connected by elastic joints, and comparisons with them.
 //!
 //! Every field is given for each part, because stress and strain jump at an interface. Derivations are checked by central differences
 //! ([`assert_equations`], [`assert_bond`]), which use only the displacement and Hooke's law.
@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use thermo_fem::elastic::{
-    Displacement, ElasticLoads, ElasticModel, Elastostatics, Formulation, Support, VectorValue,
+    Displacement, ElasticJoint, ElasticLoads, ElasticModel, Elastostatics, Formulation, Support, VectorValue,
 };
 use thermo_fem::element::quadrature::{QuadraturePoint, TRI_7};
 use thermo_fem::element::{ReferenceElement, Tet4, Tet10, Tri3, Tri6, map_surface, map_volume};
@@ -76,6 +76,8 @@ pub struct Setup<'a> {
     pub points: Points,
     /// Uniform pressures in Pa on surfaces, which may be curved.
     pub pressures: Vec<(&'static str, f64)>,
+    /// Normal and tangential stiffness in N/m³ of the joints at split surfaces.
+    pub joints: Vec<(&'static str, [f64; 2])>,
 }
 
 /// Region to which the first face of a surface belongs, on the side of its normal, or the first node of a node set, or the region itself.
@@ -134,6 +136,9 @@ pub fn solve_bonded(
             .insert(name.clone(), Expansion::isotropic(exact.expansion(p)).expect("finite expansion"));
         model.stress_free_temperatures.insert(name, STRESS_FREE);
         forces.push(Box::new(move |x| exact.body_force(p, x)));
+    }
+    for &(name, [normal, tangential]) in &setup.joints {
+        model.joints.insert(name.to_owned(), ElasticJoint { normal, tangential });
     }
     let mut displacements: Vec<(String, Function<'_>)> = Vec::new();
     let mut tractions: Vec<(String, Function<'_>)> = Vec::new();
@@ -547,6 +552,9 @@ fn stress_from(material: &Material, axes: &[Vector; 3], derivatives: [Vector; 3]
 /// **Why a tie must reproduce these fields.** A tie demands `∫ λ (u₁ - u₂) dA = 0` for all multipliers λ. The field satisfies this, and it satisfies the discrete equations if its traction t is one of the
 /// multipliers, because `∫ t·(v₁ - v₂) dA` then vanishes for all admitted v. For linear elements t is uniform, for quadratic ones linear. Where supports take multipliers away, those of the neighbours
 /// must continue them linearly.
+///
+/// [With an elastic joint](Self::with_joint), the displacement of the plane is `U` on the lower side and `U + g` on the upper one, and the same equations with `U + g` give `b₂` and `c₂`. An
+/// elastic joint has no multipliers: its virtual work `∫ (v₁ - v₂)·K (u₁ - u₂) dA` is that of the traction `t = K g` for every v, so that the discrete equations hold.
 #[derive(Debug, Clone, Copy)]
 pub struct Layered {
     /// Plane of the interface.
@@ -557,6 +565,8 @@ pub struct Layered {
     pub sides: &'static [usize],
     /// `U = u[0] + u[1] ξ + u[2] η + u[3] ξ² + u[4] ξ η + u[5] η²` in m.
     surface: [Vector; 6],
+    /// `g = g[0] + g[1] ξ + g[2] η` in m, by which the displacement of the upper side is larger.
+    gap: [Vector; 3],
     /// `t = t[0] + t[1] ξ + t[2] η` in Pa, on the lower side.
     traction: [Vector; 3],
     /// In N/m³.
@@ -578,6 +588,7 @@ impl Layered {
             materials,
             sides: &[0, 1],
             surface: [[2e-5, -1e-5, 3e-5], [3e-4, -2e-4, 1.5e-4], [1e-4, -2.5e-4, 3.5e-4], zero, zero, zero],
+            gap: [zero; 3],
             traction: [[6e6, -4e6, 9e6], zero, zero],
             forces: [zero; 2],
             expansions: [0.0; 2],
@@ -603,6 +614,36 @@ impl Layered {
         self.solved()
     }
 
+    /// With an elastic joint at the plane, whose stiffness in N/m³ is `normal` along n and `tangential` at right angles to it. The joint exerts the traction `-K (u₁ - u₂) = K g` on the lower side,
+    /// which has to be t. So `g = (t·n) n / normal + (t - (t·n) n) / tangential`.
+    ///
+    /// Without tangential stiffness, t must be normal to the plane, and both sides may slide on each other in any way, here linearly in ξ and η. This needs supports on both sides.
+    pub fn with_joint(mut self, [normal, tangential]: [f64; 2]) -> Self {
+        const SLIDE: [Vector; 3] = [[4e-5, -2e-5, 1e-5], [3e-4, 2e-4, -5e-4], [-2e-4, 6e-4, 1e-4]];
+        let n = self.frame.axes[2];
+        let along = |v: Vector| scaled(dot(n, v), n);
+        let across = |v: Vector| difference(v, along(v));
+        if tangential == 0.0 {
+            self.traction = self.traction.map(along);
+        }
+        self.gap = std::array::from_fn(|i| {
+            let t = self.traction[i];
+            let slide =
+                if tangential == 0.0 { across(SLIDE[i]) } else { scaled(1.0 / tangential, across(t)) };
+            sum([scaled(1.0 / normal, along(t)), slide])
+        });
+        self.solved()
+    }
+
+    /// Displacement of the plane on one side, with the coefficients of `U`.
+    fn surface_of(&self, side: usize) -> [Vector; 6] {
+        let mut surface = self.surface;
+        if side == 1 {
+            surface.iter_mut().zip(self.gap).for_each(|(u, g)| *u = sum([*u, g]));
+        }
+        surface
+    }
+
     /// With the expansions of both sides in 1/K and a temperature above the stress-free one in K, `w[0] + w[1] ξ + w[2] η + w[3] s`. For linear elements, it has to be uniform.
     pub fn heated(mut self, expansions: [f64; 2], warming: [f64; 4]) -> Self {
         (self.expansions, self.warming) = (expansions, Some(warming));
@@ -625,11 +666,11 @@ impl Layered {
     /// Determines b and c.
     fn solved(mut self) -> Self {
         let ([e, f, n], zero) = (self.frame.axes, [0.0; 3]);
-        let [_, u1, u2, u3, u4, u5] = self.surface;
         let (twice, warming) = (|v: Vector| scaled(2.0, v), self.warming.unwrap_or_default());
-        // Derivatives of ∂U/∂ξ and ∂U/∂η: their values at the origin, and their slopes along ξ and η.
-        let along = [[u1, u2], [twice(u3), u4], [u4, twice(u5)]];
         for side in 0..2 {
+            let [_, u1, u2, u3, u4, u5] = self.surface_of(side);
+            // Derivatives of ∂U/∂ξ and ∂U/∂η: their values at the origin, and their slopes along ξ and η.
+            let along = [[u1, u2], [twice(u3), u4], [u4, twice(u5)]];
             let (material, expansion) = (self.materials[side], self.expansions[side]);
             let stress = |d: [Vector; 3], warming: f64| {
                 stress_from(&material, &self.frame.axes, d, expansion * warming)
@@ -658,7 +699,7 @@ impl Bonded for Layered {
     fn displacement(&self, part: usize, x: Vector) -> Vector {
         let (side, [xi, eta, s]) = (self.sides[part], self.frame.local(x));
         let ([b0, b1, b2], c) = (self.slopes[side], self.bends[side]);
-        let terms = self.surface.into_iter().zip([1.0, xi, eta, xi * xi, xi * eta, eta * eta]);
+        let terms = self.surface_of(side).into_iter().zip([1.0, xi, eta, xi * xi, xi * eta, eta * eta]);
         let through = [(b0, s), (b1, s * xi), (b2, s * eta), (c, s * s)];
         sum(terms.chain(through).map(|(v, factor)| scaled(factor, v)))
     }
@@ -666,7 +707,7 @@ impl Bonded for Layered {
     fn stress(&self, part: usize, x: Vector) -> Tensor {
         let (side, [xi, eta, s]) = (self.sides[part], self.frame.local(x));
         let ([b0, b1, b2], c) = (self.slopes[side], self.bends[side]);
-        let [_, u1, u2, u3, u4, u5] = self.surface;
+        let [_, u1, u2, u3, u4, u5] = self.surface_of(side);
         let derivatives = [
             sum([u1, scaled(2.0 * xi, u3), scaled(eta, u4), scaled(s, b1)]),
             sum([u2, scaled(xi, u4), scaled(2.0 * eta, u5), scaled(s, b2)]),

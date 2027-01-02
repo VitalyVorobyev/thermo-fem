@@ -38,7 +38,7 @@ pub(super) const AT_CENTRE: [f64; 6] = [-1.0 / 9.0, -1.0 / 9.0, -1.0 / 9.0, 4.0 
 
 impl BubbleMap {
     /// Bubbles for the regions with a [nearly incompressible](Formulation::NearlyIncompressible) formulation, which must consist of
-    /// quadratic elements. `owners` is the node whose displacement each node shares, so that both sides of a joint share bubbles too.
+    /// quadratic elements. `owners` is the node whose displacement each node shares, so that both sides of a bonded joint share bubbles too.
     pub fn new(mesh: &Mesh, owners: &[usize], formulations: &[Formulation]) -> Self {
         let Elements::Tet10(elements) = mesh.elements() else { return Self::default() };
         if formulations.iter().all(|f| *f == Formulation::Standard) {

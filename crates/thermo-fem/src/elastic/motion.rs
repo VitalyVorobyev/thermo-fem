@@ -10,6 +10,7 @@ use std::fmt;
 use faer::{Mat, Side};
 use rayon::prelude::*;
 
+use super::joint::Joints;
 use super::support::{HeldNode, perpendicular, unit};
 use super::{ElasticError, add};
 use crate::element::TET4_FACES;
@@ -95,10 +96,16 @@ struct Part {
 }
 
 /// Sets that are joined step by step.
-struct Groups(Vec<usize>);
+pub(super) struct Groups(Vec<usize>);
 
 impl Groups {
-    fn find(&mut self, mut member: usize) -> usize {
+    /// Every member is a set of its own.
+    pub fn new(count: usize) -> Self {
+        Self((0..count).collect())
+    }
+
+    /// The smallest member of the set of `member`.
+    pub fn find(&mut self, mut member: usize) -> usize {
         while self.0[member] != member {
             self.0[member] = self.0[self.0[member]];
             member = self.0[member];
@@ -107,7 +114,7 @@ impl Groups {
     }
 
     /// Keeps the smaller representative, so that groups are numbered in the order of their first members.
-    fn join(&mut self, a: usize, b: usize) {
+    pub fn join(&mut self, a: usize, b: usize) {
         let (a, b) = (self.find(a), self.find(b));
         self.0[a.max(b)] = a.min(b);
     }
@@ -183,16 +190,16 @@ struct Coupling {
     rows: Vec<Vec<f64>>,
 }
 
-/// Reports the first part that can move although nothing deforms. `owners` gives the node whose displacement each node shares, and `ties` conditions between
+/// Reports the first part that can move although nothing deforms, neither parts nor `joints`. `ties` gives conditions between
 /// nodes: sums of their displacements along vectors that are zero.
 pub(super) fn check_supports(
     mesh: &Mesh,
-    owners: &[usize],
+    joints: &Joints<'_>,
     held: &BTreeMap<usize, HeldNode>,
     ties: &[Vec<(usize, [f64; 3])>],
 ) -> Result<(), ElasticError> {
-    let tied = ties.iter().flatten().map(|(node, _)| *node).collect();
-    let (parts, parts_of) = connected_parts(mesh, owners, held, &tied);
+    let tied = ties.iter().flatten().map(|(node, _)| *node).chain(joints.nodes()).collect();
+    let (parts, parts_of) = connected_parts(mesh, &joints.owners, held, &tied);
 
     // For unknowns `v` and `w` of every part, both in m, a node at `x` moves by `v + w × (x - centre) / radius`. A row gives its displacement in one
     // direction, which a support or another part prescribes.
@@ -217,7 +224,7 @@ pub(super) fn check_supports(
     }
     constraints.iter_mut().for_each(Constraints::select);
     let mut by_ties: BTreeMap<Vec<usize>, Vec<Vec<f64>>> = BTreeMap::new();
-    for condition in ties {
+    let mut add_condition = |condition: &[(usize, [f64; 3])]| {
         let mut by_part = BTreeMap::new();
         for (node, direction) in condition {
             // Conditions for shared nodes make the displacements of all their parts equal.
@@ -226,8 +233,13 @@ pub(super) fn check_supports(
             sum.iter_mut().zip(row(part, *node, *direction)).for_each(|(sum, v)| *sum += v);
         }
         let rows = by_ties.entry(by_part.keys().copied().collect()).or_default();
+        if rows.len() >= MANY {
+            *rows = decisive(rows);
+        }
         rows.push(by_part.into_values().flatten().collect());
-    }
+    };
+    ties.iter().for_each(|condition| add_condition(condition));
+    joints.for_each_condition(add_condition);
     let by_ties: Vec<_> =
         by_ties.into_iter().map(|(parts, rows)| Coupling { parts, rows: decisive(&rows) }).collect();
     let mut ties_of = vec![Vec::new(); parts.len()];
@@ -268,7 +280,7 @@ pub(super) fn check_supports(
     // The others can still hold each other where they share nodes.
     let is_loose = |part: &usize| !constraints[*part].hold();
     let mut couplings: BTreeMap<(usize, usize), Vec<[f64; 12]>> = BTreeMap::new();
-    let mut groups = Groups((0..parts.len()).collect());
+    let mut groups = Groups::new(parts.len());
     for (&node, sharing) in parts_of.iter().filter(|(_, sharing)| sharing.len() > 1) {
         let mut loose = sharing.iter().copied().filter(is_loose);
         let Some(first) = loose.next() else { continue };
@@ -365,7 +377,7 @@ fn connected_parts(
     };
     let mut faces: Vec<_> = (0..elements.len()).into_par_iter().flat_map_iter(faces_of).collect();
     faces.par_sort_unstable();
-    let mut groups = Groups((0..elements.len()).collect());
+    let mut groups = Groups::new(elements.len());
     for pair in faces.windows(2) {
         if pair[0].0 == pair[1].0 {
             groups.join(pair[0].1, pair[1].1);

@@ -8,6 +8,9 @@ Each case directory holds `mesh.geo` and `job.inp`. In `job.inp`:
                                 (NSET for every group, ELSET for volumes, NSET Nall)
   @FACES group, X{n}, args...   expands to one line per element face of a surface
                                 group, e.g. `@FACES hot, F{n}, 300., 25.` in *FILM
+  @SPLIT group, region          the region gets nodes of its own at this surface group between two regions, for a
+                                joint. `@FACES group/region, ...` then gives the faces of the region there, and
+                                `@FACES group, ...` those of its neighbour
   @TRACTION group, x, y, z      data lines of *CLOAD: nodal forces of a uniform force per area on
                                 a surface group, because CalculiX has no such load on solids
   @INERTIA region, density, ...
@@ -33,7 +36,9 @@ the committed values. With it, the case is meshed again and the reference (mesh.
 nodal.csv) is rewritten. Gmsh meshes differ between platforms, so never compare results
 from two separately generated meshes.
 
-nodal.csv has one row per output time and node; T or u stay empty if not computed.
+nodal.csv has one row per output time and node; T or u stay empty if not computed. With @SPLIT, there
+are two more columns, `case`, which is empty, and `region`. A node of the joint has one row for each side,
+with the name of its region.
 """
 import argparse
 import concurrent.futures
@@ -76,11 +81,50 @@ def traction_weights(triangles, xyz):
     return weights
 
 
-def convert_mesh(raw, out):
-    """Drop surface elements from a Gmsh .inp file.
+def split_mesh(joint, region, volume, elements, faces, triangles, xyz, members):
+    """Give a region nodes of its own at the surface `joint`. Changes all arguments after `volume` and its lists.
+
+    Return {node at the joint: (tag in the mesh file, region)}. The number of a new node is the tag plus the largest tag.
+    """
+    shift = max(xyz)
+    at_joint = {n for triangle in triangles[joint] for n in triangle}
+    corners = {frozenset(triangle[:3]) for triangle in triangles[joint]}
+    inside = set(elements[region])
+    sides = {True: [], False: []}
+    for e, conn in volume.items():
+        for n, face in enumerate(TET_FACES, start=1):
+            if frozenset(conn[i] for i in face) in corners:
+                sides[e in inside].append((e, n))
+    faces[f"{joint}/{region}"], faces[joint] = sides[True], sides[False]
+    owners = {}
+    for name, ids in elements.items():
+        for n in at_joint & {n for e in ids for n in volume[e]}:
+            owners.setdefault(n, set()).add(name)
+    others = {name for names in owners.values() for name in names} - {region}
+    if len(others) != 1 or any(len(names) != 2 for names in owners.values()):
+        raise ValueError(f"@SPLIT: {joint} must lie between {region} and one other region, and no third one may touch it")
+    new = {n: n + shift for n in at_joint}
+    xyz.update({copy: xyz[n] for n, copy in new.items()})
+    for e in inside:
+        volume[e][:] = [new.get(n, n) for n in volume[e]]
+    for name in triangles.keys() - {joint}:
+        for (e, _), triangle in zip(faces[name], triangles[name], strict=True):
+            if e in inside:
+                triangle[:] = [new.get(n, n) for n in triangle]
+        members[name] = sorted({n for triangle in triangles[name] for n in triangle})
+    members[region] = [new.get(n, n) for n in members[region]]
+    members["Nall"] = sorted(xyz)
+    for name in members.keys() - triangles.keys() - elements.keys() - {"Nall"}:
+        if at_joint & set(members[name]):
+            raise ValueError(f"@SPLIT: {name} is on the joint")
+    return {n: (n, *others) for n in at_joint} | {copy: (n, region) for n, copy in new.items()}
+
+
+def convert_mesh(raw, out, split=None):
+    """Drop surface elements from a Gmsh .inp file, and split it at a surface if `split` is the names of it and a region.
 
     Return {surface: [(element, face)]}, {surface: [nodes of each triangle]}, the coordinates of the nodes,
-    {region: [nodes of each element]} and {group: nodes}.
+    {region: [nodes of each element]}, {group: nodes} and the result of split_mesh.
     """
     blocks, sets, nsets, nodes = [], {}, [], []
     kind = None
@@ -117,21 +161,6 @@ def convert_mesh(raw, out):
     for e, conn in volume.items():
         for n, corners in enumerate(TET_FACES, start=1):
             face_of.setdefault(frozenset(conn[i] for i in corners), []).append((e, n))
-    faces, triangles, regions = {}, {}, {}
-    with out.open("w") as f:
-        f.write("*NODE, NSET=Nall\n" + "\n".join(nodes) + "\n")
-        for etype, block in blocks:
-            if etype.startswith("C3D"):
-                f.write(f"*ELEMENT, TYPE={etype}\n")
-                f.writelines(", ".join(map(str, [e, *c])) + "\n" for e, c in block.items())
-        for name, ids in sets.items():
-            if all(i in volume for i in ids):
-                regions[name] = [volume[i] for i in ids]
-                f.write(f"*ELSET, ELSET={name}\n" + "".join(f"{i},\n" for i in ids))
-            else:
-                faces[name] = [face_of[frozenset(surface[i][:3])][0] for i in ids]
-                triangles[name] = [surface[i] for i in ids]
-        f.write("\n".join(nsets) + "\n")
     xyz = {int(n): tuple(map(float, x)) for n, *x in (line.split(",") for line in nodes)}
     members = {}
     for line in nsets:
@@ -139,7 +168,32 @@ def convert_mesh(raw, out):
             current = members.setdefault(re.search(r"NSET\s*=\s*([^,\s]+)", line.split(",", 1)[1])[1], [])
         else:
             current += [int(v) for v in line.split(",") if v.strip()]
-    return faces, triangles, xyz, regions, members
+    faces, triangles, elements = {}, {}, {}
+    for name, ids in sets.items():
+        if all(i in volume for i in ids):
+            elements[name] = ids
+        else:
+            faces[name] = [face_of[frozenset(surface[i][:3])][0] for i in ids]
+            triangles[name] = [surface[i] for i in ids]
+    sides = {}
+    if split:
+        tags = set(xyz)
+        sides = split_mesh(*split, volume, elements, faces, triangles, xyz, members)
+        nodes += [f"{n}, " + ", ".join(map(repr, xyz[n])) for n in sorted(xyz.keys() - tags)]
+        nsets = []
+        for name in members.keys() - {"Nall"}:
+            nsets += [f"*NSET,NSET={name}", *(f"{n}," for n in members[name])]
+    with out.open("w") as f:
+        f.write("*NODE, NSET=Nall\n" + "\n".join(nodes) + "\n")
+        for etype, block in blocks:
+            if etype.startswith("C3D"):
+                f.write(f"*ELEMENT, TYPE={etype}\n")
+                f.writelines(", ".join(map(str, [e, *c])) + "\n" for e, c in block.items())
+        for name, ids in elements.items():
+            f.write(f"*ELSET, ELSET={name}\n" + "".join(f"{i},\n" for i in ids))
+        f.write("\n".join(nsets) + "\n")
+    regions = {name: [volume[i] for i in ids] for name, ids in elements.items()}
+    return faces, triangles, xyz, regions, members, sides
 
 
 def split_runs(job):
@@ -159,12 +213,14 @@ def body_of(line, mesh):
 
 def expand_job(job, dst, mesh, refine=1):
     """Write the job with all directives expanded and `refine` times the given numbers of increments."""
-    faces, triangles, xyz, _, members = mesh
+    faces, triangles, xyz, _, members, _ = mesh
     lines = []
     for line in job.splitlines():
         if line.startswith("@FACES"):
             group, rest = line[len("@FACES"):].split(",", 1)
             lines += [f"{e}, {rest.strip().replace('{n}', str(n))}" for e, n in faces[group.strip()]]
+        elif line.startswith("@SPLIT"):
+            pass  # done by convert_mesh
         elif line.startswith("@TRACTION"):
             group, *traction = line[len("@TRACTION"):].split(",")
             weights = traction_weights(triangles[group.strip()], xyz)
@@ -263,9 +319,9 @@ def solve(case, work, remesh):
     else:
         shutil.copy(HERE / "reference" / case / "mesh.msh", work / "mesh.msh")
     run("gmsh", "mesh.msh", "-save", "-format", "inp", "-setnumber", "Mesh.SaveGroupsOfNodes", "1", "-o", "raw.inp")
-    mesh = convert_mesh(work / "raw.inp", work / "mesh.inp")
-
     job = (src / "job.inp").read_text()
+    split = re.search(r"^@SPLIT *(\w+) *, *(\w+) *$", job, flags=re.MULTILINE)
+    mesh = convert_mesh(work / "raw.inp", work / "mesh.inp", split and split.groups())
 
     def calculix(refine):
         nodes, steps = {}, {}
@@ -289,26 +345,30 @@ def solve(case, work, remesh):
         return {n: x for n, x in nodes.items() if n in mesh[2]}, steps
 
     if "@INCREMENTS" not in job:
-        return calculix(1)
+        return *calculix(1), mesh[5]
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         (nodes, coarse), (_, fine) = pool.map(calculix, (1, 2))
-    return nodes, extrapolate(coarse, fine)
+    return nodes, extrapolate(coarse, fine), mesh[5]
 
 
-def write_csv(path, nodes, steps):
+def write_csv(path, nodes, steps, sides):
+    """`sides` is the result of split_mesh."""
+    rows = sorted((*sides.get(n, (n, "")), n) for n in nodes)
     with path.open("w", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
-        w.writerow(["time", "node", "x", "y", "z", "T", "ux", "uy", "uz"])
+        w.writerow(["time", "node", "x", "y", "z", "T", "ux", "uy", "uz", *(["case", "region"] if sides else [])])
         for time, fields in sorted(steps.items()):
             t, u = fields.get("NDTEMP", {}), fields.get("DISP", {})
-            for n, xyz in sorted(nodes.items()):
+            for tag, region, n in rows:
                 values = [*t.get(n, [None]), *u.get(n, [None] * 3)]
-                w.writerow([time, n, *map(repr, xyz), *("" if v is None else f"{v:.8e}" for v in values)])
+                values = ["" if v is None else f"{v:.8e}" for v in values]
+                w.writerow([time, tag, *map(repr, nodes[n]), *values, *(["", region] if sides else [])])
 
 
 def read_csv(path):
+    """Rows of numbers, with empty fields as None, followed by the region as text if there are any."""
     with path.open() as f:
-        return [[float(v) if v else None for v in row] for row in list(csv.reader(f))[1:]]
+        return [[*(float(v) if v else None for v in row[:9]), *row[9:]] for row in list(csv.reader(f))[1:]]
 
 
 def deviation(a, b, cols):
@@ -324,16 +384,16 @@ def deviation(a, b, cols):
 
 def process(case, update):
     work, ref = HERE / "out" / case, HERE / "reference" / case
-    nodes, steps = solve(case, work, remesh=update)
-    write_csv(work / "nodal.csv", nodes, steps)
+    nodes, steps, sides = solve(case, work, remesh=update)
+    write_csv(work / "nodal.csv", nodes, steps, sides)
     if update:
         ref.mkdir(parents=True, exist_ok=True)
         shutil.copy(work / "nodal.csv", ref / "nodal.csv")
         shutil.copy(work / "mesh.msh", ref / "mesh.msh")
         return True, f"{case}: reference updated ({len(nodes)} nodes, {len(steps)} output times)"
     a, b = read_csv(work / "nodal.csv"), read_csv(ref / "nodal.csv")
-    # Same times, nodes, coordinates and set of computed fields.
-    if [(r[:5], [v is None for v in r]) for r in a] != [(r[:5], [v is None for v in r]) for r in b]:
+    # Same times, nodes, coordinates, regions and set of computed fields.
+    if [(r[:5], r[9:], [v is None for v in r]) for r in a] != [(r[:5], r[9:], [v is None for v in r]) for r in b]:
         return False, f"{case}: output times, nodes, coordinates or fields differ from the reference"
     dev = {name: deviation(a, b, cols) for name, cols in (("T", [5]), ("u", [6, 7, 8])) if b[0][cols[0]] is not None}
     ok = all(v <= REPRODUCIBILITY_TOL for v in dev.values())
